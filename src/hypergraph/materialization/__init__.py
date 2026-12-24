@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from hypergraph.materialization._branches import MaterializationBranch, MaterializedArtifact
+from hypergraph.materialization._commit import dedup_child_rows
 from hypergraph.materialization._hypertable import ChildTable, HyperTable
+from hypergraph.materialization._provenance import normalize_value
+from hypergraph.materialization._schema import RECIPE_COLUMN, is_internal_column, python_type_to_arrow
 from hypergraph.materialization._sqlite_store import SqliteTableStore
 from hypergraph.materialization._table import Table
 from hypergraph.materialization._table_store import TableStore, validate_store
@@ -45,6 +48,12 @@ __all__ = [
     "WaitingRow",
     "WriteOutcome",
     "check_store_conformance",
+    "RECIPE_COLUMN",
+    "build_lance_filter",
+    "dedup_child_rows",
+    "is_internal_column",
+    "normalize_value",
+    "python_type_to_arrow",
 ]
 
 
@@ -62,4 +71,8 @@ def __getattr__(name: str):
         from hypergraph.materialization._lancedb_store import LanceDBStore
 
         return LanceDBStore
+    if name == "build_lance_filter":
+        from hypergraph.materialization._lancedb_store import build_lance_filter
+
+        return build_lance_filter
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

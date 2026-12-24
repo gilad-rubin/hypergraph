@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import ast
 import pickle
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -243,3 +245,36 @@ def test_legacy_types_module_names_its_removal_release():
     docstring = legacy_types.__doc__ or ""
     assert "REMOVED IN 0.3.0" in docstring
     assert "pickle" in docstring.lower()
+
+
+# === 7. What a store or a reader of stored rows needs is public ===
+
+
+class TestTheStoreToolkitIsPublic:
+    """A store outside this package was importing these from ``_schema``, ``_provenance``, ``_commit`` and
+    ``_lancedb_store``, where a rename breaks it unseen."""
+
+    TOOLKIT = ["RECIPE_COLUMN", "is_internal_column", "python_type_to_arrow", "normalize_value", "dedup_child_rows"]
+
+    @pytest.mark.parametrize("name", [*TOOLKIT, "build_lance_filter"])
+    def test_the_name_is_listed_and_resolves(self, name):
+        import hypergraph.materialization as materialization
+
+        assert name in materialization.__all__
+        assert getattr(materialization, name) is not None
+
+    def test_no_name_of_it_loads_the_optional_store(self):
+        """``build_lance_filter`` sits beside ``LanceDBStore`` behind the optional extra; the others need none."""
+        script = (
+            "import sys; sys.modules['lancedb'] = None; import hypergraph.materialization as m; "
+            f"[getattr(m, name) for name in {self.TOOLKIT!r}]\n"
+            "try: m.build_lance_filter\n"
+            "except ImportError: print('needs the extra')"
+        )
+        done = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=120)
+        assert (done.returncode, done.stdout.strip()) == (0, "needs the extra"), done.stderr
+
+    def test_the_filter_reads_a_predicate_as_the_shipped_store_does(self):
+        from hypergraph.materialization import build_lance_filter
+
+        assert build_lance_filter([("name", "eq", "it's"), ("page", "in", [1, 2])]) == "`name` = 'it''s' AND `page` IN (1, 2)"

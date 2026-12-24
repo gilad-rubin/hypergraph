@@ -61,7 +61,7 @@ def _sql_literal(val: Any) -> str:
     return str(val)
 
 
-def _build_lance_filter(where: RowPredicate) -> str:
+def build_lance_filter(where: RowPredicate) -> str:
     """Convert RowPredicate to a LanceDB SQL-like filter string."""
     op_map = {"eq": "=", "ne": "!=", "lt": "<", "lte": "<=", "gt": ">", "gte": ">="}
     clauses = []
@@ -243,7 +243,7 @@ class LanceDBStore(TableStore):
         matching = len(_apply_arrow_predicate(at, where))
         if matching == 0:
             return 0
-        filter_expr = _build_lance_filter(where)
+        filter_expr = build_lance_filter(where)
         tbl.delete(filter_expr)
         return matching
 
@@ -319,7 +319,7 @@ class LanceDBStore(TableStore):
             self._tables[table_name] = tbl
         q = tbl.search(list(query_vector), vector_column_name=vector_column)
         if where:
-            q = q.where(_build_lance_filter(where), prefilter=True)
+            q = q.where(build_lance_filter(where), prefilter=True)
         if limit is not None:
             q = q.limit(limit)
         return q.to_list()

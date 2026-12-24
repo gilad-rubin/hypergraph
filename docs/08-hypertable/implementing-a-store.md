@@ -116,6 +116,19 @@ The store treats HyperTable's internal fields as ordinary physical values:
 These fields never cross the public row-read boundary. The table reconstructs
 typed receipts, waiting rows, errors, and `PauseInfo` objects above the store.
 
+## The helpers the shipped stores use
+
+Import these from `hypergraph.materialization`; the modules behind them are private.
+
+| Name | What it does |
+|---|---|
+| `python_type_to_arrow(tp)` | The PyArrow type a column of this Python type is stored as |
+| `normalize_value(value)` | A stored NumPy or Arrow value as plain Python |
+| `is_internal_column(name)` | Whether HyperTable owns the column, so a public row leaves it out |
+| `RECIPE_COLUMN` | The column holding the recipe each row was derived with |
+| `dedup_child_rows(rows, identity)` | The newest write of each parent and child identity |
+| `build_lance_filter(where)` | A predicate as a LanceDB filter (needs the `materialization` extra) |
+
 ## Optional capabilities
 
 Implement `search()` for vector retrieval. Implement both `save_manifest()`

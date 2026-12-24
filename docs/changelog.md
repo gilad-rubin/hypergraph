@@ -4,6 +4,11 @@
 
 ### Added
 
+- **HyperTable: the helpers a store outside this package needs are public.** `RECIPE_COLUMN`,
+  `is_internal_column`, `python_type_to_arrow`, `normalize_value`, `dedup_child_rows` and `build_lance_filter`
+  (once the private `_build_lance_filter`; it needs the `materialization` extra) import from
+  `hypergraph.materialization`.
+
 - **HyperTable: `rederive_row(id)`, a forced re-derive of one row.** Every
   other write reuses what is stored where the inputs match, and
   `rederive(column)` reaches one column across the whole table. `rederive_row`
