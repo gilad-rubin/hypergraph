@@ -434,6 +434,23 @@ was recreated, so they are not links.
 
 ### Fixed
 
+- **A loop takes an answer that repeats.** An interrupt's answer equal to the one before it was treated as no change, so
+  the loop's next node did not run and the run completed early: `["again", "again", "again"]` ended after two rounds. Each
+  answer now counts once, whatever its value, at the root and in nested graphs. An outer loop around a nested graph that
+  asks a question also takes the answer of its second and later rounds, where it used to ask again.
+
+- **HyperTable: two branches of a child graph can write one column.** A child graph whose gate picks between two nodes with
+  the same `output_name` failed its first insert with a duplicate column. It now stores one column, as the root table does.
+
+- **HyperTable: a column several branches write keeps the stamp of the branch that ran.** An update to an unrelated input
+  used to put the other branch's provenance on it. A column added by `rederive(column, missing_only=True)` also takes the
+  type its branches declare; it was always text.
+
+- **HyperTable: a child table reads a renamed input by its new name.** With `rename_inputs(m="pm")` on the mapped node, the
+  child ignored a bound `pm`: it ran with another node's `m`, or failed with `MissingInputError`. It now runs with `pm`,
+  re-derives when `pm` changes and stays as it is when `m` does. A mapped item may also use the new name for its fields.
+  Child rows of a mapped node with no renamed input keep their stamps; rows derived with the wrong value re-derive once.
+
 - **A graph can hold the list its map spreads.** `runner.map(graph.bind(question=[...]), map_over="question")` failed with
   `KeyError`, and so did a `GraphNode` mapped over a list its own graph binds. Every runner now spreads the bound list,
   and a list passed to the call overrides it; `map_iter` warns of an override once, not once per item. On `DaftRunner`, a
