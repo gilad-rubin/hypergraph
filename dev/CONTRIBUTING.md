@@ -232,6 +232,5 @@ src/hypergraph/    # Library source
 tests/             # Test suite (70+ files)
 docs/              # User-facing documentation
 dev/               # Internal development guidance (you are here)
-specs/             # Design specifications
 scripts/           # Utility scripts and runnable examples
 ```

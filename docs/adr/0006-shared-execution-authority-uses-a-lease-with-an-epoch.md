@@ -1,12 +1,8 @@
 # Shared execution authority uses a lease with an epoch
 
-**Status:** Accepted on 2026-07-23 at the durable-host amendment sitting
-(decisions and provenance: `docs/research/2026-07-23-durable-host-amendments.md`;
-delivery contract: `docs/prd/0017-durable-host-v1-program.md`). Amendments
-A6 and A10 folded on 2026-07-24 (Durable Host V1 ticket 01). Derived
-independently by all three clean-room designs and the anchored review
-(`docs/research/2026-07-21-cleanroom-durable-host-experiment.md`); risk
-analysis in `docs/research/2026-07-21-durable-host-canon-grill.md`.
+**Status:** Accepted on 2026-07-23 at the durable-host amendment sitting.
+Amendments A6 and A10 folded on 2026-07-24 (Durable Host V1 ticket 01). Derived
+independently by all three clean-room designs and the anchored review.
 
 **The tier boundary below is superseded (2026-08-05).** SQLite now claims
 with a lease: `host_submissions.claimed_by` / `lease_until`, renewed by the

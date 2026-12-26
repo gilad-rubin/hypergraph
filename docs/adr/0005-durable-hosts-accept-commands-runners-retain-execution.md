@@ -1,11 +1,8 @@
 # Durable hosts accept commands; runners retain execution semantics
 
-**Status:** Accepted on 2026-07-23 at the durable-host amendment sitting
-(decisions and provenance: `docs/research/2026-07-23-durable-host-amendments.md`;
-delivery contract: `docs/prd/0017-durable-host-v1-program.md`). Amendments
-A1–A16 folded on 2026-07-24 (Durable Host V1 ticket 01). Grounded in the
-three-model clean-room convergence (`docs/research/2026-07-21-cleanroom-durable-host-experiment.md`)
-and the canon grill (`docs/research/2026-07-21-durable-host-canon-grill.md`).
+**Status:** Accepted on 2026-07-23 at the durable-host amendment sitting.
+Amendments A1–A16 folded on 2026-07-24 (Durable Host V1 ticket 01). Grounded in the
+three-model clean-room convergence and the canon grill.
 Extends — never supersedes — ADR 0004: handles stay process-local live
 control.
 
@@ -138,7 +135,7 @@ deploys happen with runs in flight. The missing layer is a durable home for
 
 - External engines as the durability layer (Temporal/DBOS/Restate — replay
   engines must own control flow; DBOS is a process singleton whose OSS
-  recovery has no fleet failover): `docs/research/2026-07-21-durable-execution-landscape.md`.
+  recovery has no fleet failover).
 - A durable `ExecutionHandle`: rejected by ADR 0004; receipts carrying inert
   refs plus watch are the durable surfaces.
 - Engine-backed host internals (DBOS as dedicated worker) remain a possible
@@ -150,6 +147,6 @@ deploys happen with runs in flight. The missing layer is a durable home for
 - The notebook→production path is construction-time only: the same graphs
   and verbs run against a local (SQLite) or shared (Postgres) Run Home.
 - The host is fully usable without superposition; sp joins later by
-  reference (`docs/research/2026-07-21-superposition-relationship.md`).
+  reference.
 - PRD 0010 (durable pause slots) no longer gates the local Host wedge (A1);
   it gates only the `answer()` verb and scheduled answers.

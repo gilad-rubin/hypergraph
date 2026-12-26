@@ -1,11 +1,9 @@
 # Durable runs pin compatibility and migrate by explicit fork
 
 **Status:** Accepted on 2026-07-23 at the durable-host amendment sitting,
-with the version-identity open question resolved as recorded below
-(decisions and provenance: `docs/research/2026-07-23-durable-host-amendments.md`;
-delivery contract: `docs/prd/0017-durable-host-v1-program.md`). Amendment
-A16 folded on 2026-07-24 (Durable Host V1 ticket 01). Grounded in the
-clean-room convergence and canon grill (`docs/research/2026-07-21-*.md`).
+with the version-identity open question resolved as recorded below.
+Amendment A16 folded on 2026-07-24 (Durable Host V1 ticket 01). Grounded in the
+clean-room convergence and canon grill.
 
 ## Context
 

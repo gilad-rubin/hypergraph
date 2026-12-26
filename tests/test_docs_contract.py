@@ -1432,10 +1432,9 @@ def test_durable_host_docs_pin_public_contract() -> None:
         assert not hasattr(RunRef, verb), f"RunRef must stay inert; found {verb}"
         assert not hasattr(BatchRef, verb), f"BatchRef must stay inert; found {verb}"
 
-    # The prototype and reference page agree on the typed waiting vocabulary.
-    prototype = _read("docs/prd/durable-host-v1-decision-prototype.md")
+    # The reference page names the whole typed waiting vocabulary.
     for member in WaitingCondition:
-        assert f"WaitingCondition.{member.name}" in prototype or member.name in host_api
+        assert member.name in host_api
 
     # Ticket 12: the two admission controls are documented, and never as one.
     from hypergraph import ProcessLocalLimiter

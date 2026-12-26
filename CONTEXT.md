@@ -168,7 +168,7 @@ _Avoid_: Stopped result, skipped run
 
 ## Durable host
 
-Vocabulary for the Durable Host V1 program ([PRD 0017](docs/prd/0017-durable-host-v1-program.md); decisions in ADRs 0005–0008 and the [2026-07-23 amendment package](docs/research/2026-07-23-durable-host-amendments.md)). Shipped behavior, not intent: `serve()`, `Host`, `HostRuntime`, `RunHome`, `RunHomeClient`, and `RunHomeReadModel` are public API — see [Host](docs/06-api-reference/host.md). The one term below that is still intent is **Unknown effect outcome**: declared-effect nodes are PRD 0014, `BoundaryState.UNKNOWN_EFFECT` is reserved for them, and nothing writes the `dispatched_at` mark that would produce one yet.
+Vocabulary for the Durable Host V1 program (decisions in ADRs 0005–0008). Shipped behavior, not intent: `serve()`, `Host`, `HostRuntime`, `RunHome`, `RunHomeClient`, and `RunHomeReadModel` are public API — see [Host](docs/06-api-reference/host.md). The one term below that is still intent is **Unknown effect outcome**: declared-effect nodes are PRD 0014, `BoundaryState.UNKNOWN_EFFECT` is reserved for them, and nothing writes the `dispatched_at` mark that would produce one yet.
 
 **Definition**:
 A root graph bound to its runner and deployment identity, accepted by `serve(...)`. New submission is **graph-first**: it passes the served `Graph` object, which resolves to its Definition by name and structural hash. A name string is never a selector.

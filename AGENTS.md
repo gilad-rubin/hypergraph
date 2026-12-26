@@ -94,7 +94,6 @@ Load deeper docs only when relevant:
 - Viz-specific guidance: `src/hypergraph/viz/AGENTS.md`
 - Debugging workflows: `docs/05-how-to/debug-workflows.md`
 - Widget UX preferences: `dev/WIDGET-PREFERENCES.md`
-- Specs: `specs/reviewed/`, `specs/not_reviewed/`
 
 Convention:
 - Any directory with `AGENTS.md` should also expose `CLAUDE.md -> AGENTS.md` symlink for tool compatibility.

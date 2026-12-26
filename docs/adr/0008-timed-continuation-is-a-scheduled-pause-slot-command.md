@@ -1,11 +1,8 @@
 # Timed continuation is a scheduled pause-slot command, not a retry
 
-**Status:** Accepted on 2026-07-23 at the durable-host amendment sitting
-(decisions and provenance: `docs/research/2026-07-23-durable-host-amendments.md`;
-delivery contract: `docs/prd/0017-durable-host-v1-program.md`). Amendments
-A8 and A11 folded on 2026-07-24 (Durable Host V1 ticket 01). Constrained by
-the locked retry/timeout contract (`docs/research/2026-07-14-retry-timeout-contract.md`)
-and the canon grill finding that a bare `wake_at` column is unsound.
+**Status:** Accepted on 2026-07-23 at the durable-host amendment sitting.
+Amendments A8 and A11 folded on 2026-07-24 (Durable Host V1 ticket 01). Constrained by
+the locked retry/timeout contract and the canon grill finding that a bare `wake_at` column is unsound.
 
 ## Context
 

@@ -31,7 +31,3 @@ Direct file edits to `docs/`. User reviews via `git diff`.
 ## Learning
 
 Store patterns in `docs/DOC_STYLE.md` (version controlled).
-
-## Out of Scope
-
-`specs/` directory
