@@ -12,7 +12,7 @@ from dataclasses import fields, is_dataclass
 from datetime import datetime
 from enum import Enum
 from types import CodeType
-from typing import Any
+from typing import Any, TypeGuard
 
 
 def ensure_tuple(value: str | tuple[str, ...]) -> tuple[str, ...]:
@@ -256,7 +256,7 @@ def component_settings_payload(component: Any) -> str | None:
     return _instance_fingerprint(component)
 
 
-def _takes_no_arguments(hook: Any) -> bool:
+def _takes_no_arguments(hook: Any) -> TypeGuard[Callable[[], Any]]:
     try:
         inspect.signature(hook).bind()
     except (TypeError, ValueError):
