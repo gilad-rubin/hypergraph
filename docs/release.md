@@ -4,18 +4,10 @@ Hypergraph's package release boundary is human-controlled. Automation builds
 and publishes artifacts, but it does not decide that a production release
 should exist.
 
-## Before and after
-
-Before:
+## Install
 
 ```bash
-pip install git+https://github.com/gilad-rubin/hypergraph.git
-```
-
-After the first beta is published:
-
-```bash
-pip install hypergraph-py
+pip install "hypergraph-py>=0.2.0b1"
 python -c 'import hypergraph; g = hypergraph.Graph([])'
 ```
 

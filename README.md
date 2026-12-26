@@ -35,17 +35,17 @@ A unified framework for Python workflow orchestration. DAG pipelines, agentic wo
 
 ## Installation
 
-The first beta publish is pending. Once it is available:
-
 ```bash
-uv add hypergraph-py
+uv add "hypergraph-py>=0.2.0b1"
 # or
-pip install hypergraph-py
+pip install "hypergraph-py>=0.2.0b1"
 ```
+
+The current release is a beta. Naming its version selects it without turning on pre-releases for your other dependencies.
 
 The distribution is named `hypergraph-py`; the Python import remains `hypergraph`.
 
-The base install runs graphs. Add an extra for what you need, for example `pip install "hypergraph-py[checkpoint]"`:
+The base install runs graphs. Add an extra for what you need, for example `pip install "hypergraph-py[checkpoint]>=0.2.0b1"`:
 
 | Extra | What it adds |
 |---|---|
