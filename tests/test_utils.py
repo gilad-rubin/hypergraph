@@ -535,6 +535,20 @@ class TestHashDefinitionBoundMethods:
         assert hash_definition(a.run) == hash_definition(b.run)
         assert hash_definition(a.run) != hash_definition(c.run)
 
+    def test_a_cache_key_that_needs_an_argument_is_not_an_identity_hook(self):
+        class Component:
+            def __init__(self, model: str):
+                self.model = model
+
+            def cache_key(self, prompt: str) -> str:
+                return f"{self.model}:{prompt}"
+
+            def run(self, x: int) -> int:
+                return x
+
+        assert hash_definition(Component("a").run) == hash_definition(Component("a").run)
+        assert hash_definition(Component("a").run) != hash_definition(Component("b").run)
+
     def test_frozen_frozenset_state_is_stable_across_hash_seeds(self, tmp_path):
         """Typed state must not inherit process-randomized container repr order."""
         script = tmp_path / "frozen_component.py"

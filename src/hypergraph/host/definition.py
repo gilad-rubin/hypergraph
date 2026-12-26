@@ -19,10 +19,11 @@ import json
 import warnings
 from collections.abc import Iterable
 from dataclasses import dataclass
+from enum import Enum
 from typing import TYPE_CHECKING, Any
 
-from hypergraph._utils import component_settings_payload
-from hypergraph.graph.validation import _values_equal
+from hypergraph._utils import _type_name, component_settings_payload
+from hypergraph.graph.validation import _is_array_or_table, _values_equal
 
 if TYPE_CHECKING:
     from hypergraph.graph import Graph
@@ -136,15 +137,24 @@ def _same_bound_value(served: Any, offered: Any) -> bool | None:
         return settings == component_settings_payload(offered)
     if hasattr(served, "__code__"):
         return None if served.__code__ == offered.__code__ else False
-    if type(served).__eq__ is object.__eq__:
+    if isinstance(served, type):
+        return None if _type_name(served) == _type_name(offered) else False
+    if _compares_by_identity(served):
         return None
+    if isinstance(served, Enum) or _is_array_or_table(served):
+        return False
     mine, theirs = _parts(served), _parts(offered)
     if mine.keys() != theirs.keys():
-        return None if any(type(key).__eq__ is object.__eq__ for key in (*mine, *theirs)) else False
+        return None if any(_compares_by_identity(key) for key in (*mine, *theirs)) else False
     if not mine:
         return None if type(served).__hash__ is None else False
     verdicts = {_same_bound_value(value, theirs[name]) for name, value in mine.items()}
     return next((verdict for verdict in (False, None) if verdict in verdicts), True)
+
+
+def _compares_by_identity(value: Any) -> bool:
+    """Whether ``==`` only says two values are separate objects. An Enum member is its own value."""
+    return type(value).__eq__ is object.__eq__ and not isinstance(value, Enum)
 
 
 def _parts(value: Any) -> dict[Any, Any]:

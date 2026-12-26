@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import enum
 import warnings
 from typing import Any
 
+import numpy as np
+import pandas as pd
 import pytest
 
 from hypergraph import AsyncRunner, BatchRef, Graph, HostRuntime, RunHome, RunHomeClient, RunRef, WaitingCondition, node, serve
@@ -30,6 +33,44 @@ class _KeyedClient(_LiveClient):
 
     def cache_key(self) -> str:
         return self.model
+
+
+class _ConfiguredClient(_LiveClient):
+    def __init__(self) -> None:
+        self._config = _LiveClient()
+
+
+class _ConfiguredByArgumentClient(_LiveClient):
+    def _config(self, section: str) -> str:
+        return section
+
+
+class _LabelledArray(np.ndarray):
+    pass
+
+
+class _Mode(enum.Enum):
+    FAST = "fast"
+    SLOW = "slow"
+
+
+def _class_with_hooks() -> type:
+    class Hooked:
+        __component_config__ = property(lambda self: "settings")
+
+        def _config(self) -> str:
+            return "settings"
+
+        def cache_key(self) -> str:
+            return "settings"
+
+    return Hooked
+
+
+def _labelled(cells: list[float]) -> _LabelledArray:
+    array = np.array(cells).view(_LabelledArray)
+    array.label = "scores"
+    return array
 
 
 def _shout(text: str) -> str:
@@ -322,8 +363,41 @@ class TestIncrementalHostDefinitions:
             ({"part": [_KeyedClient("a")]}, {"part": [_KeyedClient("b")]}),
             ({"part": [_LiveClient(), 1]}, {"part": [_LiveClient(), 2]}),
             ({"part": _shout}, {"part": _whisper}),
+            ({"part": _KeyedClient}, {"part": _LiveClient}),
+            ({"part": _Mode.FAST}, {"part": _Mode.SLOW}),
+            ({"part": {_Mode.FAST: 1}}, {"part": {_Mode.SLOW: 1}}),
+            ({"part": pd.DataFrame({"k": [1, 2]})}, {"part": pd.DataFrame({"k": [3, 4]})}),
+            ({"part": pd.DataFrame({"k": [1, 2]})}, {"part": pd.DataFrame({"j": [1, 2]})}),
+            ({"part": [pd.DataFrame({"k": [1, 2]})]}, {"part": [pd.DataFrame({"k": [3, 4]})]}),
+            ({"part": pd.Series([1, 2])}, {"part": pd.Series([1, 3])}),
+            ({"part": np.array([[1, 2], [3, 4]])}, {"part": np.array([[1, 2], [3, 5]])}),
+            ({"part": np.ones((2, 2))}, {"part": np.ones(2)}),
+            ({"part": np.array([])}, {"part": np.array([1.0])}),
+            ({"part": _labelled([1.0, 2.0])}, {"part": _labelled([1.0, 3.0])}),
         ],
-        ids=["value", "unbound", "newly-bound", "type", "list", "dataclass", "cache_key", "nested-cache_key", "beside-a-live-part", "function"],
+        ids=[
+            "value",
+            "unbound",
+            "newly-bound",
+            "type",
+            "list",
+            "dataclass",
+            "cache_key",
+            "nested-cache_key",
+            "beside-a-live-part",
+            "function",
+            "class",
+            "enum",
+            "enum-key",
+            "table",
+            "table-columns",
+            "nested-table",
+            "series",
+            "array",
+            "array-that-broadcasts",
+            "empty-array",
+            "array-with-attributes",
+        ],
     )
     async def test_other_bound_values_cannot_take_a_served_name(self, tmp_path, nested, served, offered):
         runtime = HostRuntime(tmp_path / "runs.db")
@@ -337,8 +411,34 @@ class TestIncrementalHostDefinitions:
     @pytest.mark.parametrize("nested", [False, True], ids=["root", "nested"])
     @pytest.mark.parametrize(
         "build",
-        [lambda: 2, lambda: ["a", {"b": 1}], lambda: _Settings("a"), lambda: _KeyedClient("a"), lambda: [_KeyedClient("a")], lambda: _shout],
-        ids=["value", "container", "dataclass", "cache_key", "nested-cache_key", "function"],
+        [
+            lambda: 2,
+            lambda: ["a", {"b": 1}],
+            lambda: _Settings("a"),
+            lambda: _KeyedClient("a"),
+            lambda: [_KeyedClient("a")],
+            lambda: _shout,
+            lambda: _Mode.FAST,
+            lambda: pd.DataFrame({"k": [1.0, None]}),
+            lambda: [pd.DataFrame({"k": [1, 2]})],
+            lambda: pd.Series([1, 2]),
+            lambda: np.array([[1, 2], [3, 4]]),
+            lambda: np.array([1.0, np.nan]),
+        ],
+        ids=[
+            "value",
+            "container",
+            "dataclass",
+            "cache_key",
+            "nested-cache_key",
+            "function",
+            "enum",
+            "table",
+            "nested-table",
+            "series",
+            "array",
+            "array-with-nan",
+        ],
     )
     async def test_a_rebuilt_graph_with_the_same_bound_values_is_the_same_definition(self, tmp_path, nested, build):
         runtime = HostRuntime(tmp_path / "runs.db")
@@ -352,8 +452,16 @@ class TestIncrementalHostDefinitions:
 
     @pytest.mark.parametrize(
         "build",
-        [lambda: _LiveClient(), lambda: [_LiveClient()], lambda: {_LiveClient()}, lambda: _LiveClient().call],
-        ids=["object", "list", "set", "method"],
+        [
+            lambda: _LiveClient(),
+            lambda: [_LiveClient()],
+            lambda: {_LiveClient()},
+            lambda: _LiveClient().call,
+            lambda: _ConfiguredClient(),
+            lambda: _ConfiguredByArgumentClient(),
+            _class_with_hooks,
+        ],
+        ids=["object", "list", "set", "method", "config-attribute", "config-with-an-argument", "class-with-hooks"],
     )
     async def test_a_rebuild_over_a_fresh_live_part_keeps_the_served_one_and_says_so(self, tmp_path, build):
         runtime = HostRuntime(tmp_path / "runs.db")

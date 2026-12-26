@@ -299,6 +299,12 @@ class ConfiguredTagger(Tagger):
         return {"model": self.model}
 
 
+class TaggerHoldingAConfig(Tagger):
+    def __init__(self, model: str) -> None:
+        super().__init__(model)
+        self._config = Tagger(model)
+
+
 @dataclasses.dataclass
 class TaggerSettings:
     model: str
@@ -329,8 +335,8 @@ TAGGER_PLACEMENTS = pytest.mark.parametrize("build", [_tagger_on_the_root, _tagg
 @TAGGER_PLACEMENTS
 @pytest.mark.parametrize(
     "tagger",
-    [Tagger("a"), TaggerSettings("a"), [Tagger("a")], {"first": KeyedTagger("a")}],
-    ids=["object", "dataclass", "list", "dict"],
+    [Tagger("a"), TaggerHoldingAConfig("a"), TaggerSettings("a"), [Tagger("a")], {"first": KeyedTagger("a")}],
+    ids=["object", "config-attribute", "dataclass", "list", "dict"],
 )
 def test_a_bound_value_the_recipe_cannot_see_is_named_when_the_table_is_built(tmp_path, build, tagger):
     kind = type(tagger).__name__

@@ -213,7 +213,7 @@ def _instance_fingerprint(instance: Any) -> str | None:
     is accessible (e.g. ``__slots__`` without ``__dict__``).
     """
     cache_key = getattr(instance, "cache_key", None)
-    if callable(cache_key):
+    if _takes_no_arguments(cache_key):
         source = "cache_key"
         state = cache_key()
     else:
@@ -245,7 +245,10 @@ def is_function(value: Any) -> bool:
 
 def component_settings_payload(component: Any) -> str | None:
     """The settings a component reports about itself, or None when it has no identity hook."""
-    config = getattr(component, "__component_config__", None) or (component._config() if hasattr(component, "_config") else None)
+    if isinstance(component, type):
+        return None
+    hook = getattr(component, "_config", None)
+    config = getattr(component, "__component_config__", None) or (hook() if _takes_no_arguments(hook) else None)
     if config is not None:
         return str(config)
     if is_function(component) or not _takes_no_arguments(getattr(component, "cache_key", None)):
@@ -307,7 +310,7 @@ def _canonicalize(value: Any, *, active: set[int]) -> Any:
             }
 
         cache_key = getattr(value, "cache_key", None)
-        if callable(cache_key):
+        if _takes_no_arguments(cache_key):
             return {
                 "type": _type_name(value_type),
                 "via": "cache_key",
@@ -330,7 +333,7 @@ def _canonicalize(value: Any, *, active: set[int]) -> Any:
             }
 
         model_dump = getattr(value, "model_dump", None)
-        if callable(model_dump):
+        if _takes_no_arguments(model_dump):
             return {
                 "type": _type_name(value_type),
                 "via": "model_dump",

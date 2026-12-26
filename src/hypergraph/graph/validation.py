@@ -198,21 +198,34 @@ def _check_default_values_match(param: str, with_default: list[tuple[Any, str]])
 
 
 def _values_equal(a: Any, b: Any) -> bool:
-    """Compare two values, handling types like numpy arrays gracefully.
+    """Compare two values: identity first, then content.
 
-    Uses identity check first, then equality. Falls back to False if
-    comparison fails or returns ambiguous results.
+    Falls back to False if the comparison fails or answers with anything but one truth value.
     """
     if a is b:
         return True
     try:
+        if type(a) is type(b) and _is_array_or_table(a):
+            return _same_cells(a, b)
         equal = a == b
-        # Handle numpy-like arrays that return non-scalar from ==
-        if hasattr(equal, "__iter__"):
-            return all(equal)
-        return bool(equal)
-    except (ValueError, TypeError):
+        return not hasattr(equal, "__iter__") and bool(equal)
+    except Exception:
         return False
+
+
+def _is_array_or_table(value: Any) -> bool:
+    """Whether a value's ``==`` answers per cell, as numpy arrays and pandas tables do."""
+    kind = type(value)
+    if kind.__eq__ is object.__eq__:
+        return False
+    return callable(getattr(kind, "equals", None)) or (hasattr(kind, "shape") and callable(getattr(kind, "all", None)))
+
+
+def _same_cells(a: Any, b: Any) -> bool:
+    """Whether two arrays or tables of one type hold the same cells; NaN matches NaN."""
+    if hasattr(a, "equals"):
+        return bool(a.equals(b))
+    return a.shape == b.shape and bool(((a == b) | ((a != a) & (b != b))).all())
 
 
 def _validate_types(nodes: dict[str, HyperNode], nx_graph: nx.DiGraph) -> None:
