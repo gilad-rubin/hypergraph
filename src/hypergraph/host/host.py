@@ -77,7 +77,7 @@ from hypergraph.host.views import (
     TERMINAL_WORKFLOW_STATUSES,
     is_child_settled,
 )
-from hypergraph.host.worker import _drain
+from hypergraph.host.worker import _drain, hold_worker_name
 from hypergraph.runners._shared.state_restore import RESERVED_WORKFLOW_ID_CHAR, workflow_id_is_reserved
 from hypergraph.runners._shared.stop import WorkerStop, reset_worker_stop, set_worker_stop
 
@@ -1081,7 +1081,12 @@ class Host:
         Startup adopts this ``worker_id``'s own outstanding claims
         immediately — this process IS that worker and is executing nothing —
         so a supervised restart resumes as promptly as it did under the
-        lock. Every later pass adopts only claims whose lease has EXPIRED,
+        lock. It may say so because it holds the NAME for as long as it
+        runs, through a small lock file beside the database that the OS
+        releases when the process dies. A second worker started under a name
+        somebody alive holds is not that worker: it runs under a name of its
+        own (``"<worker_id>@<random>"``), adopts nothing on sight, and logs a
+        warning. Every later pass adopts only claims whose lease has EXPIRED,
         and never its own. On ``shutdown()`` or cancellation the loop stops
         claiming, awaits active runs up to ``drain_timeout``, cancels the
         rest, surrenders whatever leases it still holds so another worker
@@ -1110,7 +1115,7 @@ class Host:
         Args:
             worker_id: This worker's stable name. It is written onto every
                 claim it takes, so a restart under the same name reclaims
-                its own work at once; two live workers must not share one.
+                its own work at once. Give every live worker its own.
             poll_interval: Idle sleep between claim scans.
             drain_timeout: How long ``shutdown()`` awaits in-flight runs
                 before cancelling them.
@@ -1125,6 +1130,11 @@ class Host:
             raise ValueError("work_forever() requires a non-empty worker_id string.")
         if lease_ttl <= 0:
             raise ValueError(f"work_forever() lease_ttl must be a positive number of seconds, got {lease_ttl!r}.")
+        with hold_worker_name(self._home._worker_lock_base(), worker_id) as held_name:
+            await self._work_as(held_name, poll_interval=poll_interval, drain_timeout=drain_timeout, lease_ttl=lease_ttl)
+
+    async def _work_as(self, worker_id: str, *, poll_interval: float, drain_timeout: float, lease_ttl: float) -> None:
+        """The worker loop, under the name this process holds."""
         stop_event = asyncio.Event()
         self._stop_event = stop_event
         self._worker_loop = asyncio.get_running_loop()

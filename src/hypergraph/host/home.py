@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import tempfile
 import threading
 from collections.abc import Collection, Sequence
 from contextvars import ContextVar, Token
@@ -23,6 +24,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from hypergraph.checkpointers.base import CheckpointPolicy, _check_settlement
 
@@ -350,8 +352,9 @@ def _reclaim_predicate(now_iso: str, worker_id: str | None, adopt_own: bool) -> 
 
     ``adopt_own=True`` is the STARTUP form. It adopts any expired lease plus
     every claim this ``worker_id`` itself holds, at any lease. This process
-    IS that worker: it has just started, it is demonstrably executing
-    nothing, so waiting out its own dead incarnation's lease would be a
+    IS that worker (``worker.hold_worker_name`` gives a name to one live
+    process), it has just started, it is demonstrably executing nothing, so
+    waiting out its own dead incarnation's lease would be a
     delay it imposes on itself for no information. That is also what keeps a
     supervised restart as prompt as it was under the exclusive lock.
 
@@ -1068,6 +1071,12 @@ class RunHome(SqliteCheckpointer):
     def uri(self) -> str:
         """The Home URI string as passed to ``open()`` (used in refs)."""
         return self._path
+
+    def _worker_lock_base(self) -> str:
+        """What this Home's worker-name lock files are named after: the file SQLite opened."""
+        with self._sync_lock:
+            (_seq, _name, database_file) = self._sync_db().execute("PRAGMA database_list").fetchone()
+        return database_file or str(Path(tempfile.gettempdir()) / urlsplit(self._connect_path).path)
 
     @property
     def max_active_runs(self) -> int | None:
