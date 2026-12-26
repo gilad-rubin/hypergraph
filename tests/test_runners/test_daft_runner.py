@@ -89,6 +89,20 @@ def test_daft_runner_handles_bound_inputs_inside_nested_map_over():
     assert result["scored"] == [3, 12, 30]
 
 
+@pytest.mark.parametrize("values", [None, {"x": [4, 5]}], ids=["bound", "override"])
+def test_daft_runner_maps_over_a_bound_list(values):
+    graph = Graph([double], name="bound_batch").bind(x=[1, 2, 3])
+
+    assert DaftRunner().map(graph, values, map_over="x")["doubled"] == ([8, 10] if values else [2, 4, 6])
+
+
+def test_daft_runner_run_value_overrides_a_bound_one():
+    graph = Graph([combine], name="overridden").bind(b="bound")
+
+    assert DaftRunner().run(graph, {"a": 1, "b": "given"})["combined"] == "1:given"
+    assert DaftRunner().run(graph, {"a": 1})["combined"] == "1:bound"
+
+
 def test_daft_runner_continue_mode_preserves_failures():
     @node(output_name="safe_double")
     def maybe_fail(x: int) -> int:

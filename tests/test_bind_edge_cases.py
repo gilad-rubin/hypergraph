@@ -1,5 +1,7 @@
 """Tests for bind/unbind edge cases."""
 
+import re
+
 import pandas as pd
 import pytest
 
@@ -556,8 +558,8 @@ class TestBindWithGraphNode:
         result = runner.run(outer, {"x": 5})
         assert result["result"] == 15
 
-    def test_outer_bind_overrides_inner(self):
-        """Outer graph bind can override inner graph binding."""
+    def test_a_run_value_overrides_an_inner_bind_and_a_parent_bind_is_refused(self):
+        """A run may override a nested bind out loud; a second bind of its address is an error."""
         from hypergraph.runners.sync import SyncRunner
 
         @node(output_name="result")
@@ -580,12 +582,8 @@ class TestBindWithGraphNode:
             result = runner.run(outer, {"x": 5, "factor": 3})
         assert result["result"] == 15
 
-        # Outer bind at the same projected flat address wins over the inner bind.
-        outer_bound = outer.bind(factor=4)
-        with pytest.warns(UserWarning, match="Parent bind.*factor.*overrides nested bind"):
-            assert outer_bound.inputs.bound == {"factor": 4}
-        result = runner.run(outer_bound, {"x": 5})
-        assert result["result"] == 20
+        with pytest.raises(GraphConfigError, match="Cannot bind 'factor' on the parent"):
+            outer.bind(factor=4)
 
     def test_conflicting_flat_sibling_inner_binds_error(self):
         @node(output_name="a")
@@ -618,6 +616,161 @@ class TestBindWithGraphNode:
         assert "table" in Graph([inner_a.as_node(), same.as_node()]).inputs.bound
         with pytest.raises(GraphConfigError, match="Conflicting nested binds"):
             Graph([inner_a.as_node(), other.as_node()])
+
+
+@node(output_name="answer")
+def ask(question: str, model: str) -> str:
+    return f"{model}:{question}"
+
+
+@node(output_name="answer")
+def ask_with_default(question: str, model: str = "default") -> str:
+    return f"{model}:{question}"
+
+
+@node(output_name="critique")
+def criticize(question: str, model: str) -> str:
+    return f"{model} criticizes {question}"
+
+
+@node(output_name="summary")
+def summarize(answer: str, model: str) -> str:
+    return f"{model}({answer})"
+
+
+def _researcher(**boundary):
+    return Graph([ask], name="researcher").bind(model="inner").as_node(**boundary)
+
+
+class TestOneGraphOwnsABinding:
+    """A nested graph that binds an input owns it: no enclosing graph may bind that address too.
+
+    The enclosing value used to win with a ``UserWarning``, so one of the two
+    declared values was silently out of use.
+    """
+
+    @pytest.mark.parametrize("value", ["inner", "outer"])
+    @pytest.mark.parametrize(
+        ("child", "address", "binding"),
+        [
+            pytest.param(lambda: _researcher(), "model", lambda v: {"model": v}, id="flat"),
+            pytest.param(lambda: _researcher(namespaced=True), "researcher.model", lambda v: {"researcher.model": v}, id="dotted"),
+            pytest.param(lambda: _researcher(namespaced=True), "researcher.model", lambda v: {"researcher": {"model": v}}, id="nested-dict"),
+            pytest.param(lambda: _researcher().rename_inputs(model="llm"), "llm", lambda v: {"llm": v}, id="renamed"),
+            pytest.param(lambda: _researcher(namespaced=True).expose(model="llm"), "llm", lambda v: {"llm": v}, id="exposed"),
+        ],
+    )
+    def test_a_parent_bind_over_a_nested_one_is_refused(self, child, address, binding, value):
+        from hypergraph.runners.sync import SyncRunner
+
+        parent = Graph([child()], name="parent")
+        refusal = f"Cannot bind {address!r} on the parent. GraphNode 'researcher' already binds 'model'."
+
+        with pytest.raises(GraphConfigError, match=re.escape(refusal)):
+            parent.bind(binding(value))
+
+        assert parent.inputs.bound == {address: "inner"}
+        (question,) = parent.inputs.required
+        assert list(SyncRunner().run(parent, {question: "q"}).values.values()) == ["inner:q"]
+
+    def test_a_refused_bind_leaves_the_graphs_other_bindings_as_they_were(self):
+        parent = Graph([_researcher(), criticize.rename_inputs(model="critic")]).bind(critic="strict")
+
+        with pytest.raises(GraphConfigError, match="already binds 'model'"):
+            parent.bind(critic="kind", model="outer")
+
+        assert parent.inputs.bound == {"critic": "strict", "model": "inner"}
+
+    def test_the_binding_lifts_to_the_parent_once_its_owner_drops_it(self):
+        from hypergraph.runners.sync import SyncRunner
+
+        inner = Graph([ask], name="researcher").bind(model="inner")
+        lifted = Graph([inner.unbind("model").as_node()]).bind(model="outer")
+
+        assert SyncRunner().run(lifted, {"question": "q"})["answer"] == "outer:q"
+        assert inner.inputs.bound == {"model": "inner"}
+
+    def test_a_binding_two_levels_down_is_refused_and_lifts_from_its_owner(self):
+        from hypergraph.runners.sync import SyncRunner
+
+        def outer(case: Graph) -> Graph:
+            return Graph([Graph([case.as_node(name="case")], name="middle").as_node(name="step")], name="outer")
+
+        case = Graph([ask], name="case").bind(model="inner")
+
+        with pytest.raises(GraphConfigError, match="GraphNode 'step' already binds 'model'"):
+            outer(case).bind(model="outer")
+        lifted = outer(case.unbind("model")).bind(model="outer")
+        assert SyncRunner().run(lifted, {"question": "q"})["answer"] == "outer:q"
+
+    def test_unbinding_the_parent_does_not_reach_into_the_nested_graph(self):
+        parent = Graph([_researcher()])
+
+        assert parent.unbind("model").inputs.bound == {"model": "inner"}
+
+    def test_one_name_at_two_addresses_is_two_bindings(self):
+        from hypergraph.runners.sync import SyncRunner
+
+        graph = Graph([_researcher(namespaced=True).expose("question", "answer"), summarize]).bind(model="outer")
+
+        assert graph.inputs.bound == {"model": "outer", "researcher.model": "inner"}
+        assert SyncRunner().run(graph, {"question": "q"})["summary"] == "outer(inner:q)"
+
+    def test_a_namespaced_sibling_takes_the_parents_value(self):
+        from hypergraph.runners.sync import SyncRunner
+
+        careful = Graph([ask], name="careful").as_node(namespaced=True)
+        graph = Graph([_researcher(namespaced=True), careful]).bind({"careful.model": "outer"})
+
+        assert graph.inputs.bound == {"careful.model": "outer", "researcher.model": "inner"}
+        result = SyncRunner().run(graph, {"researcher.question": "q", "careful.question": "q"})
+        assert sorted(result.values.values()) == ["inner:q", "outer:q"]
+
+    def test_only_a_nested_bind_in_scope_owns_the_address(self):
+        from hypergraph.runners.sync import SyncRunner
+
+        parent = Graph([_researcher(), criticize])
+
+        with pytest.raises(GraphConfigError, match="already binds 'model'"):
+            parent.bind(model="outer")
+        narrowed = parent.select("critique").bind(model="outer")
+        assert SyncRunner().run(narrowed, {"question": "q"})["critique"] == "outer criticizes q"
+        with pytest.raises(GraphConfigError, match="already binds 'model'"):
+            _ = narrowed.select("answer", "critique").inputs
+
+    def test_rebinding_on_the_owner_replaces_its_value(self):
+        from hypergraph.runners.sync import SyncRunner
+
+        parent = Graph([Graph([ask], name="researcher").bind(model="first").bind(model="second").as_node()])
+
+        assert SyncRunner().run(parent, {"question": "q"})["answer"] == "second:q"
+
+    def test_a_nested_signature_default_is_not_a_binding(self):
+        from hypergraph.runners.sync import SyncRunner
+
+        parent = Graph([Graph([ask_with_default], name="researcher").as_node()]).bind(model="outer")
+
+        assert SyncRunner().run(parent, {"question": "q"})["answer"] == "outer:q"
+
+    def test_equal_sibling_bindings_still_run_as_one(self):
+        from hypergraph.runners.sync import SyncRunner
+
+        @node(output_name="first")
+        def first(question: str, settings: list) -> str:
+            return f"{settings}:{question}"
+
+        @node(output_name="second")
+        def second(question: str, settings: list) -> str:
+            return f"{settings}:{question}"
+
+        deep = Graph([Graph([first], name="deepest").bind(settings=["a"]).as_node()], name="deep").as_node()
+        beside = Graph([second], name="beside").bind(settings=["a"]).as_node()
+        parent = Graph([deep, beside])
+
+        result = SyncRunner().run(parent, {"question": "q"})
+        assert (result["first"], result["second"]) == ("['a']:q", "['a']:q")
+        with pytest.raises(GraphConfigError, match="Cannot bind 'settings' on the parent"):
+            parent.bind(settings=["a"])
 
 
 class TestBindWithGates:

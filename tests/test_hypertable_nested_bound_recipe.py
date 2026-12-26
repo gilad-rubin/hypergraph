@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest
 
-from hypergraph import Graph, node
+from hypergraph import Graph, GraphConfigError, ifelse, node
 from hypergraph.materialization import HyperTable
 from hypergraph.materialization._lancedb_store import LanceDBStore
 from hypergraph.materialization._recipe_journal import KIND_BOUND_VALUE
@@ -168,69 +168,118 @@ def test_two_levels_of_nesting_inside_a_mounted_child_rederive_to_the_new_value(
     assert v2.recipe_drift().stale_total == 0
 
 
-def test_a_root_bind_wins_over_the_child_value_it_shadows(tmp_path):
-    """One precedence rule, identity and execution alike.
-
-    When the same name is bound at the root AND on the mounted child graph, the
-    root's value is what runs (it flattens down onto the child graph). Two
-    tables differing only in the SHADOWED child value therefore derive identical
-    data and must carry identical recipe identities — reporting drift for a
-    value the run never honors would order a full re-derive that changes nothing.
-    """
-
-    def build(child_value: str, path) -> HyperTable:
-        inner = Graph([tag], name="per_page").bind(tag_value=child_value)
-        per_page = inner.as_node(name="pages").map_over("pages", identity="page_id")
-        return Graph([split, per_page]).bind(tag_value="ROOT").as_table(identity="doc_id", store=LanceDBStore(str(path)), runner=SyncRunner())
-
-    a, b = build("childA", tmp_path / "a"), build("childB", tmp_path / "b")
-    assert a.recipe_fingerprint() == b.recipe_fingerprint()
-    assert a._provenance_policy.root_fingerprint({"text": "alpha"}) == b._provenance_policy.root_fingerprint({"text": "alpha"})
-
-    a.insert(doc_id="d1", text="alpha")
-    assert [row["tagged"] for row in LanceDBStore(str(tmp_path / "a")).read_rows("page")] == ["ROOT:alpha"]
-
-    # Same store, rebuilt with the other shadowed value: the run is identical.
-    same = build("childB", tmp_path / "a")
-    drift = same.recipe_drift()
-    assert (drift.drifted, drift.children[0].drifted) == (0, 0)
-    assert same.sync([{"doc_id": "d1", "text": "alpha"}]).receipts[0].outcome.value == "skipped"
+def _tags(path) -> set[str]:
+    return {row["tagged"] for row in LanceDBStore(str(path)).read_rows("page")}
 
 
-def test_an_intermediate_bind_shadows_the_deeper_value_it_overrides(tmp_path):
-    """Outermost-wins is the rule at EVERY hop, not only the first one.
+def _rederives_only_on_a_new_value(build, stored, first: str, second: str) -> None:
+    """One value stored, the same value fresh, another value drifted, re-derived and fresh again."""
+    row = {"doc_id": "d1", "text": "alpha beta"}
+    build(first).insert(**row)
+    before = stored(build(first))
+    same = build(first)
+    assert same.recipe_drift().stale_total == 0
+    assert same.sync([row]).receipts[0].outcome.value == "skipped"
 
-    A binding on a middle graph overrides one on the graph nested inside it (the
-    graph layer says so out loud: "Parent bind for X overrides nested bind from
-    GraphNode Y"). Two tables differing only in that shadowed deepest value
-    therefore derive identical data, so they must be one recipe — otherwise the
-    shadow set stops growing after the first level and drift orders a re-derive
-    that rewrites the same bytes.
-    """
+    changed = build(second)
+    assert changed.recipe_fingerprint() != same.recipe_fingerprint()
+    assert changed.recipe_drift().stale_total > 0
+    assert changed.sync([row]).receipts[0].outcome.value != "skipped"
+    assert stored(changed) == {value.replace(first, second) for value in before} != before
+    assert changed.recipe_drift().stale_total == 0
+
+
+def test_a_value_a_child_graph_binds_is_lifted_to_the_table_not_bound_twice(tmp_path):
+    """One owner, identity and execution alike: the table never holds a child value it does not run."""
+
+    def graph(child: Graph) -> Graph:
+        return Graph([split, child.as_node(name="pages").map_over("pages", identity="page_id")])
+
+    owner = Graph([tag], name="per_page").bind(tag_value="child")
+    with pytest.raises(GraphConfigError, match="GraphNode 'pages' already binds 'tag_value'"):
+        graph(owner).bind(tag_value="root")
+
+    def build(value: str) -> HyperTable:
+        lifted = graph(owner.unbind("tag_value")).bind(tag_value=value)
+        return lifted.as_table(identity="doc_id", store=LanceDBStore(str(tmp_path)), runner=SyncRunner())
+
+    _rederives_only_on_a_new_value(build, lambda _: _tags(tmp_path), "root1", "root2")
+
+
+def test_a_value_the_deepest_graph_binds_is_lifted_to_a_middle_graph_not_bound_twice(tmp_path):
+    """One owner at every hop, not only the first one."""
 
     @node(output_name="shout")
     def shout(text: str, suffix: str) -> str:
         return text.upper() + suffix
 
-    def build(deepest_value: str, path) -> HyperTable:
-        deepest = Graph([shout], name="deepest").bind(suffix=deepest_value)
-        middle = Graph([deepest.as_node(name="inner")], name="middle").bind(suffix="MID")
-        return Graph([middle.as_node(name="outer")]).as_table(identity="doc_id", store=LanceDBStore(str(path)), runner=SyncRunner())
+    def middle(deepest: Graph) -> Graph:
+        return Graph([deepest.as_node(name="inner")], name="middle")
 
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        bang, question = build("!", tmp_path / "a"), build("?", tmp_path / "b")
-        bang.insert(doc_id="d1", text="hi")
-        question.insert(doc_id="d1", text="hi")
-        # The graph layer states the precedence out loud; identity must agree.
-        assert any("overrides nested bind" in str(w.message) for w in caught)
-        assert bang.get("d1")["shout"] == question.get("d1")["shout"] == "HIMID"
-        assert bang.recipe_fingerprint() == question.recipe_fingerprint()
+    owner = Graph([shout], name="deepest").bind(suffix="!")
+    with pytest.raises(GraphConfigError, match="GraphNode 'inner' already binds 'suffix'"):
+        middle(owner).bind(suffix="?")
 
-        # Same store, rebuilt with the other shadowed deepest value: nothing to do.
-        same = build("?", tmp_path / "a")
-        assert same.recipe_drift().drifted == 0
-        assert same.sync([{"doc_id": "d1", "text": "hi"}]).receipts[0].outcome.value == "skipped"
+    def build(value: str) -> HyperTable:
+        lifted = middle(owner.unbind("suffix")).bind(suffix=value)
+        return Graph([lifted.as_node(name="outer")]).as_table(identity="doc_id", store=LanceDBStore(str(tmp_path)), runner=SyncRunner())
+
+    _rederives_only_on_a_new_value(build, lambda table: {table.get("d1")["shout"]}, "?", "?!")
+
+
+@node(output_name="doc_tag")
+def tag_document(text: str, tag_value: str) -> str:
+    return f"{tag_value}:{text}"
+
+
+@pytest.mark.parametrize("below", [False, True], ids=["on-the-child", "below-the-child"])
+def test_a_child_value_bound_under_its_own_address_runs_and_drifts_beside_the_roots(tmp_path, below):
+    """The table's ``tag_value`` is another input than the child's: neither hides the other."""
+
+    def build(child_value: str) -> HyperTable:
+        inner = Graph([tag], name="tagger").bind(tag_value=child_value)
+        if below:
+            inner = Graph([inner.as_node().rename_inputs(tag_value="page_tag")], name="per_page")
+            pages = inner.as_node(name="pages")
+        else:
+            pages = inner.as_node(name="pages").rename_inputs(tag_value="page_tag")
+        graph = Graph([split, tag_document, pages.map_over("pages", identity="page_id")]).bind(tag_value="ROOT")
+        return graph.as_table(identity="doc_id", store=LanceDBStore(str(tmp_path)), runner=SyncRunner())
+
+    _rederives_only_on_a_new_value(build, lambda _: _tags(tmp_path), "child1", "child2")
+    assert _tags(tmp_path) == {"child2:alpha", "child2:beta"}
+    assert build("child2").get("d1")["doc_tag"] == "ROOT:alpha beta"
+
+
+def test_a_nested_column_value_bound_under_its_own_address_drifts_beside_the_roots(tmp_path):
+    @node(output_name="shout")
+    def shout(text: str, tag_value: str) -> str:
+        return f"{tag_value}:{text.upper()}"
+
+    def build(value: str) -> HyperTable:
+        inner = Graph([shout], name="shouter").bind(tag_value=value).as_node().rename_inputs(tag_value="shout_tag")
+        graph = Graph([tag_document, inner]).bind(tag_value="ROOT")
+        return graph.as_table(identity="doc_id", store=LanceDBStore(str(tmp_path)), runner=SyncRunner())
+
+    _rederives_only_on_a_new_value(build, lambda table: {table.get("d1")["shout"]}, "v1", "v2")
+    assert build("v2").get("d1")["doc_tag"] == "ROOT:alpha beta"
+
+
+def test_a_routed_child_graph_rederives_with_the_value_it_binds(tmp_path):
+    @ifelse(when_true="tag", when_false="skip_tag")
+    def has_text(page_text: str) -> bool:
+        return bool(page_text)
+
+    @node(output_name="tagged")
+    def skip_tag(page_text: str) -> str:
+        return "untagged"
+
+    def build(value: str) -> HyperTable:
+        inner = Graph([has_text, tag, skip_tag], name="per_page").bind(tag_value=value)
+        graph = Graph([split, inner.as_node(name="pages").map_over("pages", identity="page_id")])
+        return graph.as_table(identity="doc_id", store=LanceDBStore(str(tmp_path)), runner=SyncRunner())
+
+    _rederives_only_on_a_new_value(build, lambda _: _tags(tmp_path), "v1", "v2")
 
 
 def test_recursion_holds_at_two_levels_of_nesting(tmp_path):

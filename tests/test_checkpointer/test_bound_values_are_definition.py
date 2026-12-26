@@ -17,6 +17,7 @@ import pytest
 
 from hypergraph import AsyncRunner, Graph, SyncRunner, node
 from hypergraph.checkpointers import SqliteCheckpointer
+from hypergraph.graph.validation import GraphConfigError
 
 
 class Live:
@@ -222,14 +223,20 @@ async def test_a_run_value_over_an_enclosing_bind_is_still_a_childs_input(checkp
     assert await checkpointer.get_run_inputs("eval/questions") == {"query": "a", "suffix": "?"}
 
 
-async def test_an_enclosing_bind_over_a_nested_one_warns_only_where_it_is_built(run) -> None:
-    middle = Graph([Graph([reply_with_suffix], name="case").bind(suffix="!").as_node(name="inner")], name="middle")
-    with pytest.warns(UserWarning, match="overrides nested bind"):
-        graph = Graph([middle.as_node(name="questions")], name="outer").bind(suffix="?")
-        assert graph.inputs.required == ("query",)
+async def test_a_live_part_a_nested_graph_binds_is_lifted_not_bound_twice(checkpointer, run) -> None:
+    def built(case: Graph) -> Graph:
+        return Graph([Graph([case.as_node(name="inner")], name="middle").as_node(name="questions")], name="outer")
 
+    owner = Graph([reply], name="case").bind(live=Live(broken=("a",)))
+    with pytest.raises(GraphConfigError, match="GraphNode 'questions' already binds 'live'"):
+        built(owner).bind(live=Live())
+
+    live = Live()
     with warnings.catch_warnings():
-        warnings.filterwarnings("error", message=".*overrides nested bind")
-        result = await run(graph, {"query": "a"}, workflow_id="eval")
+        warnings.simplefilter("error")
+        result = await run(built(owner.unbind("live")).bind(live=live), {"query": "a"}, workflow_id="eval")
 
-    assert result["outcome"] == "answered a?"
+    assert result["outcome"] == "answered a"
+    assert live.calls == ["a"]
+    for child in ("eval/questions", "eval/questions/inner"):
+        assert await checkpointer.get_run_inputs(child) == {"query": "a"}
