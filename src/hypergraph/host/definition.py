@@ -16,8 +16,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import warnings
+from collections.abc import Iterable
 from dataclasses import dataclass
+from enum import Enum
 from typing import TYPE_CHECKING, Any
+
+from hypergraph._utils import _type_name, component_settings_payload
+from hypergraph.graph.validation import _is_array_or_table, _values_equal
 
 if TYPE_CHECKING:
     from hypergraph.graph import Graph
@@ -114,3 +120,77 @@ def definition_struct_hash(graph: Graph) -> str:
         sort_keys=True,
     )
     return hashlib.sha256(f"{base}|{scope}".encode()).hexdigest()
+
+
+def _same_bound_value(served: Any, offered: Any) -> bool | None:
+    """Whether two bound values are one setup, or None when neither can tell.
+
+    A rebuilt graph holds fresh live parts (a client, a store): objects that
+    define neither equality nor an identity hook differ without disagreeing.
+    """
+    if _values_equal(served, offered):
+        return True
+    if type(served) is not type(offered):
+        return False
+    settings = component_settings_payload(served)
+    if settings is not None:
+        return settings == component_settings_payload(offered)
+    if hasattr(served, "__code__"):
+        return None if served.__code__ == offered.__code__ else False
+    if isinstance(served, type):
+        return None if _type_name(served) == _type_name(offered) else False
+    if _compares_by_identity(served):
+        return None
+    if isinstance(served, Enum) or _is_array_or_table(served):
+        return False
+    mine, theirs = _parts(served), _parts(offered)
+    if mine.keys() != theirs.keys():
+        return None if any(_compares_by_identity(key) for key in (*mine, *theirs)) else False
+    if not mine:
+        return None if type(served).__hash__ is None else False
+    verdicts = {_same_bound_value(value, theirs[name]) for name, value in mine.items()}
+    return next((verdict for verdict in (False, None) if verdict in verdicts), True)
+
+
+def _compares_by_identity(value: Any) -> bool:
+    """Whether ``==`` only says two values are separate objects. An Enum member is its own value."""
+    return type(value).__eq__ is object.__eq__ and not isinstance(value, Enum)
+
+
+def _parts(value: Any) -> dict[Any, Any]:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, (list, tuple)):
+        return dict(enumerate(value))
+    if isinstance(value, (set, frozenset)):
+        return dict.fromkeys(value)
+    return getattr(value, "__dict__", {})
+
+
+def refuse_other_binds(served: Graph, offered: Graph, *, names: Iterable[str]) -> None:
+    """Refuse ``offered`` when it binds ``names`` to a setup other than the served graph's.
+
+    ``bind()`` is not part of Definition identity, so both graphs resolve to
+    the served one, whose values are the ones that would run.
+    """
+    missing = object()
+    mine, theirs = served.inputs.bound, offered.inputs.bound
+    verdicts = {name: _same_bound_value(mine.get(name, missing), theirs.get(name, missing)) for name in sorted(names)}
+    different = [name for name, same in verdicts.items() if same is False]
+    if different:
+        raise ValueError(
+            f"Graph {offered.name!r} is already served with other bound values for: {', '.join(different)}. "
+            f"Its runs would use the served values, not these.\n\n"
+            f"How to fix: give each setup its own graph name, e.g. Graph(..., name='{offered.name}-b'). "
+            f"When setups come from data, register one serve_builder() constructor that puts the setup in the name of each graph it builds."
+        )
+    unknown = [name for name, same in verdicts.items() if same is None]
+    if unknown:
+        warnings.warn(
+            f"Graph {offered.name!r} is already served, and its bound {', '.join(unknown)} cannot be compared with the served one; "
+            f"runs use the served object.\n\n"
+            f"How to fix: define cache_key() on the bound component, returning the settings that shape its output, "
+            f"or give each setup its own graph name.",
+            UserWarning,
+            stacklevel=3,
+        )

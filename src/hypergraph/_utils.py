@@ -12,7 +12,7 @@ from dataclasses import fields, is_dataclass
 from datetime import datetime
 from enum import Enum
 from types import CodeType
-from typing import Any
+from typing import Any, TypeGuard
 
 
 def ensure_tuple(value: str | tuple[str, ...]) -> tuple[str, ...]:
@@ -213,7 +213,7 @@ def _instance_fingerprint(instance: Any) -> str | None:
     is accessible (e.g. ``__slots__`` without ``__dict__``).
     """
     cache_key = getattr(instance, "cache_key", None)
-    if callable(cache_key):
+    if _takes_no_arguments(cache_key):
         source = "cache_key"
         state = cache_key()
     else:
@@ -236,6 +236,32 @@ def _instance_fingerprint(instance: Any) -> str | None:
         ensure_ascii=False,
         allow_nan=False,
     )
+
+
+def is_function(value: Any) -> bool:
+    """Whether a value is code to call (a function, method, class or partial) rather than a component."""
+    return inspect.isroutine(value) or isinstance(value, (type, functools.partial))
+
+
+def component_settings_payload(component: Any) -> str | None:
+    """The settings a component reports about itself, or None when it has no identity hook."""
+    if isinstance(component, type):
+        return None
+    hook = getattr(component, "_config", None)
+    config = getattr(component, "__component_config__", None) or (hook() if _takes_no_arguments(hook) else None)
+    if config is not None:
+        return str(config)
+    if is_function(component) or not _takes_no_arguments(getattr(component, "cache_key", None)):
+        return None
+    return _instance_fingerprint(component)
+
+
+def _takes_no_arguments(hook: Any) -> TypeGuard[Callable[[], Any]]:
+    try:
+        inspect.signature(hook).bind()
+    except (TypeError, ValueError):
+        return False
+    return True
 
 
 def _canonicalize(value: Any, *, active: set[int]) -> Any:
@@ -284,7 +310,7 @@ def _canonicalize(value: Any, *, active: set[int]) -> Any:
             }
 
         cache_key = getattr(value, "cache_key", None)
-        if callable(cache_key):
+        if _takes_no_arguments(cache_key):
             return {
                 "type": _type_name(value_type),
                 "via": "cache_key",
@@ -307,7 +333,7 @@ def _canonicalize(value: Any, *, active: set[int]) -> Any:
             }
 
         model_dump = getattr(value, "model_dump", None)
-        if callable(model_dump):
+        if _takes_no_arguments(model_dump):
             return {
                 "type": _type_name(value_type),
                 "via": "model_dump",

@@ -1,5 +1,6 @@
 """Tests for bind/unbind edge cases."""
 
+import pandas as pd
 import pytest
 
 from hypergraph.graph import Graph
@@ -600,6 +601,23 @@ class TestBindWithGraphNode:
 
         with pytest.raises(GraphConfigError, match="Conflicting nested binds"):
             Graph([inner_a.as_node(), inner_b.as_node()])
+
+    def test_sibling_inner_binds_of_tables_are_compared_by_their_cells(self):
+        @node(output_name="a")
+        def use_a(table: pd.DataFrame) -> int:
+            return len(table)
+
+        @node(output_name="b")
+        def use_b(table: pd.DataFrame) -> int:
+            return len(table)
+
+        inner_a = Graph([use_a], name="a").bind(table=pd.DataFrame({"k": [1, 2]}))
+        same = Graph([use_b], name="b").bind(table=pd.DataFrame({"k": [1, 2]}))
+        other = Graph([use_b], name="b").bind(table=pd.DataFrame({"k": [3, 4]}))
+
+        assert "table" in Graph([inner_a.as_node(), same.as_node()]).inputs.bound
+        with pytest.raises(GraphConfigError, match="Conflicting nested binds"):
+            Graph([inner_a.as_node(), other.as_node()])
 
 
 class TestBindWithGates:

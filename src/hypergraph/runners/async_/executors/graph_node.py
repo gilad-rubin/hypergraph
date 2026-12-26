@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 from hypergraph.checkpointers.types import StepStatus, WorkflowStatus
 from hypergraph.exceptions import IncompatibleRunnerError
 from hypergraph.runners._shared._inspect import current_inspection
+from hypergraph.runners._shared.input_normalization import child_graph_and_inputs
 from hypergraph.runners._shared.outputs import collect_as_lists
 from hypergraph.runners._shared.protocols import CheckpointErrorSinkRunner
 from hypergraph.runners._shared.provider_limits import current_graph_limits
@@ -91,7 +92,7 @@ class AsyncGraphNodeExecutor:
             Dict mapping output names to their values
         """
         # Translate renamed input keys back to original inner graph names
-        inner_inputs = node.map_inputs_to_params(inputs)
+        child_graph, inner_inputs = child_graph_and_inputs(node, inputs, ctx.definition_inputs)
         child_workflow_id = graphnode_child_workflow_id(ctx.workflow_id, node.name, state)
         map_config = node.map_config
 
@@ -283,7 +284,7 @@ class AsyncGraphNodeExecutor:
                 map_kwargs["_complete_on_stop"] = True
             if ctx.checkpoint_error_sink is not None and accepts_checkpoint_error_sink:
                 map_kwargs["_checkpoint_error_sink"] = ctx.checkpoint_error_sink
-            map_call = runner.map(node.graph, inner_inputs, **map_kwargs)
+            map_call = runner.map(child_graph, inner_inputs, **map_kwargs)
             # Delegated runner may be sync (e.g. DaftRunner) — await only if needed
             results = await map_call if inspect.isawaitable(map_call) else map_call
             if ctx.on_inner_log:
@@ -317,7 +318,7 @@ class AsyncGraphNodeExecutor:
         if ctx.checkpoint_error_sink is not None and accepts_checkpoint_error_sink:
             run_kwargs["_checkpoint_error_sink"] = ctx.checkpoint_error_sink
 
-        run_call = runner.run(node.graph, inner_inputs, **run_kwargs)
+        run_call = runner.run(child_graph, inner_inputs, **run_kwargs)
         # Delegated runner may be sync (e.g. DaftRunner) — await only if needed
         result = await run_call if inspect.isawaitable(run_call) else run_call
         if ctx.on_inner_log and result.log is not None:

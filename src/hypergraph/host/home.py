@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import tempfile
 import threading
 from collections.abc import Collection, Sequence
 from contextvars import ContextVar, Token
@@ -23,6 +24,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from hypergraph.checkpointers.base import CheckpointPolicy, _check_settlement
 
@@ -155,6 +157,8 @@ _SELECT_SUBMISSION_STATE = "SELECT state FROM host_submissions WHERE workflow_id
 _INSERT_SUBMISSION = f"INSERT INTO host_submissions ({_SUBMISSION_COLS}) VALUES ({_SUBMISSION_PLACEHOLDERS})"
 _RESET_RECOVERY_ATTEMPTS = "UPDATE host_submissions SET recovery_attempts = 0 WHERE workflow_id = ? AND recovery_attempts > 0"
 _SELECT_RUN_EXISTS = "SELECT 1 FROM runs WHERE id = ?"
+_SELECT_LATEST_RUN_UPDATE_SEQ = "SELECT COALESCE(MAX(seq), 0) FROM run_updates WHERE run_id = ?"
+_SELECT_RUN_STARTED_SINCE = "SELECT 1 FROM run_updates WHERE run_id = ? AND seq > ? AND kind = 'run_started' LIMIT 1"
 _SELECT_BARE_TIER0_RUNS = f"SELECT {_RUNS_COLS} FROM runs WHERE id NOT IN (SELECT workflow_id FROM host_submissions)"
 #: The seq allocation and the insert are ONE statement, so two writers can
 #: never read the same max and both claim it.
@@ -348,8 +352,9 @@ def _reclaim_predicate(now_iso: str, worker_id: str | None, adopt_own: bool) -> 
 
     ``adopt_own=True`` is the STARTUP form. It adopts any expired lease plus
     every claim this ``worker_id`` itself holds, at any lease. This process
-    IS that worker: it has just started, it is demonstrably executing
-    nothing, so waiting out its own dead incarnation's lease would be a
+    IS that worker (``worker.hold_worker_name`` gives a name to one live
+    process), it has just started, it is demonstrably executing nothing, so
+    waiting out its own dead incarnation's lease would be a
     delay it imposes on itself for no information. That is also what keeps a
     supervised restart as prompt as it was under the exclusive lock.
 
@@ -728,6 +733,8 @@ def _descendant_runs_query(root_ids: Sequence[str]) -> tuple[str, list[Any]]:
 #: on its run update is what tells it apart from an operator's stop.
 _ABANDONED_RUN_STATUS = WorkflowStatus.STOPPED
 _ABANDONED_REASON = "abandoned_incarnation"
+#: Why a run FAILED although no node of it did: the resume was refused.
+_RESUME_REFUSED_REASON = "resume_refused"
 
 
 def _abandoned_descendants_query(root_ids: Sequence[str]) -> tuple[str, list[Any]]:
@@ -1064,6 +1071,12 @@ class RunHome(SqliteCheckpointer):
     def uri(self) -> str:
         """The Home URI string as passed to ``open()`` (used in refs)."""
         return self._path
+
+    def _worker_lock_base(self) -> str:
+        """What this Home's worker-name lock files are named after: the file SQLite opened."""
+        with self._sync_lock:
+            (_seq, _name, database_file) = self._sync_db().execute("PRAGMA database_list").fetchone()
+        return database_file or str(Path(tempfile.gettempdir()) / urlsplit(self._connect_path).path)
 
     @property
     def max_active_runs(self) -> int | None:
@@ -3238,6 +3251,44 @@ class RunHome(SqliteCheckpointer):
                     await self._settle_abandoned_descendants_in_txn([workflow_id])
                 await self._db.commit()
                 return bool(result.rowcount == 1)
+            except BaseException:
+                await self._rollback_async()
+                raise
+
+    async def _latest_run_update_seq(self, run_id: str) -> int:
+        """The newest durable fact of this run, 0 when it has none."""
+        await self._ensure_db()
+        async with self._txn_lock():
+            cursor = await self._db.execute(_SELECT_LATEST_RUN_UPDATE_SEQ, (run_id,))
+            return int((await cursor.fetchone())[0])
+
+    async def _run_started_since(self, run_id: str, seq: int) -> bool:
+        """Whether an attempt at this run started after the fact ``seq``."""
+        await self._ensure_db()
+        async with self._txn_lock():
+            cursor = await self._db.execute(_SELECT_RUN_STARTED_SINCE, (run_id, seq))
+            return await cursor.fetchone() is not None
+
+    async def _fail_refused_resume(self, workflow_id: str, *, claim_seq: int, error: str) -> bool:
+        """Release THIS claim and fail its run, whose resume every retry would refuse.
+
+        A run that already settled keeps its outcome; a stale claim settles nothing.
+        """
+        await self._ensure_db()
+        async with self._txn_lock():
+            try:
+                await self._db.execute("BEGIN IMMEDIATE")
+                released = await self._db.execute(RELEASE_SUBMISSION_SQL, (SUBMISSION_STATE_FINISHED, _now_iso(), workflow_id, claim_seq))
+                if released.rowcount == 1:
+                    sql, params = _run_status_update(WorkflowStatus.FAILED, NO_RUN_TOTALS)
+                    unsettled = f"{sql} AND status NOT IN ({', '.join('?' for _ in _TERMINAL_STATUS_VALUES)})"
+                    failed = await self._db.execute(unsettled, [*params, workflow_id, *_TERMINAL_STATUS_VALUES])
+                    if failed.rowcount == 1:
+                        payload = {"status": WorkflowStatus.FAILED.value, "reason": _RESUME_REFUSED_REASON, "error": error}
+                        await self._after_run_mutation(workflow_id, "status", payload)
+                    await self._settle_abandoned_descendants_in_txn([workflow_id])
+                await self._db.commit()
+                return bool(released.rowcount == 1)
             except BaseException:
                 await self._rollback_async()
                 raise

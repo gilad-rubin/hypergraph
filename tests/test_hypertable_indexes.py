@@ -259,6 +259,54 @@ class TestLanceDBStoreSearchAbsentVsError:
             store.search("some_table", query_vector=[1.0, 0.0, 0.0])
 
 
+class TestLanceDBStoreOpenAbsentVsError:
+    """LanceDBStore.open creates only a table that is absent; one that exists but will not open re-raises."""
+
+    @pytest.mark.parametrize("broken", ["doc", "page"], ids=["root", "child"])
+    @pytest.mark.parametrize(
+        "fault",
+        [PermissionError("access denied"), RuntimeError("lance error: corrupt manifest"), OSError("network share went away")],
+        ids=["permission", "corrupt", "network"],
+    )
+    def test_an_existing_table_that_fails_to_open_raises_its_own_error(self, tmp_path, monkeypatch, broken, fault):
+        path = str(tmp_path / "store")
+        _paged_table(LanceDBStore(path)).insert(doc_id="d1", text="alpha beta")
+
+        store = LanceDBStore(path)
+        open_table = store._db.open_table
+
+        def open_or_fail(name):
+            if name == broken:
+                raise fault
+            return open_table(name)
+
+        monkeypatch.setattr(store._db, "open_table", open_or_fail)
+        with pytest.raises(type(fault), match=str(fault)):
+            _paged_table(store).count()
+
+        assert _paged_table(LanceDBStore(path)).get("d1")["text"] == "alpha beta"
+
+    def test_a_new_store_still_creates_its_tables(self, tmp_path):
+        table = _paged_table(LanceDBStore(str(tmp_path / "store")))
+        table.insert(doc_id="d1", text="alpha beta")
+
+        assert table.count() == 1
+        assert [row["loud"] for row in table.child("page").rows()] == ["ALPHA", "BETA"]
+
+
+def _paged_table(store):
+    @node(output_name="pages")
+    def split_pages(text: str) -> list[dict]:
+        return [{"page_id": f"p{index}", "page_text": part} for index, part in enumerate(text.split())]
+
+    @node(output_name="loud")
+    def shout(page_text: str) -> str:
+        return page_text.upper()
+
+    pages = Graph([shout], name="page").as_node().map_over("pages", identity="page_id")
+    return Graph([split_pages, pages]).as_table(identity="doc_id", store=store)
+
+
 class ManifestlessStore(TableStore):
     """A store that supports rows but leaves the manifest hooks as base no-ops.
 

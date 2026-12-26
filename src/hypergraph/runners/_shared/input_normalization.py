@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from hypergraph.graph.core import Graph
+    from hypergraph.nodes.graph_node import GraphNode
     from hypergraph.runners._shared.validation import _InputValidationContext
 
 _NON_OPTION_PARAMETER_NAMES = frozenset({"dataframe", "graph", "self", "values"})
@@ -118,6 +119,27 @@ def without_own_binds(values: dict[str, Any], graph: Graph) -> dict[str, Any]:
     if not bound:
         return values
     return {name: value for name, value in values.items() if name not in bound or value is not bound[name]}
+
+
+def child_graph_and_inputs(
+    node: GraphNode,
+    inputs: dict[str, Any],
+    definition_inputs: frozenset[str],
+) -> tuple[Graph, dict[str, Any]]:
+    """The graph a GraphNode's child run executes, and the inputs of that run.
+
+    Values the definition supplies join the child's own definition, except
+    those ``map_over`` spreads or ``clone`` copies: each item gets its own.
+    """
+    values = node.map_inputs_to_params(inputs)
+    clone = node._original_clone()
+    if clone is True:
+        return node.graph, values
+    per_item = {*(node._original_map_params() or ()), *(clone or ())}
+    supplied = node.map_inputs_to_params({name: inputs[name] for name in definition_inputs}).keys() - per_item
+    enclosing = {name: value for name, value in values.items() if name in supplied}
+    own = {name: value for name, value in values.items() if name not in supplied}
+    return node.graph._with_enclosing_values(without_own_binds(enclosing, node.graph)), own
 
 
 def _reserved_input_error(

@@ -371,6 +371,23 @@ def collect_inputs_for_node(
     return inputs
 
 
+def definition_inputs_for_node(
+    node: HyperNode,
+    graph: Graph,
+    state: GraphState,
+    inputs: dict[str, Any],
+    provided_values: dict[str, Any],
+) -> frozenset[str]:
+    """The ``inputs`` of a GraphNode that come from the definition, not from a caller or an edge."""
+    from hypergraph.nodes.graph_node import GraphNode
+
+    if not isinstance(node, GraphNode):
+        return frozenset()
+    return frozenset(
+        param for param in inputs if get_value_source(param, node, graph, state, provided_values)[0] in (ValueSource.BOUND, ValueSource.DEFAULT)
+    )
+
+
 def _resolve_input(
     param: str,
     node: HyperNode,

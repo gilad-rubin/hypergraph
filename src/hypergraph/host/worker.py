@@ -1,6 +1,6 @@
-"""Worker internals for the durable host: the bounded drain.
+"""Worker internals for the durable host: the name it holds, the bounded drain.
 
-There used to be an exclusive OS lock here — one ``fcntl.flock`` on
+There used to be an exclusive OS lock on the whole Run Home here — one ``fcntl.flock`` on
 ``<db path>.lock``, taken at ``work_forever()`` startup, refusing a second
 worker on the same Run Home by name. It is gone. The lock did not answer
 "is this half-finished Run dead, or is another worker holding it?"; it made
@@ -18,13 +18,79 @@ carries a new claim, and the presumed-dead worker's release matches no row.
 That is the standard shape — SQS's visibility timeout, Kafka's session
 timeout, Oban's ``locked_by`` plus rescue sweep — and it is why several
 workers may now share one Home.
+
+All of that is keyed on the worker's NAME: which claims it renews, which it
+surrenders, which it adopts on sight at startup. A name therefore has to mean
+one live process, and ``hold_worker_name`` is what makes it so.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import hashlib
+import logging
+import os
+import uuid
+from collections.abc import Iterator
 
 from hypergraph.runners._shared.stop import WorkerStop
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows only
+    fcntl = None  # type: ignore[assignment]
+
+logger = logging.getLogger("hypergraph.host")
+
+
+@contextlib.contextmanager
+def hold_worker_name(lock_base: str, worker_id: str) -> Iterator[str]:
+    """Yield the name this worker claims under: ``worker_id``, or a name of its own.
+
+    The OS drops a dead process's lock, so only a restart takes the name, and its claims, back.
+    """
+    path = f"{lock_base}.{hashlib.sha256(worker_id.encode()).hexdigest()[:16]}.worker"
+    lock = _try_lock(path)
+    if lock is None:
+        own_name = f"{worker_id}@{uuid.uuid4().hex[:8]}"
+        logger.warning(
+            "Worker name %r could not be held on this Run Home: another live worker has it, or its lock file %s cannot be locked. "
+            "This worker runs as %r, and claims an earlier %r left behind wait for their lease. "
+            "How to fix: give every live worker its own worker_id.",
+            worker_id,
+            path,
+            own_name,
+            worker_id,
+        )
+        yield own_name
+        return
+    try:
+        yield worker_id
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        os.close(lock)
+
+
+def _try_lock(path: str) -> int | None:
+    """The locked descriptor of ``path``, or None when this process cannot hold it."""
+    if fcntl is None:
+        return None
+    while True:
+        try:
+            descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+        except OSError:
+            return None
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(descriptor)
+            return None
+        with contextlib.suppress(FileNotFoundError):
+            if os.path.samestat(os.fstat(descriptor), os.stat(path)):
+                return descriptor
+        os.close(descriptor)
 
 
 async def _drain(tasks: set[asyncio.Task], drain_timeout: float, stop: WorkerStop) -> None:

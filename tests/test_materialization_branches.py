@@ -269,6 +269,18 @@ def content_id_recipe() -> Graph:
     )
 
 
+def test_a_branch_recipe_names_a_component_that_reports_no_settings(store: LanceDBStore) -> None:
+    class SilentEmbedder:
+        def embed(self, text: str) -> list[float]:
+            return [float(len(text))]
+
+    table = content_table(store)
+    table.insert(DOCUMENTS)
+
+    with pytest.warns(UserWarning, match="'embedder' \\(SilentEmbedder\\) does not report its settings"):
+        attach(table, "silent", search_recipe().bind(embedder=SilentEmbedder()))
+
+
 def test_a_repeated_chunk_identity_is_refused_by_the_branch(store: LanceDBStore) -> None:
     """A chunk identity taken from the chunk text repeats when the text does.
     The two repeats would share one chunk row and one chunk's derived values

@@ -32,7 +32,7 @@ from hypergraph.runners._shared.pending_boundaries import settle_node_boundary_s
 from hypergraph.runners._shared.readiness import apply_node_result
 from hypergraph.runners._shared.results import FailureEvidence
 from hypergraph.runners._shared.state import ExecutionContext, GraphState, PauseExecution
-from hypergraph.runners._shared.value_resolution import address_for_node_input, collect_inputs_for_node
+from hypergraph.runners._shared.value_resolution import address_for_node_input, collect_inputs_for_node, definition_inputs_for_node
 from hypergraph.runners.observability import (
     NodeSpanRef,
     reset_current_node_span,
@@ -224,6 +224,7 @@ def run_superstep_sync(
                     provided_values=provided_values,
                     on_inner_log=inner_logs.append,
                     superstep=superstep_idx if superstep_idx is not None else 0,
+                    definition_inputs=definition_inputs_for_node(node, graph, state, inputs, provided_values),
                 )
 
                 # Publish the node span so in-node telemetry (LLM clients, stores)

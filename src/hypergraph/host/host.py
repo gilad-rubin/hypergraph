@@ -43,12 +43,15 @@ from hypergraph.exceptions import (
     IncompatibleRunnerError,
     InputOverrideRequiresForkError,
     MissingInputError,
+    RetryPolicyChangedError,
+    WorkflowAlreadyCompletedError,
+    WorkflowStoppedError,
 )
 from hypergraph.host._batch_store import BatchAcceptance, DefinitionPin
 from hypergraph.host._bus import _BusEventProcessor, _PreviewBus, _register_bus
 from hypergraph.host.batch import BatchTolerance, MapMode, _validate_item_fields, expand_batch_items, freeze_batch_items
 from hypergraph.host.client import RunHomeClient
-from hypergraph.host.definition import DefinitionId, definition_struct_hash, narrowing_description
+from hypergraph.host.definition import DefinitionId, definition_struct_hash, narrowing_description, refuse_other_binds
 from hypergraph.host.errors import (
     BuilderIdentityError,
     ForkCompatibilityError,
@@ -74,7 +77,7 @@ from hypergraph.host.views import (
     TERMINAL_WORKFLOW_STATUSES,
     is_child_settled,
 )
-from hypergraph.host.worker import _drain
+from hypergraph.host.worker import _drain, hold_worker_name
 from hypergraph.runners._shared.state_restore import RESERVED_WORKFLOW_ID_CHAR, workflow_id_is_reserved
 from hypergraph.runners._shared.stop import WorkerStop, reset_worker_stop, set_worker_stop
 
@@ -90,18 +93,20 @@ logger = logging.getLogger("hypergraph.host")
 #: JSON-serializable — that is what makes the work data rather than a closure.
 GraphBuilder = Callable[[Mapping[str, Any]], "Graph"]
 
-#: Pre-run failures a retry is GUARANTEED to reproduce, and the only ones
-#: that retire a submission on the spot (#452). Each is a pure function of
-#: things the submission pinned and cannot change — its stored inputs, its
-#: Definition's graph, that graph's bound runner — so re-adopting one could
+#: Refusals a retry is GUARANTEED to reproduce, and the only ones that settle
+#: a submission on the spot (#452), whether the refused attempt was a first
+#: start or the resume of a run an earlier attempt left behind. Each is a
+#: pure function of things this worker cannot change by trying again — the
+#: stored inputs, the stored history, the Definition's graph and the
+#: policies on it, that graph's bound runner — so re-adopting one could
 #: only repeat the refusal while holding an admission slot and a renewed
 #: lease. Boundary-input validation raises ``ValueError`` (and
 #: ``MissingInputError``, which is not one of its subclasses);
 #: ``IncompatibleRunnerError`` is the pinned graph and runner disagreeing;
-#: the rest are the restore guards, which refuse rather than replay
-#: ambiguous history.
+#: the rest are the lineage and restore guards, which refuse rather than
+#: replay ambiguous history.
 #:
-#: Every OTHER pre-run failure — a locked store, a dropped connection, an
+#: Every OTHER failure before the run starts — a locked store, a dropped connection, an
 #: exhausted file handle — says nothing about the work, so it keeps exactly
 #: the path it had before #452: the row stays ``claimed`` by THIS worker,
 #: which goes on renewing its lease, and is re-adopted only once this worker
@@ -117,6 +122,9 @@ _DETERMINISTIC_START_REFUSALS: tuple[type[BaseException], ...] = (
     CompactedRetentionError,
     CheckpointCoercionError,
     InputOverrideRequiresForkError,
+    RetryPolicyChangedError,
+    WorkflowAlreadyCompletedError,
+    WorkflowStoppedError,
 )
 
 
@@ -274,6 +282,7 @@ class Host:
         # build once, and a builder whose arguments differ builds again.
         self._builders: dict[str, GraphBuilder] = dict(builders or {})
         self._builder_definitions: dict[tuple[str, str], _Definition] = {}
+        self._built_from: dict[str, _BuilderAddress] = {}
         # Deployment-wide processors: every durable Run this worker executes
         # gets them, whichever Definition it belongs to and whichever runner
         # that Definition carries.
@@ -387,10 +396,11 @@ class Host:
     def add_definition(self, graph: Graph) -> None:
         """Add one Definition without restarting this Host's worker.
 
-        Re-adding the same Definition identity is a no-op. A served name
-        cannot be replaced with a different structural identity; replacement
-        remains an explicit worker restart so in-flight work never changes
-        code underneath its pinned Definition.
+        Re-adding the same setup is a no-op, a rebuild over fresh live parts
+        included. A served name cannot be replaced with a different structural
+        identity or other bound values; replacement remains an explicit worker
+        restart so in-flight work never changes code underneath its pinned
+        Definition.
 
         Args:
             graph: A named graph with a runner bound via ``with_runner()``.
@@ -403,6 +413,7 @@ class Host:
         existing = self._definitions.get(definition.name)
         if existing is not None:
             if existing.struct_hash == definition.struct_hash:
+                refuse_other_binds(existing.graph, graph, names={*existing.graph.inputs.bound, *graph.inputs.bound})
                 return
             raise ValueError(
                 f"Definition {definition.name!r} is already served with structural hash {existing.struct_hash!r}; "
@@ -922,7 +933,9 @@ class Host:
         The pinned hash is the Definition's, not the Graph's: it folds in a
         ``select()`` / ``with_entrypoint()`` narrowing, because the worker
         executes the SERVED graph object and a narrowing this host never saw
-        would otherwise be discarded in silence (#408).
+        would otherwise be discarded in silence (#408). Bound values are not
+        pinned, so a graph binding other values than the served one is refused
+        too; one that leaves them unbound takes the served values.
 
         A ``builder`` address widens where the Definition may COME from,
         never what it has to be: a graph this host does not serve is built
@@ -944,6 +957,7 @@ class Host:
         struct_hash = definition_struct_hash(graph)
         definition = self._definitions.get(graph.name or "")
         if definition is not None and definition.struct_hash == struct_hash:
+            refuse_other_binds(definition.graph, graph, names=graph.inputs.bound)
             return definition
         if builder is not None and builder.key in self._builders:
             built = self._build_definition(builder)
@@ -979,13 +993,11 @@ class Host:
         if cached is not None:
             return cached
         graph = self._builders[builder.key](json.loads(builder.args_json))
-        definition = _definition_from(graph, home=self._home, deployment_version=self._deployment_version, taken=())
-        served = self._definitions.get(definition.name)
-        if served is None or served.struct_hash != definition.struct_hash:
-            self.add_definition(graph)
-            definition = self._definitions[definition.name]
-        else:
-            definition = served
+        known = set(self._definitions)
+        self.add_definition(graph)
+        definition = self._definitions[graph.name or ""]
+        if definition.name not in known:
+            self._built_from[definition.name] = builder
         self._builder_definitions[memo] = definition
         return definition
 
@@ -1069,7 +1081,12 @@ class Host:
         Startup adopts this ``worker_id``'s own outstanding claims
         immediately — this process IS that worker and is executing nothing —
         so a supervised restart resumes as promptly as it did under the
-        lock. Every later pass adopts only claims whose lease has EXPIRED,
+        lock. It may say so because it holds the NAME for as long as it
+        runs, through a small lock file beside the database that the OS
+        releases when the process dies. A second worker started under a name
+        somebody alive holds is not that worker: it runs under a name of its
+        own (``"<worker_id>@<random>"``), adopts nothing on sight, and logs a
+        warning. Every later pass adopts only claims whose lease has EXPIRED,
         and never its own. On ``shutdown()`` or cancellation the loop stops
         claiming, awaits active runs up to ``drain_timeout``, cancels the
         rest, surrenders whatever leases it still holds so another worker
@@ -1098,7 +1115,7 @@ class Host:
         Args:
             worker_id: This worker's stable name. It is written onto every
                 claim it takes, so a restart under the same name reclaims
-                its own work at once; two live workers must not share one.
+                its own work at once. Give every live worker its own.
             poll_interval: Idle sleep between claim scans.
             drain_timeout: How long ``shutdown()`` awaits in-flight runs
                 before cancelling them.
@@ -1113,6 +1130,11 @@ class Host:
             raise ValueError("work_forever() requires a non-empty worker_id string.")
         if lease_ttl <= 0:
             raise ValueError(f"work_forever() lease_ttl must be a positive number of seconds, got {lease_ttl!r}.")
+        with hold_worker_name(self._home._worker_lock_base(), worker_id) as held_name:
+            await self._work_as(held_name, poll_interval=poll_interval, drain_timeout=drain_timeout, lease_ttl=lease_ttl)
+
+    async def _work_as(self, worker_id: str, *, poll_interval: float, drain_timeout: float, lease_ttl: float) -> None:
+        """The worker loop, under the name this process holds."""
         stop_event = asyncio.Event()
         self._stop_event = stop_event
         self._worker_loop = asyncio.get_running_loop()
@@ -1149,7 +1171,7 @@ class Host:
                         lease_ttl=lease_ttl,
                     )
                     for row in claimed:
-                        task = asyncio.create_task(self._execute_submission(row))
+                        task = asyncio.create_task(self._execute_submission(row), name=row["workflow_id"])
                         task.add_done_callback(self._record_task_exception)
                         tasks[row["workflow_id"]] = task
                     tasks = {workflow_id: task for workflow_id, task in tasks.items() if not task.done()}
@@ -1242,6 +1264,7 @@ class Host:
         error = task.exception()
         if error is not None:
             self.worker_errors.append(error)
+            logger.error("Execution of submission %s failed; it stays claimed until re-adopted.", task.get_name(), exc_info=error)
 
     async def _process_stop_commands(self, executing: set[str]) -> None:
         """Observe unapplied durable stop commands once per loop iteration.
@@ -1326,7 +1349,9 @@ class Host:
         the identity is one this host declared — exactly, or through an
         ``accepts=`` migration declaration — so the named Definition is by
         construction the one entitled to execute it (``_validate_accepts``
-        pins that equivalence at ``serve()`` time).
+        pins that equivalence at ``serve()`` time). A Definition that one
+        builder address built does not answer for another address: that row
+        builds its own, and is refused when the two setups share a name.
 
         A row claimed by BUILDER KEY carries an identity this host never
         declared, so a name lookup could hand it a same-named Definition
@@ -1344,14 +1369,13 @@ class Host:
         registry truth.
         """
         pinned = DefinitionId(row["definition_name"], row["def_version"], row["def_struct_hash"])
-        if pinned in self._served_identities:
-            served = self._definitions.get(pinned.name)
-            if served is not None:
-                return served
+        served = self._definitions.get(pinned.name) if pinned in self._served_identities else None
         builder_key = row["builder_key"]
         if builder_key is None or builder_key not in self._builders:
-            return None
+            return served
         address = _BuilderAddress(builder_key, row["builder_args_json"] or "{}")
+        if served is not None and self._built_from.get(pinned.name, address) == address:
+            return served
         try:
             built = self._build_definition(address)
         except Exception as error:
@@ -1363,7 +1387,7 @@ class Host:
                 detail={"error": type(error).__name__},
             )
             return None
-        if built.definition_id != pinned:
+        if built is not served and built.definition_id != pinned:
             await self._home._dead_letter(
                 row["workflow_id"],
                 DEAD_LETTER_BUILDER_IDENTITY_MISMATCH,
@@ -1433,6 +1457,7 @@ class Host:
             # the explicit id and the runs row records forked_from lineage,
             # seeded from the source's recorded history.
             run_kwargs["fork_from"] = row["forked_from"]
+        last_update_before_attempt = await self._home._latest_run_update_seq(workflow_id)
         from hypergraph.materialization._hypertable import pop_host_recorder, push_host_recorder
 
         # Publish the Run Home for the length of this execution. A nested
@@ -1471,40 +1496,45 @@ class Host:
         # ``stop()`` cancellation pass through here untouched — they are the
         # at-least-once path, not a refusal.
         except Exception as error:
-            if await self._home.get_run_async(workflow_id) is not None:
-                # The attempt committed something. That is the crash the
+            if not isinstance(error, _DETERMINISTIC_START_REFUSALS):
+                # Nothing proves a retry would fail the same way — a busy
+                # store, a dropped connection. Settling it here would spend
+                # durable work on a blip. Re-raise: the row stays claimed by
+                # THIS worker, whose lease renewal covers it until the worker
+                # stops, and the next startup scan re-adopts it under the
+                # recovery brake's budget.
+                raise
+            if await self._home._run_started_since(workflow_id, last_update_before_attempt):
+                # THIS attempt committed something. That is the crash the
                 # lease and ``_reclaim_expired`` exist for: leave the
                 # submission claimed, let ``_record_task_exception`` record
                 # it, and let a re-adoption resume from the recorded history.
+                # A runs row alone does not say so: on a resume the row is an
+                # earlier attempt's.
                 raise
-            if not isinstance(error, _DETERMINISTIC_START_REFUSALS):
-                # Nothing started, but nothing proves a retry would fail the
-                # same way — a busy store, a dropped connection. Retiring it
-                # here would spend durable work on a blip. Re-raise, which
-                # leaves this class exactly where #452 found it: the row
-                # stays claimed by THIS worker, whose lease renewal covers
-                # it until the worker stops, and the next startup scan
-                # re-adopts it under the recovery brake's budget.
-                raise
-            # Nothing started, and it never will: this refusal is a property
-            # of what the submission pinned — its inputs, its Definition's
-            # graph and runner — none of which a re-adoption can change, so
-            # every attempt would reproduce it while holding an admission
-            # slot and a renewed lease. That is the #452 zombie claim.
-            # Retire it with the reason instead; the submission is settled,
-            # so ``watch()`` ends, a Batch parent settles, and
-            # ``client.rerun()`` revives it once the cause is corrected.
+            # This attempt never started, and no later one will: the refusal
+            # is a property of what is already stored and served, so every
+            # attempt would reproduce it while holding an admission slot and
+            # a renewed lease. That is the #452 zombie claim. Settle it with
+            # the reason instead, so ``watch()`` ends, a Batch parent
+            # settles, and ``client.rerun()`` revives it once the cause is
+            # corrected. A run an earlier attempt left behind is a failed
+            # run; a submission with no run at all is a dead letter.
             logger.warning(
-                "Definition %r refused to start submission %s; dead-lettering it.",
+                "Definition %r refused to run submission %s; settling it, because every retry would be refused the same way.",
                 definition.name,
                 workflow_id,
                 exc_info=True,
             )
+            refusal = type(error).__name__
+            if await self._home.get_run_async(workflow_id) is not None:
+                await self._home._fail_refused_resume(workflow_id, claim_seq=row["claim_seq"], error=refusal)
+                return
             await self._home._dead_letter(
                 workflow_id,
                 DEAD_LETTER_START_REFUSED,
                 claim_seq=row["claim_seq"],
-                detail={"error": type(error).__name__},
+                detail={"error": refusal},
             )
             return
         # Release the claim only after the run came back: a cancelled or

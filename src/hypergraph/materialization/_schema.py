@@ -11,6 +11,7 @@ that the read path strips and that build-time validation rejects.
 from __future__ import annotations
 
 import typing
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -206,6 +207,20 @@ def python_type_to_arrow(tp: Any) -> Any:
             return pa.list_(pa.int64())
         return pa.list_(pa.utf8())
     return pa.utf8()
+
+
+def refuse_computed_columns(verb: str, spec: TableSpec, fields: Collection[str]) -> None:
+    """Refuse a hand-written value for a column a node computes: the next derivation would overwrite it."""
+    computed = sorted(column.name for column in spec.columns if column.role == "derived" and column.name in fields)
+    if not computed:
+        return
+    raise ValueError(
+        f"{verb} cannot write a column that a node computes.\n\n"
+        f"Columns: {', '.join(computed)}\n\n"
+        f"Deriving the row again would overwrite the value without a word.\n\n"
+        f"How to fix: keep the correction in a column of its own, e.g. {computed[0]}_override, "
+        f"and read it before {computed[0]}. To compute another value, change the sources or the node."
+    )
 
 
 def _column(name: str, *, role: str, produced_by: Any = None, content_key: bool = False, python_type: Any = str) -> ColumnSpec:
