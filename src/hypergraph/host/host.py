@@ -43,6 +43,9 @@ from hypergraph.exceptions import (
     IncompatibleRunnerError,
     InputOverrideRequiresForkError,
     MissingInputError,
+    RetryPolicyChangedError,
+    WorkflowAlreadyCompletedError,
+    WorkflowStoppedError,
 )
 from hypergraph.host._batch_store import BatchAcceptance, DefinitionPin
 from hypergraph.host._bus import _BusEventProcessor, _PreviewBus, _register_bus
@@ -90,18 +93,20 @@ logger = logging.getLogger("hypergraph.host")
 #: JSON-serializable — that is what makes the work data rather than a closure.
 GraphBuilder = Callable[[Mapping[str, Any]], "Graph"]
 
-#: Pre-run failures a retry is GUARANTEED to reproduce, and the only ones
-#: that retire a submission on the spot (#452). Each is a pure function of
-#: things the submission pinned and cannot change — its stored inputs, its
-#: Definition's graph, that graph's bound runner — so re-adopting one could
+#: Refusals a retry is GUARANTEED to reproduce, and the only ones that settle
+#: a submission on the spot (#452), whether the refused attempt was a first
+#: start or the resume of a run an earlier attempt left behind. Each is a
+#: pure function of things this worker cannot change by trying again — the
+#: stored inputs, the stored history, the Definition's graph and the
+#: policies on it, that graph's bound runner — so re-adopting one could
 #: only repeat the refusal while holding an admission slot and a renewed
 #: lease. Boundary-input validation raises ``ValueError`` (and
 #: ``MissingInputError``, which is not one of its subclasses);
 #: ``IncompatibleRunnerError`` is the pinned graph and runner disagreeing;
-#: the rest are the restore guards, which refuse rather than replay
-#: ambiguous history.
+#: the rest are the lineage and restore guards, which refuse rather than
+#: replay ambiguous history.
 #:
-#: Every OTHER pre-run failure — a locked store, a dropped connection, an
+#: Every OTHER failure before the run starts — a locked store, a dropped connection, an
 #: exhausted file handle — says nothing about the work, so it keeps exactly
 #: the path it had before #452: the row stays ``claimed`` by THIS worker,
 #: which goes on renewing its lease, and is re-adopted only once this worker
@@ -117,6 +122,9 @@ _DETERMINISTIC_START_REFUSALS: tuple[type[BaseException], ...] = (
     CompactedRetentionError,
     CheckpointCoercionError,
     InputOverrideRequiresForkError,
+    RetryPolicyChangedError,
+    WorkflowAlreadyCompletedError,
+    WorkflowStoppedError,
 )
 
 
@@ -1153,7 +1161,7 @@ class Host:
                         lease_ttl=lease_ttl,
                     )
                     for row in claimed:
-                        task = asyncio.create_task(self._execute_submission(row))
+                        task = asyncio.create_task(self._execute_submission(row), name=row["workflow_id"])
                         task.add_done_callback(self._record_task_exception)
                         tasks[row["workflow_id"]] = task
                     tasks = {workflow_id: task for workflow_id, task in tasks.items() if not task.done()}
@@ -1246,6 +1254,7 @@ class Host:
         error = task.exception()
         if error is not None:
             self.worker_errors.append(error)
+            logger.error("Execution of submission %s failed; it stays claimed until re-adopted.", task.get_name(), exc_info=error)
 
     async def _process_stop_commands(self, executing: set[str]) -> None:
         """Observe unapplied durable stop commands once per loop iteration.
@@ -1438,6 +1447,7 @@ class Host:
             # the explicit id and the runs row records forked_from lineage,
             # seeded from the source's recorded history.
             run_kwargs["fork_from"] = row["forked_from"]
+        last_update_before_attempt = await self._home._latest_run_update_seq(workflow_id)
         from hypergraph.materialization._hypertable import pop_host_recorder, push_host_recorder
 
         # Publish the Run Home for the length of this execution. A nested
@@ -1476,40 +1486,45 @@ class Host:
         # ``stop()`` cancellation pass through here untouched — they are the
         # at-least-once path, not a refusal.
         except Exception as error:
-            if await self._home.get_run_async(workflow_id) is not None:
-                # The attempt committed something. That is the crash the
+            if not isinstance(error, _DETERMINISTIC_START_REFUSALS):
+                # Nothing proves a retry would fail the same way — a busy
+                # store, a dropped connection. Settling it here would spend
+                # durable work on a blip. Re-raise: the row stays claimed by
+                # THIS worker, whose lease renewal covers it until the worker
+                # stops, and the next startup scan re-adopts it under the
+                # recovery brake's budget.
+                raise
+            if await self._home._run_started_since(workflow_id, last_update_before_attempt):
+                # THIS attempt committed something. That is the crash the
                 # lease and ``_reclaim_expired`` exist for: leave the
                 # submission claimed, let ``_record_task_exception`` record
                 # it, and let a re-adoption resume from the recorded history.
+                # A runs row alone does not say so: on a resume the row is an
+                # earlier attempt's.
                 raise
-            if not isinstance(error, _DETERMINISTIC_START_REFUSALS):
-                # Nothing started, but nothing proves a retry would fail the
-                # same way — a busy store, a dropped connection. Retiring it
-                # here would spend durable work on a blip. Re-raise, which
-                # leaves this class exactly where #452 found it: the row
-                # stays claimed by THIS worker, whose lease renewal covers
-                # it until the worker stops, and the next startup scan
-                # re-adopts it under the recovery brake's budget.
-                raise
-            # Nothing started, and it never will: this refusal is a property
-            # of what the submission pinned — its inputs, its Definition's
-            # graph and runner — none of which a re-adoption can change, so
-            # every attempt would reproduce it while holding an admission
-            # slot and a renewed lease. That is the #452 zombie claim.
-            # Retire it with the reason instead; the submission is settled,
-            # so ``watch()`` ends, a Batch parent settles, and
-            # ``client.rerun()`` revives it once the cause is corrected.
+            # This attempt never started, and no later one will: the refusal
+            # is a property of what is already stored and served, so every
+            # attempt would reproduce it while holding an admission slot and
+            # a renewed lease. That is the #452 zombie claim. Settle it with
+            # the reason instead, so ``watch()`` ends, a Batch parent
+            # settles, and ``client.rerun()`` revives it once the cause is
+            # corrected. A run an earlier attempt left behind is a failed
+            # run; a submission with no run at all is a dead letter.
             logger.warning(
-                "Definition %r refused to start submission %s; dead-lettering it.",
+                "Definition %r refused to run submission %s; settling it, because every retry would be refused the same way.",
                 definition.name,
                 workflow_id,
                 exc_info=True,
             )
+            refusal = type(error).__name__
+            if await self._home.get_run_async(workflow_id) is not None:
+                await self._home._fail_refused_resume(workflow_id, claim_seq=row["claim_seq"], error=refusal)
+                return
             await self._home._dead_letter(
                 workflow_id,
                 DEAD_LETTER_START_REFUSED,
                 claim_seq=row["claim_seq"],
-                detail={"error": type(error).__name__},
+                detail={"error": refusal},
             )
             return
         # Release the claim only after the run came back: a cancelled or
