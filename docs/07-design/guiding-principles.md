@@ -400,7 +400,7 @@ The same primitives (`@node`, `@route`, `Graph`, runners) span DAGs, branches, l
 
 ```python
 pipeline = Graph([clean, transform, load])
-agent = Graph([generate, evaluate, should_continue])
+agent = Graph([generate, evaluate, retry_or_stop], name="agent", entrypoint="generate")
 workflow = Graph([validate, agent.as_node(), report])
 ```
 

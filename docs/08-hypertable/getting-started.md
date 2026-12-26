@@ -3,8 +3,15 @@
 Use HyperTable when a graph derives durable columns for identified entities.
 Two stores ship in the public package: `LanceDBStore` (vector search and named
 indexes, from the `[materialization]` extra) and `SqliteTableStore` (stdlib
-`sqlite3`, no search). Install the development or materialization
-dependencies, then import the shipped stores:
+`sqlite3`, no search; it needs only the smaller `[batch]` extra).
+
+```bash
+uv add "hypergraph-py[materialization]"
+# or
+pip install "hypergraph-py[materialization]"
+```
+
+Then import the shipped stores:
 
 ```python
 from hypergraph.materialization import LanceDBStore, SqliteTableStore
@@ -52,6 +59,72 @@ assert documents.get("d-1") == {
 
 `SyncRunner()` is the default. Pass `runner=AsyncRunner()` when the graph is
 asynchronous or contains interrupts; its write methods then return coroutines.
+
+## Give every component a `_config()`
+
+A table re-derives a row when its recipe changes: the node's code, a plain
+bound value, or the configuration of a bound component. A component is any
+object you `bind()`, such as an embedding model. The table knows which one it
+is only if the object says so through `_config()`:
+
+```python
+class Embedder:
+    def __init__(self, model: str) -> None:
+        self.model = model
+
+    def _config(self) -> dict:
+        return {"model": self.model}
+
+    def embed(self, text: str) -> list[float]:
+        return [float(len(text)), float(len(self.model))]
+
+
+@node(output_name="vector")
+def embed(text: str, embedder: Embedder) -> list[float]:
+    return embedder.embed(text)
+
+
+vectors = Graph([embed], name="vectors").bind(embedder=Embedder("small")).as_table(
+    identity="document_id",
+    store=LanceDBStore("./data/vectors"),
+)
+```
+
+Return everything that changes the output (model name, dimensions, prompt)
+and leave out what does not (an API key, a timeout). **Without `_config()`,
+swapping the component is not noticed**: `status()` reports the rows as fresh
+and the old vectors stay beside new ones.
+
+## Let a person override a derived value
+
+Do not write a correction into the derived column itself: the next change to
+its sources derives it again and the correction is gone. Give the correction
+its own source column, and let one node choose:
+
+```python
+@node(output_name="suggested_title")
+def suggest_title(text: str) -> str:
+    return text.split(".")[0]
+
+
+@node(output_name="title")
+def choose_title(suggested_title: str, title_override: str) -> str:
+    return title_override or suggested_title
+
+
+articles = Graph([suggest_title, choose_title], name="articles").as_table(
+    identity="article_id",
+    store=LanceDBStore("./data/articles"),
+)
+
+articles.insert(article_id="a-1", text="First words. More.", title_override="")
+articles.update("a-1", title_override="A better title")
+articles.update("a-1", text="Rewritten. More.")
+assert articles.get("a-1")["title"] == "A better title"
+```
+
+Read `title` everywhere. Set `title_override` back to `""` to return to the
+suggestion.
 
 ## Pause, inspect, and answer
 

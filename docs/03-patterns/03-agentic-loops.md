@@ -35,7 +35,7 @@ def critique(draft: str, score: float) -> str:
     return critic_model.generate(f"Critique this draft:\n{draft}")
 
 @route(targets=["generate", END])
-def should_continue(score: float, attempts: int) -> str:
+def should_continue(score: float, attempts: int = 0) -> str:
     """Decide whether to continue refining."""
     if score >= 0.8:
         return END  # Quality achieved
@@ -44,8 +44,8 @@ def should_continue(score: float, attempts: int) -> str:
     return "generate"  # Keep refining
 
 @node(output_name="attempts")
-def count_attempts(attempts: int = 0) -> int:
-    """Track iteration count."""
+def count_attempts(draft: str, attempts: int = 0) -> int:
+    """Count one attempt per draft."""
     return attempts + 1
 
 # Build the loop
@@ -55,7 +55,7 @@ refinement_loop = Graph([
     critique,
     count_attempts,
     should_continue,
-])
+], entrypoint="generate")
 
 # Run until done
 runner = SyncRunner()
@@ -81,9 +81,14 @@ print(f"Attempts: {result['attempts']}")
 1. `generate` creates a draft
 2. `evaluate` scores it
 3. `critique` provides feedback
-4. `should_continue` decides:
+4. `count_attempts` counts the draft
+5. `should_continue` decides:
    - Return `END` → graph completes
    - Return `"generate"` → loop back
+
+**Every cyclic graph names its `entrypoint`**, the node a run starts at. A cycle has no natural first node, so `Graph(...)` raises `GraphConfigError` without one.
+
+**Shared parameters need the same default.** `attempts` is read by two nodes, so both declare `= 0`; a default on only one of them is refused when the graph is built.
 
 ## The END Sentinel
 
@@ -131,7 +136,7 @@ chat_loop = Graph([
     generate_response,
     update_history,
     should_continue_chat,
-])
+], entrypoint="generate_response")
 ```
 
 ### Shared State for Chat Loops
@@ -195,7 +200,10 @@ def check_goal_achieved(action: dict, observation: str) -> str:
         return END
     return "decide_action"
 
-agent_loop = Graph([decide_action, execute_action, check_goal_achieved])
+agent_loop = Graph(
+    [decide_action, execute_action, check_goal_achieved],
+    entrypoint="decide_action",
+)
 ```
 
 ## Quality Gate Pattern
@@ -230,7 +238,10 @@ def quality_gate(all_valid: bool, attempts: int = 0) -> str:
         return END  # Give up after 3 attempts
     return "generate_content"
 
-quality_loop = Graph([generate_content, validate, check_validation, quality_gate])
+quality_loop = Graph(
+    [generate_content, validate, check_validation, quality_gate],
+    entrypoint="generate_content",
+)
 ```
 
 ## Ordering with emit/wait_for
@@ -322,7 +333,7 @@ When multiple nodes produce the same output name in a cycle — like two nodes b
 
 ### With emit/wait_for
 
-Use `emit`/`wait_for` to prove ordering between same-name producers. This keeps auto-inference for edge wiring while adding ordering constraints:
+Declare the name as `shared` state, then use `emit`/`wait_for` to say who goes after whom. Everything that is not shared (`query`, `response`) is still wired by name:
 
 ```python
 @node(output_name="query")
@@ -334,25 +345,25 @@ def generate_query(messages: list) -> str:
 def accumulate_query(messages: list, query: str) -> list:
     return messages + [{"role": "user", "content": query}]
 
-@node(output_name="response")
+@node(output_name="response", wait_for="query_done")
 def generate_response(messages: list) -> str:
     """Generate an assistant response from the conversation so far."""
     return llm.chat(messages)
 
-@node(output_name="messages", wait_for="query_done")
+@node(output_name="messages", emit="response_done")
 def accumulate_response(messages: list, response: str) -> list:
     return messages + [{"role": "assistant", "content": response}]
 
-@route(targets=["generate_query", END])
+@route(targets=["generate_query", END], wait_for="response_done")
 def should_continue(messages: list) -> str:
     return END if len(messages) >= 10 else "generate_query"
 
-# Allowed: accumulate_query emits "query_done", accumulate_response waits for it
+# One turn: query → query_done → response → response_done → continue or END
 graph = Graph([
     generate_query, accumulate_query,
     generate_response, accumulate_response,
     should_continue,
-])
+], shared=["messages"], entrypoint="generate_query")
 ```
 
 ### With Explicit Edges
@@ -380,6 +391,7 @@ def should_continue(messages: list) -> str:
 
 chat = Graph(
     [add_query, generate, add_response, should_continue],
+    entrypoint="add_query",
     edges=[
         (add_query, generate),                   # messages
         (generate, add_response),                # response
@@ -399,7 +411,7 @@ You can also use 3-tuples to specify values explicitly: `(source, target, "messa
 |-----------|-----|
 | DAGs (no cycles) | Auto-inference (no `edges` needed) |
 | Cycles with unique output names | Auto-inference + `emit`/`wait_for` for ordering |
-| Cycles with shared output names (`messages`, `state`) | Explicit edges |
+| Cycles with shared output names (`messages`, `state`) | `shared=` with `emit`/`wait_for`, or explicit edges |
 
 For more on the `edges` parameter, see the [Graph API reference](../06-api-reference/graph.md#explicit-edges).
 

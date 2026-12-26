@@ -56,6 +56,7 @@ def add_response(messages: list, response: str) -> list:
 
 chat = Graph(
     [add_query, generate, add_response],
+    entrypoint="add_query",
     edges=[
         (add_query, generate),         # carries: messages
         (generate, add_response),      # carries: response

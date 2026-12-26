@@ -5,10 +5,10 @@ Get up and running with hypergraph in 5 minutes.
 ## Installation
 
 ```bash
-pip install hypergraph-ai
+pip install hypergraph-py
 ```
 
-The first beta publish is pending. The distribution name is `hypergraph-ai`;
+The first beta publish is pending. The distribution name is `hypergraph-py`;
 the Python import remains `hypergraph`.
 
 ## Your First Graph

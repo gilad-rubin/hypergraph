@@ -162,13 +162,14 @@ def select_best(test_results: list[dict]) -> dict:
 # ═══════════════════════════════════════════════════════════════
 
 @node(output_name="iteration")
-def track_iteration(iteration: int = 0) -> int:
+def track_iteration(variants: list[str], iteration: int = 0) -> int:
+    """Count one iteration per set of variants."""
     return iteration + 1
 
 @route(targets=["generate_variants", END])
 def optimization_gate(
     best_variant: dict,
-    iteration: int,
+    iteration: int = 0,
     target_score: float = 0.9,
     max_iterations: int = 5,
 ) -> str:
@@ -192,7 +193,7 @@ optimization_loop = Graph([
     select_best,
     track_iteration,
     optimization_gate,
-], name="optimization")
+], name="optimization", entrypoint="generate_variants")
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -234,7 +235,7 @@ human_loop = Graph([
     optimization_loop.as_node(),  # Inner loop as a node
     get_human_feedback,
     human_gate,
-], name="human_optimization")
+], name="human_optimization", entrypoint="optimization")
 
 
 # ═══════════════════════════════════════════════════════════════

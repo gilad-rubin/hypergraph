@@ -24,7 +24,7 @@ sensitivity, degraded views, and map failure drill-down.
 The fastest way to observe execution — hierarchical progress bars powered by Rich.
 
 ```bash
-pip install 'hypergraph-ai[progress]'
+pip install 'hypergraph-py[progress]'
 ```
 
 ```python
@@ -123,7 +123,7 @@ Hypergraph's native `result.inspect()` view, failure evidence, and checkpoint
 tools remain the primary debugging experience; OTel is the export layer.
 
 ```bash
-pip install 'hypergraph-ai[otel]'
+pip install 'hypergraph-py[otel]'
 ```
 
 ```python
@@ -224,6 +224,7 @@ the first.
 Link a run back to its trace with `processor.trace_id_for(run_id)`:
 
 ```python
+processor = OpenTelemetryProcessor()
 result = runner.run(graph, inputs, event_processors=[processor])
 trace_id = processor.trace_id_for(result.run_id)  # 32-char hex, or None
 ```
@@ -579,7 +580,7 @@ await AsyncRunner().map(instrumented, items, map_over="x")  # spans exported
 is accumulative — each call appends to what the graph already carries. The
 repr shows what a graph carries:
 
-```python
+```text
 >>> instrumented
 Graph: my_graph | 3 nodes | 2 edges | no cycles · 1 processor
 ```

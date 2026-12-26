@@ -151,6 +151,14 @@ print(similarity_pipeline.inputs.required)  # ('query', 'document')
 Graphs can be renamed too when used as nodes:
 
 ```python
+@node(output_name="docs")
+def retrieve(embedding: list[float]) -> list[str]:
+    return vector_db.search(embedding)
+
+@node(output_name="answer")
+def generate(docs: list[str], query: str) -> str:
+    return llm.generate(docs, query)
+
 # Original RAG pipeline
 rag = Graph([embed, retrieve, generate], name="rag")
 print(rag.inputs.required)  # ('text', 'query')

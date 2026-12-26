@@ -21,7 +21,7 @@ Any fallback that fails (a), (b), or (c) is a regression — "documented fallbac
 
 | # | Surface | Expected behavior | Gating | Status |
 |---|---|---|---|---|
-| 1 | JupyterLab, trusted, kernel running | Interactive | automated | ⚠ deferred — needs Jupyter-server Playwright harness ([#92](https://github.com/gilad-rubin/hypergraph/issues/92)) |
+| 1 | JupyterLab, trusted, kernel running | Interactive | automated | ⚠ deferred — needs Jupyter-server Playwright harness (#92) |
 | 2 | JupyterLab, trusted, no kernel | Interactive | automated | ⚠ deferred — same |
 | 3 | JupyterLab, untrusted | Static fallback | automated | ⚠ deferred — same |
 | 4 | VSCode Jupyter, kernel running | Interactive | automated | ⚠ deferred |
@@ -52,7 +52,7 @@ The author runs the check once and posts evidence; reviewers don't re-verify.
 launching Jupyter Server / VSCode extension headlessly under
 Playwright. That infrastructure does not yet exist in this repo and
 landing it is a separate initiative — tracked in
-[#92](https://github.com/gilad-rubin/hypergraph/issues/92) as part of
+#92 as part of
 the anywidget shell deferral. Until then, rows 1–4 are covered
 informally: the iframe path's contract (rows 8–10) plus the IR's
 schema-version fallback (Stage 4a) keep regressions from those

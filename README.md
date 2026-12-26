@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/hypergraph-white-text.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/hypergraph-dark-text.png">
-    <img alt="hypergraph" src="assets/hypergraph-dark-text.png" width="400">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/gilad-rubin/hypergraph/master/assets/hypergraph-white-text.png">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/gilad-rubin/hypergraph/master/assets/hypergraph-dark-text.png">
+    <img alt="hypergraph" src="https://raw.githubusercontent.com/gilad-rubin/hypergraph/master/assets/hypergraph-dark-text.png" width="400">
   </picture>
 </p>
 
@@ -17,7 +17,7 @@
 
 <p align="center">
   <a href="https://deepwiki.com/gilad-rubin/hypergraph"><img src="https://deepwiki.com/badge.svg" alt="DeepWiki"/></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT"/></a>
+  <a href="https://github.com/gilad-rubin/hypergraph/blob/master/LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT"/></a>
 </p>
 
 A unified framework for Python workflow orchestration. DAG pipelines, agentic workflows, and everything in between.
@@ -28,9 +28,9 @@ A unified framework for Python workflow orchestration. DAG pipelines, agentic wo
 - **Minimal** - No state schemas. No boilerplate. Just functions.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/spectrum-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/spectrum-light.svg">
-  <img alt="Hypergraph execution spectrum" src="docs/spectrum-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/gilad-rubin/hypergraph/master/docs/spectrum-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/gilad-rubin/hypergraph/master/docs/spectrum-light.svg">
+  <img alt="Hypergraph execution spectrum" src="https://raw.githubusercontent.com/gilad-rubin/hypergraph/master/docs/spectrum-light.svg">
 </picture>
 
 ## Installation
@@ -38,10 +38,29 @@ A unified framework for Python workflow orchestration. DAG pipelines, agentic wo
 The first beta publish is pending. Once it is available:
 
 ```bash
-pip install hypergraph-ai
+uv add hypergraph-py
+# or
+pip install hypergraph-py
 ```
 
-The distribution is named `hypergraph-ai`; the Python import remains `hypergraph`.
+The distribution is named `hypergraph-py`; the Python import remains `hypergraph`.
+
+The base install runs graphs. Add an extra for what you need, for example `pip install "hypergraph-py[checkpoint]"`:
+
+| Extra | What it adds |
+|---|---|
+| `checkpoint` | Saved runs in SQLite, resume after a crash, and the Durable Host |
+| `materialization` | HyperTable on LanceDB, with vector search |
+| `batch` | HyperTable on SQLite, without search |
+| `cache` | Disk cache for node results |
+| `progress` | Progress bars |
+| `otel` | OpenTelemetry export |
+| `telemetry` | Logfire, with progress bars |
+| `daft` | `DaftRunner` for columnar and distributed runs |
+| `viz`, `notebook` | Graphs and widgets in Jupyter |
+| `all` | All of the above |
+
+Saving a graph as a PNG also needs a browser: `pip install playwright && playwright install chromium`.
 
 > **Beta**: Stable-beta APIs receive a deprecation warning and at least one minor release of grace before removal. Experimental surfaces are identified in the documentation and may change with changelog notes.
 
@@ -117,12 +136,19 @@ graph = Graph(nodes=[check_cache, fast_path, full_rag, merge])
 Multi-turn conversations, iterative refinement, agent workflows — define when to loop, when to stop.
 
 ```python
-from hypergraph import route, END
+from hypergraph import END, Graph, NodeContext, node, route
+
+@node(output_name="docs")
+def retrieve(messages: list) -> list[str]:
+    return db.search(messages[-1]["content"])
 
 @node(output_name="response")
-async def generate(docs: list, messages: list) -> str:
+async def generate(docs: list, messages: list, ctx: NodeContext) -> str:
+    chunks = []
     async for chunk in llm.stream(docs, messages):
-        yield chunk
+        ctx.stream(chunk)  # show it live
+        chunks.append(chunk)
+    return "".join(chunks)
 
 @node(output_name="messages")
 def accumulate(messages: list, response: str) -> list:
@@ -202,6 +228,50 @@ result = await runner.run(graph, {
 # Completed!
 ```
 
+### Durable Host
+
+Save work before it runs. A worker executes it, a crash loses nothing, and a question can wait for its answer for days. Needs the `checkpoint` extra.
+
+```python
+from hypergraph import HostRuntime
+
+runtime = HostRuntime("./data/runs.db", deployment_version="v1", worker_id="web-1")
+post = Graph([generate_draft, approval, finalize], name="post")
+host = await runtime.serving(post)
+
+receipt = await host.submit(post, {"prompt": "Write a blog post"})
+view = await runtime.client.follow(receipt.run_ref, until="resting")
+
+slot = await runtime.client.get_run_slot(receipt.run_ref)
+await runtime.client.answer(receipt.run_ref, pause_id=slot.pause_id, value=True)
+```
+
+One SQLite file serves one machine. See [Run Durable Work](https://github.com/gilad-rubin/hypergraph/blob/master/docs/05-how-to/run-durable-work.md).
+
+### HyperTable
+
+Keep a graph's outputs in a table that derives only what changed. Needs the `materialization` extra.
+
+```python
+from hypergraph.materialization import LanceDBStore
+
+@node(output_name="word_count")
+def count_words(text: str) -> int:
+    return len(text.split())
+
+documents = Graph([count_words], name="documents").as_table(
+    identity="document_id",
+    store=LanceDBStore("./data/documents"),
+)
+
+documents.insert(document_id="d-1", text="Hello table")
+documents.insert(document_id="d-1", text="Hello table")  # skipped: nothing changed
+documents.update("d-1", text="Hello durable table")      # derived again
+documents.get("d-1")["word_count"]                       # 3
+```
+
+See [Getting started with HyperTable](https://github.com/gilad-rubin/hypergraph/blob/master/docs/08-hypertable/getting-started.md).
+
 ### Native Debugging and OTel Export
 
 - **Native-first** - In supported notebooks, `inspect=True` opens one live view while capturing execution evidence; `result.inspect()` returns an explicit settled display.
@@ -244,7 +314,7 @@ Nested graphs and `map()` runs show up as a span tree rather than a flat log,
 while captured inspect values stay inside Hypergraph. See
 [Debug Workflows](https://github.com/gilad-rubin/hypergraph/blob/master/docs/05-how-to/debug-workflows.md)
 for native inspection and
-[execution observability](docs/05-how-to/observe-execution.md) for OTel setup.
+[execution observability](https://github.com/gilad-rubin/hypergraph/blob/master/docs/05-how-to/observe-execution.md) for OTel setup.
 
 ### Control Work After It Starts
 
@@ -276,15 +346,17 @@ print(batch.unstarted_item_indexes)  # inputs never claimed after stop
 `await`; only `await handle.result()` waits. Handles are process-local—use a
 checkpointer for durable history and a new execution after process loss, not
 for handle reconnection. See
-[Control Work After It Starts](docs/05-how-to/control-background-execution.md).
+[Control Work After It Starts](https://github.com/gilad-rubin/hypergraph/blob/master/docs/05-how-to/control-background-execution.md).
 
-See the docs for more patterns: [multi-agent orchestration](https://gilad-rubin.gitbook.io/hypergraph/patterns/05-multi-agent), [rename & adapt](docs/05-how-to/rename-and-adapt.md), [batch processing with map](https://gilad-rubin.gitbook.io/hypergraph/how-to-guides/batch-processing), [streaming](docs/03-patterns/06-streaming.md), and [caching](docs/03-patterns/08-caching.md).
+See the docs for more patterns: [multi-agent orchestration](https://gilad-rubin.gitbook.io/hypergraph/patterns/05-multi-agent), [rename & adapt](https://github.com/gilad-rubin/hypergraph/blob/master/docs/05-how-to/rename-and-adapt.md), [batch processing with map](https://gilad-rubin.gitbook.io/hypergraph/how-to-guides/batch-processing), [streaming](https://github.com/gilad-rubin/hypergraph/blob/master/docs/03-patterns/06-streaming.md), and [caching](https://github.com/gilad-rubin/hypergraph/blob/master/docs/03-patterns/08-caching.md).
 
 ## Key Features
 
 ### Graph Introspection
 
 ```python
+graph = Graph(nodes=[embed, retrieve, generate])
+
 # What does a graph need?
 print(graph.inputs)
 # InputSpec(required=('text', 'query'), optional=('config',), ...)
@@ -408,10 +480,12 @@ Execution mental model:
 - [API Reference: Graph](https://gilad-rubin.gitbook.io/hypergraph/api-reference/graph) - Graph construction and validation
 - [API Reference: Gates](https://gilad-rubin.gitbook.io/hypergraph/api-reference/gates) - RouteNode, @route decorator, and END sentinel
 - [Observe Execution](https://gilad-rubin.gitbook.io/hypergraph/how-to-guides/observe-execution) - Progress bars and custom event processors
-- [Control Work After It Starts](docs/05-how-to/control-background-execution.md) - Background handles, cooperative stop, and durable recovery
-- [Human-in-the-Loop](docs/03-patterns/07-human-in-the-loop.md) - `@interrupt` decorator, pause/resume, and handler patterns
-- [Caching](docs/03-patterns/08-caching.md) - In-memory and disk caching for node results
-- [Visualize Graphs](docs/05-how-to/visualize-graphs.md) - Interactive graph visualization in notebooks and HTML
+- [Run Durable Work](https://github.com/gilad-rubin/hypergraph/blob/master/docs/05-how-to/run-durable-work.md) - Submit, follow, answer and rerun work that survives a restart
+- [HyperTable](https://github.com/gilad-rubin/hypergraph/blob/master/docs/08-hypertable/overview.md) - Tables that derive only what changed
+- [Control Work After It Starts](https://github.com/gilad-rubin/hypergraph/blob/master/docs/05-how-to/control-background-execution.md) - Background handles, cooperative stop, and durable recovery
+- [Human-in-the-Loop](https://github.com/gilad-rubin/hypergraph/blob/master/docs/03-patterns/07-human-in-the-loop.md) - `@interrupt` decorator, pause/resume, and handler patterns
+- [Caching](https://github.com/gilad-rubin/hypergraph/blob/master/docs/03-patterns/08-caching.md) - In-memory and disk caching for node results
+- [Visualize Graphs](https://github.com/gilad-rubin/hypergraph/blob/master/docs/05-how-to/visualize-graphs.md) - Interactive graph visualization in notebooks and HTML
 
 ## License
 

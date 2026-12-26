@@ -185,7 +185,7 @@ True if the graph contains cycles.
 def feedback(x: int) -> int:
     return x + 1
 
-g = Graph([feedback])
+g = Graph([feedback], entrypoint="feedback")
 print(g.has_cycles)  # True - x feeds back to itself
 ```
 
@@ -500,9 +500,18 @@ Add nodes to the graph. Returns a new Graph (immutable pattern).
 Equivalent to rebuilding the graph with the combined node list, then replaying the existing configuration: entrypoints, bindings, selection, and carried event processors are all preserved.
 
 ```python
-g = Graph([upstream, downstream]).with_entrypoint("downstream")
-g2 = g.add_nodes(extra)
-print(g2.entrypoints_config)  # ('downstream',) — entrypoints preserved
+@node(output_name="cleaned")
+def clean(raw: str) -> str: return raw.strip()
+
+@node(output_name="words")
+def split(cleaned: str) -> list: return cleaned.split()
+
+@node(output_name="count")
+def count(words: list) -> int: return len(words)
+
+g = Graph([clean, split]).with_entrypoint("split")
+g2 = g.add_nodes(count)
+print(g2.entrypoints_config)  # ('split',) — entrypoints preserved
 ```
 
 **Args:**
@@ -962,6 +971,7 @@ def add_response(messages: list, response: str) -> list:
 
 chat = Graph(
     [add_query, generate, add_response],
+    entrypoint="add_query",
     edges=[
         (add_query, generate),         # messages
         (generate, add_response),      # response
@@ -986,8 +996,8 @@ Source and target can be node objects or string names:
 
 ```python
 # These are equivalent
-Graph([a, b], edges=[(a, b)])
-Graph([a, b], edges=[("a", "b")])
+Graph([load, save], edges=[(load, save)])
+Graph([load, save], edges=[("load", "save")])
 ```
 
 When a 2-tuple has no overlapping output/input names, it becomes an **ordering-only edge** — a structural dependency with no data flow.
