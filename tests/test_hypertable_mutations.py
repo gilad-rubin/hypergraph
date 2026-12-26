@@ -140,6 +140,48 @@ class TestUpdate:
 
         assert table.get("d1")["topic"] == "presets"
 
+    @pytest.mark.parametrize(
+        ("changes", "columns"),
+        [
+            ({"clean_text": "mine"}, "clean_text"),
+            ({"word_count": 9, "clean_text": "mine"}, "clean_text, word_count"),
+            ({"text": "new source", "word_count": 9}, "word_count"),
+            ({"title": "New Title", "word_count": 9}, "word_count"),
+        ],
+    )
+    def test_update_refuses_a_column_a_node_computes(self, store, changes, columns):
+        table = Graph([clean, count_words]).as_table(identity="doc_id", store=store, runner=SyncRunner())
+        table.insert(doc_id="d1", text="hello", title="Old Title")
+        before = table.get("d1")
+
+        with pytest.raises(ValueError, match=f"(?s)HyperTable.update.*Columns: {columns}\n.*{columns.split(',')[0]}_override"):
+            table.update("d1", **changes)
+
+        assert table.get("d1") == before
+
+    def test_set_refuses_a_column_a_node_computes(self, store):
+        table = Graph([clean, count_words]).as_table(identity="doc_id", store=store, runner=SyncRunner())
+        table.insert(doc_id="d1", text="hello", title="Old Title")
+        before = table.get("d1")
+
+        with pytest.raises(ValueError, match="(?s)HyperTable.set.*Columns: word_count\n.*word_count_override"):
+            table.set({"doc_id": "d1"}, title="New Title", word_count=9)
+
+        assert table.get("d1") == before
+
+    def test_an_override_column_keeps_a_correction_through_a_rederive(self, store):
+        @node(output_name="shown_text")
+        def show(clean_text: str, clean_text_override: str) -> str:
+            return clean_text_override or clean_text
+
+        table = Graph([clean, show]).as_table(identity="doc_id", store=store, runner=SyncRunner())
+        table.insert(doc_id="d1", text="hello", clean_text_override="")
+        table.update("d1", clean_text_override="mine")
+        table.update("d1", text="another source")
+
+        assert table.get("d1")["clean_text"] == "another source"
+        assert table.get("d1")["shown_text"] == "mine"
+
     def test_update_cascades_to_children(self, store, embedder):
         """Updating a parent source re-derives children."""
 

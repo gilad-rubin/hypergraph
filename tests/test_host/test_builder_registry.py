@@ -34,8 +34,10 @@ import pytest
 import pytest_asyncio
 
 from hypergraph import (
+    AsyncRunner,
     BuilderIdentityError,
     DefinitionId,
+    Graph,
     NoServingWorkerError,
     RunHome,
     RunHomeClient,
@@ -44,6 +46,7 @@ from hypergraph import (
     RunRef,
     UnservedGraphError,
     WaitingCondition,
+    node,
     serve,
 )
 from hypergraph.checkpointers.types import WorkflowStatus
@@ -537,6 +540,30 @@ class TestDeadLetterVisibility:
         async with _worker(broken, "w-broken"):
             await _wait_for(lambda: _dead_letter(home, "wf-boom"))
         assert _reason(home, "wf-boom") == DEAD_LETTER_BUILDER_FAILED
+
+    async def test_two_setups_a_builder_gives_one_name_never_stand_in_for_each_other(self, home):
+        """The arguments travel on the row, so a row never runs the setup another row's arguments built."""
+
+        @node(output_name="out")
+        async def scale(x: int, factor: int) -> int:
+            return x * factor
+
+        def one_name(args):
+            return Graph([scale], name="scale").bind(factor=args["factor"]).with_runner(AsyncRunner())
+
+        for workflow_id, factor in (("wf-two", 2), ("wf-three", 3), ("wf-two-again", 2)):
+            submitter = serve(home=home, deployment_version="v1", builders={BUILDER_KEY: one_name})
+            await submitter.submit(one_name({"factor": factor}), {"x": 1}, workflow_id=workflow_id, builder=(BUILDER_KEY, {"factor": factor}))
+
+        worker = serve(home=home, deployment_version="v1", builders={BUILDER_KEY: one_name})
+        async with _worker(worker, "w-builds"):
+            await _wait_for(lambda: _dead_letter(home, "wf-three"))
+            first = await _wait_for(lambda: _completed(worker.client, RunRef(home=home.uri, run_id="wf-two")))
+            again = await _wait_for(lambda: _completed(worker.client, RunRef(home=home.uri, run_id="wf-two-again")))
+
+        assert (first.outputs, again.outputs) == ({"out": 2}, {"out": 2})
+        assert _reason(home, "wf-three") == DEAD_LETTER_BUILDER_FAILED
+        assert home.get_run("wf-three") is None, "nothing executed under the other setup"
 
 
 async def _settled_batch(client, batch_ref):

@@ -13,7 +13,7 @@ about the old worker, so the safety property is not the lease but
 ``claim_seq``: an adopted submission carries a NEW claim, and the
 presumed-dead worker's release matches no row.
 
-Four kinds of proof, and they are deliberately different kinds:
+Five kinds of proof, and they are deliberately different kinds:
 
 1. **Fake clock.** The lease rules — stamping, renewal, expiry, the two
    reclaim forms, clean-exit surrender — are decided against one
@@ -28,6 +28,9 @@ Four kinds of proof, and they are deliberately different kinds:
 4. **The park is rescannable.** ``compat_state='incompatible'`` used to hide
    a row until the one worker restarted. It reopens when a worker able to
    drain it arrives.
+5. **One name, one live process.** Two workers configured with one
+   ``worker_id`` never act on each other's claims, and a killed worker
+   restarted under its name still gets its own back at once.
 """
 
 from __future__ import annotations
@@ -46,7 +49,7 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 
-from hypergraph import Graph, RunHome, RunRef, SyncRunner, node, serve
+from hypergraph import AsyncRunner, Graph, RunHome, RunRef, SyncRunner, node, serve
 from hypergraph.checkpointers.sqlite import SQLITE_BUSY_TIMEOUT_MS
 from hypergraph.checkpointers.types import WorkflowStatus
 from hypergraph.host.home import LEASE_RENEWAL_FRACTION, LEASE_TTL_SECONDS, WORKER_PULSE_TTL_SECONDS
@@ -641,6 +644,94 @@ class TestSeveralWorkersOnOneHome:
         assert (await cursor.fetchone())[0] == SQLITE_BUSY_TIMEOUT_MS
 
 
+class TestTwoLiveWorkersGivenOneName:
+    """The name keys every claim decision, so it has to mean one live process.
+
+    Adopting, renewing, surrendering and withdrawing all ask "is this mine?"
+    by name. A copied deployment config used to make the answer yes for
+    somebody else's running work.
+    """
+
+    @staticmethod
+    def _gated(name: str, started: list[int], gate: asyncio.Event) -> Graph:
+        @node(output_name="out")
+        async def compute(x: int) -> int:
+            started.append(x)
+            await gate.wait()
+            return x + 1
+
+        return Graph([compute], name=name).with_runner(AsyncRunner())
+
+    @staticmethod
+    async def _started(started: list[int]):
+        return started
+
+    @staticmethod
+    async def _serves(home, name: str):
+        return name in (await home._live_worker_coverage()).names
+
+    async def test_the_second_one_does_not_take_a_run_the_first_is_executing(self, home, tmp_path):
+        started: list[int] = []
+        gate = asyncio.Event()
+        graph = self._gated("gated", started, gate)
+        second = RunHome.open(_home_uri(tmp_path))
+        try:
+            first_host = serve(graph, home=home, deployment_version="v1")
+            second_host = serve(graph, _sync_graph("probe"), home=second, deployment_version="v1")
+            receipt = await first_host.submit(graph, {"x": 1}, workflow_id="wf-held")
+            async with _worker(first_host, "same-name"):
+                await _wait_for(lambda: self._started(started))
+                claim = _row(home, "wf-held")
+                async with _worker(second_host, "same-name"):
+                    await _wait_for(lambda: self._serves(home, "probe"), what="the second worker to finish its startup scan")
+                    held = _row(home, "wf-held")
+                    assert (held["state"], held["claim_seq"]) == ("claimed", claim["claim_seq"]), "the claim never moved"
+                gate.set()
+                view = await _wait_for(lambda: _settled(first_host.client, receipt.run_ref))
+            assert view.status == WorkflowStatus.COMPLETED
+            assert started == [1]
+        finally:
+            gate.set()
+            await second.close()
+
+    async def test_one_leaving_gives_up_neither_the_claims_nor_the_registration_of_the_other(self, home, tmp_path):
+        started: list[int] = []
+        gate = asyncio.Event()
+        graph = self._gated("gated", started, gate)
+        second = RunHome.open(_home_uri(tmp_path))
+        try:
+            staying = serve(graph, home=home, deployment_version="v1")
+            leaving = serve(_sync_graph("probe"), home=second, deployment_version="v1")
+            async with _worker(staying, "same-name"):
+                await _wait_for(lambda: self._serves(home, "gated"))
+                async with _worker(leaving, "same-name"):
+                    await _wait_for(lambda: self._serves(home, "probe"))
+                    receipt = await staying.submit(graph, {"x": 1}, workflow_id="wf-held")
+                    await _wait_for(lambda: self._started(started))
+                assert _row(home, "wf-held")["lease_until"] > _iso(), "the lease still protects the running work"
+                assert await self._serves(home, "gated"), "submitters still see somebody who can run it"
+                gate.set()
+                view = await _wait_for(lambda: _settled(staying.client, receipt.run_ref))
+            assert view.status == WorkflowStatus.COMPLETED
+        finally:
+            gate.set()
+            await second.close()
+
+    @pytest.mark.parametrize("uri", ["file", "memory"])
+    async def test_a_worker_alone_under_its_name_uses_it_again_and_again(self, tmp_path, uri):
+        """The control: a stop and a start is a restart, not a second worker."""
+        opened = RunHome.open(_home_uri(tmp_path) if uri == "file" else ":memory:")
+        try:
+            host = serve(_sync_graph("plain"), home=opened, deployment_version="v1")
+            for n in range(2):
+                receipt = await host.submit(_sync_graph("plain"), {"x": n}, workflow_id=f"wf-{n}")
+                async with _worker(host, "only-one"):
+                    await _wait_for(lambda ref=receipt.run_ref: _settled(host.client, ref))
+                assert opened._get_submission_sync(f"wf-{n}")["claimed_by"] == "only-one"
+        finally:
+            await opened.close()
+
+
 # === 8. A real second process: kill, adopt, and fence the zombie ===
 
 
@@ -773,6 +864,30 @@ class TestARealWorkerDiesAndAnotherAdopts:
         by_pid = {pid: [phase for other, phase in phases if other == pid] for pid, _ in phases}
         assert by_pid[str(proc.pid)] == ["started"]
         assert by_pid[str(os.getpid())] == ["adopted", "completed"]
+
+    async def test_a_restart_under_the_dead_workers_name_does_not_wait_for_its_lease(self, tmp_path, home):
+        """An hour of lease is left, and nobody is alive to use it."""
+        ledger = tmp_path / "ledger.txt"
+        script = _CHILD.format(repo=str(_REPO_ROOT), ledger_env=LEDGER_ENV, ledger=str(ledger), uri=_home_uri(tmp_path), ttl=3600.0)
+        proc = subprocess.Popen([sys.executable, "-c", script])
+        try:
+            await _wait_for(lambda: _child_started(ledger), timeout=30.0, what="the child to start the run")
+        finally:
+            proc.kill()
+            proc.wait(timeout=10)
+
+        gate = threading.Event()
+        gate.set()
+        restarted = serve(completing_graph(gate), home=home, deployment_version="v1")
+        async with _worker(restarted, "worker-a"):
+            view = await _wait_for(lambda: _settled(restarted.client, RunRef(home=home.uri, run_id="wf-lease")))
+
+        assert view.status == WorkflowStatus.COMPLETED
+        assert _row(home, "wf-lease")["claimed_by"] == "worker-a", "the name is free again once its process is gone"
+
+
+async def _child_started(ledger):
+    return any(line.endswith(":started") for line in read_ledger(ledger))
 
 
 async def _adopted_by(home, workflow_id: str, worker_id: str):

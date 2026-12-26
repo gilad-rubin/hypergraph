@@ -147,6 +147,15 @@ class TestChildSet:
         rows = table.child("utterance").rows(where=[("video_id", "eq", "v1"), ("clean_text", "eq", "hello")])
         assert rows[0]["station"] == "NICU"
 
+    def test_set_refuses_a_column_a_node_computes(self, table):
+        utterances = table.child("utterance")
+        before = utterances.rows()
+
+        with pytest.raises(ValueError, match="(?s)ChildTable.set.*Columns: clean_text\n.*clean_text_override"):
+            utterances.set({"video_id": "v1"}, label="checked", clean_text="mine")
+
+        assert utterances.rows() == before
+
     def test_set_does_not_touch_non_matching(self, table):
         table.child("utterance").set(
             where=[("video_id", "eq", "v1")],

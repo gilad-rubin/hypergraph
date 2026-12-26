@@ -3,12 +3,52 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import warnings
+from typing import Any
 
 import pytest
 
 from hypergraph import AsyncRunner, BatchRef, Graph, HostRuntime, RunHome, RunHomeClient, RunRef, WaitingCondition, node, serve
 from hypergraph.checkpointers.types import WorkflowStatus
 from hypergraph.host.host import Host
+
+
+@dataclasses.dataclass
+class _Settings:
+    tone: str
+
+
+class _LiveClient:
+    def call(self) -> str:
+        return "live"
+
+
+class _KeyedClient(_LiveClient):
+    def __init__(self, model: str) -> None:
+        self.model = model
+
+    def cache_key(self) -> str:
+        return self.model
+
+
+def _shout(text: str) -> str:
+    return text.upper()
+
+
+def _whisper(text: str) -> str:
+    return text.lower()
+
+
+@node(output_name="applied")
+def _apply_part(x: int, part: Any) -> str:
+    return f"{x}:{part}"
+
+
+def _part_graph(binds: dict[str, Any], *, nested: bool = False) -> Graph:
+    if nested:
+        return Graph([Graph([_apply_part], name="inner").bind(**binds).as_node()], name="parts")
+    return Graph([_apply_part], name="parts").bind(**binds)
 
 
 def _increment_graph(name: str, *, started: asyncio.Event | None = None, release: asyncio.Event | None = None) -> Graph:
@@ -267,6 +307,72 @@ class TestIncrementalHostDefinitions:
                 host.add_definition(replacement)
         finally:
             await home.close()
+
+    @pytest.mark.parametrize("nested", [False, True], ids=["root", "nested"])
+    @pytest.mark.parametrize(
+        ("served", "offered"),
+        [
+            ({"part": 2}, {"part": 3}),
+            ({"part": 2}, {}),
+            ({}, {"part": 2}),
+            ({"part": 1}, {"part": "1"}),
+            ({"part": ["a", "b"]}, {"part": ["a"]}),
+            ({"part": _Settings("a")}, {"part": _Settings("b")}),
+            ({"part": _KeyedClient("a")}, {"part": _KeyedClient("b")}),
+            ({"part": [_KeyedClient("a")]}, {"part": [_KeyedClient("b")]}),
+            ({"part": [_LiveClient(), 1]}, {"part": [_LiveClient(), 2]}),
+            ({"part": _shout}, {"part": _whisper}),
+        ],
+        ids=["value", "unbound", "newly-bound", "type", "list", "dataclass", "cache_key", "nested-cache_key", "beside-a-live-part", "function"],
+    )
+    async def test_other_bound_values_cannot_take_a_served_name(self, tmp_path, nested, served, offered):
+        runtime = HostRuntime(tmp_path / "runs.db")
+        try:
+            await runtime.registering(_part_graph(served, nested=nested))
+            with pytest.raises(ValueError, match="(?s)'parts' is already served with other bound values for: part.*its own graph name"):
+                await runtime.registering(_part_graph(offered, nested=nested))
+        finally:
+            await runtime.close()
+
+    @pytest.mark.parametrize("nested", [False, True], ids=["root", "nested"])
+    @pytest.mark.parametrize(
+        "build",
+        [lambda: 2, lambda: ["a", {"b": 1}], lambda: _Settings("a"), lambda: _KeyedClient("a"), lambda: [_KeyedClient("a")], lambda: _shout],
+        ids=["value", "container", "dataclass", "cache_key", "nested-cache_key", "function"],
+    )
+    async def test_a_rebuilt_graph_with_the_same_bound_values_is_the_same_definition(self, tmp_path, nested, build):
+        runtime = HostRuntime(tmp_path / "runs.db")
+        try:
+            host = await runtime.registering(_part_graph({"part": build()}, nested=nested))
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                assert await runtime.registering(_part_graph({"part": build()}, nested=nested)) is host
+        finally:
+            await runtime.close()
+
+    @pytest.mark.parametrize("build", [lambda: _LiveClient(), lambda: [_LiveClient()], lambda: _LiveClient().call], ids=["object", "list", "method"])
+    async def test_a_rebuild_over_a_fresh_live_part_keeps_the_served_one_and_says_so(self, tmp_path, build):
+        runtime = HostRuntime(tmp_path / "runs.db")
+        try:
+            host = await runtime.registering(_part_graph({"part": build()}))
+            with pytest.warns(UserWarning, match="'parts' is already served, and its bound part cannot be compared"):
+                assert await runtime.registering(_part_graph({"part": build()})) is host
+        finally:
+            await runtime.close()
+
+    async def test_a_submitted_graph_cannot_bind_other_values_than_the_served_one(self, tmp_path):
+        runtime = HostRuntime(tmp_path / "runs.db")
+        try:
+            host = await runtime.serving(_part_graph({"part": "served"}))
+            with pytest.raises(ValueError, match="'parts' is already served with other bound values for: part"):
+                await host.submit(_part_graph({"part": "other"}), {"x": 1}, workflow_id="other")
+
+            receipt = await host.submit(_part_graph({}), {"x": 1}, workflow_id="unbound")
+            view = await asyncio.wait_for(_terminal(runtime.client, receipt.run_ref), timeout=10)
+            assert view.status == WorkflowStatus.COMPLETED
+            assert (await runtime.client.result(receipt.run_ref)).outputs == {"applied": "1:served"}
+        finally:
+            await runtime.close()
 
     async def test_runtime_re_adopts_work_claimed_before_process_loss(self, tmp_path):
         path = tmp_path / "runs.db"
