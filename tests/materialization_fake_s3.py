@@ -2,7 +2,7 @@
 
 It runs as its own process (``python materialization_fake_s3.py``), prints its port, and keeps objects in memory.
 Listings are paged, ``If-None-Match: *`` refuses an existing key, and one kind of request can be denied.
-``/_log`` answers every request it served, ``/_deny/<kind>`` denies ``list``, ``get`` or ``none`` from then on.
+``/_log`` answers every request it served, ``/_deny/<kind>`` denies ``list``, ``get``, ``put`` or ``none`` from then on.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import threading
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlsplit
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape, unescape
 
 PAGE_SIZE = 2
 
@@ -53,8 +53,8 @@ class FakeS3(BaseHTTPRequestHandler):
             return self._reply(200)
         key = path.lstrip("/").partition("/")[2]
         kind = "list" if self.command == "GET" and "list-type" in query else self.command.lower()
-        signed = re.search(r"Credential=([^/]+)/", self.headers.get("Authorization", ""))
-        cls.log.append({"kind": kind, "key": key or query.get("prefix", ""), "signed_by": signed[1] if signed else ""})
+        signed_by = self.headers.get("Authorization", "").partition("Credential=")[2].partition("/")[0]
+        cls.log.append({"kind": kind, "key": key or query.get("prefix", ""), "after": query.get("continuation-token", ""), "signed_by": signed_by})
         if cls.denied == kind or (cls.denied == "get" and kind == "head"):
             return self._error(403, "AccessDenied")
         with cls.lock:
@@ -71,8 +71,8 @@ class FakeS3(BaseHTTPRequestHandler):
                 cls.objects.pop(key, None)
                 return self._reply(204)
             if kind == "post" and "delete" in query:
-                for name in re.findall(r"<Key>(.*?)</Key>", body.decode()):
-                    cls.objects.pop(name, None)
+                for part in body.decode().split("<Key>")[1:]:
+                    cls.objects.pop(unescape(part.partition("</Key>")[0]), None)
                 return self._reply(200, b"<DeleteResult></DeleteResult>")
         return self._error(400, "NotImplementedByFake")
 

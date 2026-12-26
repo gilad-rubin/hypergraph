@@ -57,12 +57,12 @@ may be `| None`.
 
 - **What a field can be:** `str`, `int`, `float`, `bool`, another model or
   dataclass, a `list` of any of these, and any of them `| None`. Any other
-  type, a model that contains itself, a `RootModel` and a model with
-  `extra="allow"` raise `TypeError` on the table's first use, before the store
-  is opened. The message names the field by its path, such as
-  `Outline.sections[].created`.
+  type, a field with `exclude=True`, a model that contains itself, a
+  `RootModel` and a model with `extra="allow"` raise `TypeError` on the table's
+  first use, before the store is opened. The message names the field by its
+  path, such as `Outline.sections[].created`.
 - **What is stored:** the declared fields and their values. An alias, a custom
-  serializer, `exclude=True` and a computed field change nothing.
+  serializer and a computed field change nothing.
 - **What reads return:** plain dicts and lists.
 - **What a node receives:** the model or dataclass its parameter declares, also
   when the value comes from a stored row. A parameter with no such annotation

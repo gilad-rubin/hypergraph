@@ -46,7 +46,9 @@ other. Readers need no such care. `compare_and_set` and manifests are refused
 rather than offered without that guarantee.
 
 A table is created only when the listing says it is absent. A listing or an open
-that is denied, or a table that is corrupt, raises and writes nothing.
+that is denied, or a table that is corrupt, raises and never replaces the table.
+The first connection adds LanceDB's own small `__manifest` catalog beside the
+tables. A reader whose credentials cannot write works without it.
 
 ## Required methods
 

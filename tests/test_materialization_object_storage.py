@@ -17,13 +17,13 @@ from pathlib import Path
 
 import lancedb
 import pytest
-from lancedb.db import LanceDBConnection
 
 from hypergraph import Graph, node
 from hypergraph.materialization import Table
 from hypergraph.materialization._lancedb_store import LanceDBStore
 
 ACCESS_KEY = "fake-access-key"
+LANCEDB_CATALOG = "tables/__manifest/"
 
 
 class Bucket:
@@ -51,7 +51,8 @@ class Bucket:
             return json.load(response)
 
     def writes(self) -> int:
-        return sum(request["kind"] in ("put", "post", "delete") for request in self.requests())
+        """Requests that change a table: LanceDB adds a catalog of its own to a bucket on the first connection."""
+        return sum(request["kind"] in ("put", "post", "delete") and not request["key"].startswith(LANCEDB_CATALOG) for request in self.requests())
 
 
 @pytest.fixture
@@ -111,23 +112,27 @@ def test_a_table_on_s3_is_written_changed_and_reopened(bucket, tmp_path):
     assert {request["signed_by"] for request in bucket.requests()} == {ACCESS_KEY}
 
 
-def test_a_table_on_a_later_page_of_the_listing_is_opened_not_created(bucket, monkeypatch):
+def test_a_table_on_a_later_page_of_the_listing_is_opened_not_created(bucket):
     _table(bucket.store()).insert(doc_id="d1", text="Alpha")
     for name in ("aa", "bb", "cc"):
         bucket.put(f"tables/{name}.lance/marker", b"x")
-    list_tables = LanceDBConnection.list_tables
-    pages = []
-
-    def one_name_a_page(self, *args, **kwargs):
-        response = list_tables(self, *args, **{**kwargs, "limit": 1})
-        pages.append(response.tables)
-        return response
-
-    monkeypatch.setattr(LanceDBConnection, "list_tables", one_name_a_page)
+    before = bucket.writes()
 
     assert _table(bucket.store()).get("d1")["clean"] == "alpha"
     assert bucket.store().read_rows("page", columns=["loud"]) == [{"loud": "ALPHA"}]
-    assert ["doc"] in pages and pages.index(["doc"]) >= 3
+    assert bucket.store().search("doc", query_vector=[5.0, 1.0])[0]["doc_id"] == "d1"
+    assert bucket.writes() == before
+    assert "tables/cc.lance/" in {request["after"] for request in bucket.requests() if request["kind"] == "list"}
+
+
+def test_a_reader_needs_no_permission_to_write(bucket):
+    bucket.deny("put")
+    assert bucket.store().read_rows("doc") == []
+
+    bucket.deny("none")
+    _table(bucket.store()).insert(doc_id="d1", text="Alpha")
+    bucket.deny("put")
+    assert _table(bucket.store()).rows(columns=["clean"]) == [{"clean": "alpha"}]
 
 
 def test_an_absent_table_reads_as_empty_and_is_not_created(bucket):

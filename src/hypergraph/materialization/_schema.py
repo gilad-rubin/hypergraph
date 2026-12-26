@@ -265,13 +265,13 @@ def record_fields(record: Any, *, init_only: bool = False) -> dict[str, Any]:
     return {item.name: hints[item.name] for item in dataclasses.fields(record) if item.init or not init_only}
 
 
-def _unstorable(path: str, reason: str) -> TypeError:
+def _unstorable(path: str, reason: str, fix: str = "declare the field as one of those, or have the node return it as a str") -> TypeError:
     return TypeError(
         f"HyperTable cannot store {path}.\n\n"
         f"{reason}\n\n"
         "A model or dataclass is stored field by field: str, int, float, bool, another model or dataclass, "
         "a list of those, and any of them `| None`.\n\n"
-        "How to fix: declare the field as one of those, or have the node return it as a str."
+        f"How to fix: {fix}."
     )
 
 
@@ -284,6 +284,14 @@ def _record_to_arrow(record: Any, path: str, inside: tuple[Any, ...]) -> Any:
         raise _unstorable(path, f"{record.__name__} is a RootModel, which has no named fields.")
     if issubclass(record, BaseModel) and record.model_config.get("extra") == "allow":
         raise _unstorable(path, f'{record.__name__} allows extra fields (extra="allow"), which have no declared type.')
+    if issubclass(record, BaseModel):
+        for name, info in record.model_fields.items():
+            if info.exclude:
+                raise _unstorable(
+                    f"{path}.{name}",
+                    "It is declared exclude=True, which keeps it out of everything written from the model.",
+                    "leave the field out of the model the node returns, or drop exclude=True to store it",
+                )
     fields = record_fields(record)
     if not fields:
         raise _unstorable(path, f"{record.__name__} declares no fields.")

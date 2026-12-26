@@ -336,13 +336,12 @@ def test_a_renamed_input_and_a_nested_graph_keep_the_declared_type(open_store):
 
 
 class Quirky(BaseModel):
-    """Everything between a model and its fields: an alias, a serializer, a hidden and a computed field, strict types."""
+    """Everything between a model and its fields: an alias, a serializer, a computed field, strict types."""
 
     model_config = ConfigDict(strict=True, extra="forbid")
 
     name: Annotated[str, Field(alias="fullName")]
     size: int
-    secret: str = Field(default="s", exclude=True)
 
     @field_serializer("size")
     def _as_text(self, size: int) -> str:
@@ -357,12 +356,12 @@ class Quirky(BaseModel):
 @node(output_name="quirky")
 def make_quirky(text: str) -> Quirky:
     CALLS.append("make")
-    return Quirky(fullName=text, size=len(text), secret="kept")
+    return Quirky(fullName=text, size=len(text))
 
 
 @node(output_name="summary")
 def use_quirky(quirky: Quirky, suffix: str) -> str:
-    return f"{quirky.name} {quirky.double} {quirky.secret}{suffix}"
+    return f"{quirky.name} {quirky.double}{suffix}"
 
 
 def test_a_model_is_stored_as_its_declared_fields_whatever_it_serializes_to(open_store):
@@ -374,8 +373,8 @@ def test_a_model_is_stored_as_its_declared_fields_whatever_it_serializes_to(open
 
     assert CALLS == []
     row = table.get("d1")
-    assert row["quirky"] == {"name": "abc", "size": 3, "secret": "kept"}
-    assert row["summary"] == "abc 6 kept?"
+    assert row["quirky"] == {"name": "abc", "size": 3}
+    assert row["summary"] == "abc 6?"
     assert table.status().is_fresh
 
 
@@ -520,6 +519,11 @@ class Either(BaseModel):
     value: int | str
 
 
+class Hidden(BaseModel):
+    shown: str
+    draft: str = Field(default="", exclude=True)
+
+
 @dataclass
 class BareList:
     items: list
@@ -544,6 +548,8 @@ class Holder:
         (Choice, "Choice.kind"),
         (Either, "Either.value"),
         (BareList, "BareList.items"),
+        (Hidden, "Hidden.draft"),
+        (list[Hidden] | None, "Hidden.draft"),
     ],
     ids=lambda value: value if isinstance(value, str) else "",
 )

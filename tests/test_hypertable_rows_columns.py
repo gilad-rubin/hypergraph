@@ -46,7 +46,7 @@ def embed(clean: str) -> list[float]:
 
 @node(output_name="pages")
 def split_pages(text: str) -> list[dict]:
-    return [{"page_id": f"p{index}", "page_text": part, "kind": "body" if index else "cover"} for index, part in enumerate(text.split())]
+    return [{"page_id": f"p{index}", "page_text": part} for index, part in enumerate(text.split())]
 
 
 @node(output_name="loud")
@@ -89,7 +89,7 @@ def test_root_rows_are_the_full_rows_trimmed(table, columns):
     assert table.rows(limit=1, columns=columns) == _trim(table.rows(), columns)[:1]
 
 
-@pytest.mark.parametrize("columns", [["loud"], ["doc_id"], ["page_id", "doc_id"], ["page_vector", "loud", "loud"], ["kind"]])
+@pytest.mark.parametrize("columns", [["loud"], ["doc_id"], ["page_id", "doc_id"], ["page_vector", "loud", "loud"], ["page_text"]])
 def test_child_rows_are_the_full_rows_trimmed(table, columns):
     child = table.child("page")
     full = child.rows()
@@ -97,7 +97,7 @@ def test_child_rows_are_the_full_rows_trimmed(table, columns):
 
     assert child.rows(columns=columns) == _trim(full, columns)
     assert child.rows(parent="d1", columns=columns) == _trim([row for row in full if row["doc_id"] == "d1"], columns)
-    assert child.rows({"kind": "cover"}, columns=columns) == _trim([row for row in full if row["kind"] == "cover"], columns)
+    assert child.rows({"page_text": "beta"}, columns=columns) == _trim([row for row in full if row["page_text"] == "beta"], columns)
     assert child.rows({"owner": "ann"}, limit=1, columns=columns) == _trim([row for row in full if row["doc_id"] == "d1"], columns)[:1]
 
 
