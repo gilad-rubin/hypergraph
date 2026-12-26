@@ -190,6 +190,26 @@ def test_embedder_only_change_reuses_documents_pages_and_chunks(store: LanceDBSt
     assert hit["chunk_text"] in {"alpha", "beta", "gamma", "delta", "epsilon", "zeta"}
 
 
+def test_a_component_bound_under_the_childs_boundary_name_is_the_branches_own(store: LanceDBStore) -> None:
+    def recipe(embedder: str) -> Graph:
+        child = Graph([normalize_chunk, embed_chunk], name="prepare_chunk").as_node(name="prepared_chunks").rename_inputs(embedder="chunk_embedder")
+        mapped = child.map_over("chunks", identity="chunk_id")
+        return Graph([parse_pages, chunk_pages, mapped], name="search_index_recipe").bind(chunker=Chunker("words"), chunk_embedder=Embedder(embedder))
+
+    table = recipe("embed-a").as_table(identity="doc_id", store=store, runner=SyncRunner(), name="documents")
+    table.insert(DOCUMENTS)
+    baseline = attach(table, "baseline", recipe("embed-a"))
+    assert (CALLS["embed:embed-a"], CALLS["normalize"]) == (6, 6)
+
+    candidate = attach(table, "embed-experiment", recipe("embed-b"))
+    candidate.sync()
+
+    assert (CALLS["embed:embed-b"], CALLS["embed:embed-a"], CALLS["normalize"]) == (6, 6, 6)
+    assert candidate.output("vector").table == baseline.output("vector").table
+    assert candidate.output("vector").column != baseline.output("vector").column
+    assert candidate.status().is_fresh
+
+
 def test_chunker_change_forks_at_the_chunk_grain(store: LanceDBStore) -> None:
     table = content_table(store)
     table.insert(DOCUMENTS)

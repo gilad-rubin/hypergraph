@@ -6,21 +6,23 @@ the gate's whole slice and settles everything downstream from that one run.
 These tests pin what that observably does today: the stored value, the stored
 ``_provenance_<column>`` stamp, the receipt, and how many times each node ran.
 
-They are deliberately assertive about stamps, including one stamp that is
-wrong today (``test_routed_union_stamp_alternates_...``). A refactor of the
-reconcile state machine must not change any of it by accident; changing it on
-purpose is a separate, named decision.
+They are deliberately assertive about stamps: a column several branches write
+carries the stamp of the branch that ran. A refactor of the reconcile state
+machine must not change any of it by accident; changing it on purpose is a
+separate, named decision.
 """
 
 from __future__ import annotations
 
+import inspect
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any, ClassVar, TypedDict
 
 import pytest
 
 from hypergraph import AsyncRunner, Graph, SyncRunner, ifelse, interrupt, node
-from hypergraph.materialization import LanceDBStore, RowStatus, WriteOutcome
+from hypergraph.materialization import LanceDBStore, RowStatus, SqliteTableStore, WriteOutcome
 
 
 @dataclass(frozen=True)
@@ -107,17 +109,11 @@ def test_routed_reconcile_flips_value_stamp_and_reruns_only_the_live_branch(tmp_
     assert store.column_names(table.table_name).count("label") == 1
 
 
-def test_routed_union_stamp_alternates_between_producers_on_unrelated_updates(tmp_path) -> None:
-    """PINNED AS-IS, NOT AS-WANTED.
+def test_routed_union_stamp_stays_with_the_producer_that_ran_on_unrelated_updates(tmp_path) -> None:
+    """``label`` keeps the stamp of ``positive``: ``negative`` is never called.
 
-    An update that touches nothing the gate can see still re-runs the gate's
-    slice, and the stamp stored on ``label`` alternates between the two
-    producers — every other write stamps the value with the provenance of a
-    branch that provably never ran (``negative`` is called zero times).
-
-    That is a defect in the value chain, filed separately. It lives here so a
-    refactor of the state machine cannot quietly change it in either
-    direction: the day it converges, this assertion is the one that moves.
+    The update touches nothing the gate can see, yet it still re-runs the
+    gate's slice. That cost is pinned here as it is, not as it should be.
     """
     calls = {"choose": 0, "positive": 0, "negative": 0, "other": 0}
 
@@ -155,16 +151,8 @@ def test_routed_union_stamp_alternates_between_producers_on_unrelated_updates(tm
         row = _latest(store, table.table_name)
         observed.append((row["label"], names[row["_provenance_label"]]))
 
-    assert observed == [
-        ("positive:3", "positive"),
-        ("positive:3", "negative"),
-        ("positive:3", "positive"),
-        ("positive:3", "negative"),
-        ("positive:3", "positive"),
-        ("positive:3", "negative"),
-    ]
+    assert observed == [("positive:3", "positive")] * 6
     assert _latest(store, table.table_name)["summary"] == "summary:x4"
-    # `negative` never ran, yet its stamp is stored on three of those six rows.
     assert calls == {"choose": 6, "positive": 6, "negative": 0, "other": 6}
 
 
@@ -429,3 +417,159 @@ def test_the_planner_settles_a_whole_routed_scope_with_no_store_and_no_runner() 
         gate_column: policy.node_provenance(choose, values),
         "label": policy.node_provenance(positive, values),
     }
+
+
+PAGE_CALLS: Counter = Counter()
+
+
+@node(output_name="pages")
+def split_pages(text: str, label: str) -> list[dict]:
+    return [{"page_id": f"p{i}", "page_text": part, "page_label": label} for i, part in enumerate(text.split("|"))]
+
+
+@ifelse(when_true="tag", when_false="skip_tag")
+def has_text(page_text: str) -> bool:
+    return bool(page_text)
+
+
+@node(output_name="tagged")
+def tag(page_text: str, tag_value: str) -> str:
+    PAGE_CALLS["tag"] += 1
+    return f"{tag_value}:{page_text}"
+
+
+@node(output_name="tagged")
+def skip_tag(page_text: str) -> str:
+    PAGE_CALLS["skip_tag"] += 1
+    return "no text"
+
+
+@node(output_name="heading")
+def make_heading(page_label: str) -> str:
+    return page_label.upper()
+
+
+@node(output_name="digest")
+def digest(text: str) -> str:
+    return text[:3]
+
+
+@pytest.fixture(params=["lance", "sqlite"])
+def store(request, tmp_path):
+    PAGE_CALLS.clear()
+    if request.param == "lance":
+        yield LanceDBStore(str(tmp_path / "store"))
+        return
+    durable = SqliteTableStore(str(tmp_path / "store.db"))
+    yield durable
+    durable.close()
+
+
+@pytest.fixture(params=[(tag, skip_tag), (skip_tag, tag)], ids=["tag-first", "tag-last"])
+def pages_table(request, store):
+    """A document's pages, whose one ``tagged`` column either branch of the page graph may write."""
+
+    def build(tag_value: str = "v1", runner=None):
+        per_page = Graph([has_text, *request.param, make_heading], name="per_page").bind(tag_value=tag_value)
+        pages = per_page.as_node(name="pages").map_over("pages", identity="page_id")
+        return Graph([split_pages, digest, pages]).as_table(identity="doc_id", store=store, runner=runner or SyncRunner())
+
+    return build
+
+
+def _tagged_by(store, table) -> dict[str, tuple[str, str]]:
+    """Each page's ``tagged`` value and the node whose stamp it carries."""
+    table._ensure_analyzed()
+    child_spec = table._spec.children[0]
+    tagged = {}
+    for row in store.read_rows("page"):
+        stamps = {table._provenance_policy.node_provenance(producer, row, child_spec): producer.name for producer in (tag, skip_tag)}
+        tagged[row["page_id"]] = (row["tagged"], stamps[row["_provenance_tagged"]])
+    return tagged
+
+
+@pytest.mark.parametrize("runner", [SyncRunner, AsyncRunner])
+async def test_two_branches_of_a_child_graph_write_one_column_stamped_by_the_one_that_ran(store, pages_table, runner) -> None:
+    table = pages_table(runner=runner())
+    row = {"doc_id": "d1", "text": "alpha|", "label": "a"}
+
+    for write in (lambda: table.insert(**row), lambda: table.sync([row])):
+        outcome = write()
+        if inspect.isawaitable(outcome):
+            await outcome
+
+    assert _tagged_by(store, table) == {"p0": ("v1:alpha", "tag"), "p1": ("no text", "skip_tag")}
+    assert PAGE_CALLS == {"tag": 1, "skip_tag": 1}
+    assert table.status().is_fresh
+    assert table.recipe_drift().stale_total == 0
+
+
+def test_a_child_column_keeps_the_stamp_of_its_branch_when_another_input_changes(store, pages_table) -> None:
+    table = pages_table()
+    table.insert(doc_id="d1", text="alpha|", label="a")
+
+    for label in ("b", "c", "d"):
+        table.update("d1", label=label)
+        assert _tagged_by(store, table) == {"p0": ("v1:alpha", "tag"), "p1": ("no text", "skip_tag")}
+        assert {page["heading"] for page in table.child("page").rows()} == {label.upper()}
+
+
+def test_a_child_column_takes_the_stamp_of_the_other_branch_when_the_gate_turns(store, pages_table) -> None:
+    table = pages_table()
+    table.insert(doc_id="d1", text="alpha|", label="a")
+
+    table.update("d1", text="|beta")
+
+    assert _tagged_by(store, table) == {"p0": ("no text", "skip_tag"), "p1": ("v1:beta", "tag")}
+
+
+def test_a_new_bound_value_rederives_a_child_column_two_branches_write(store, pages_table) -> None:
+    row = {"doc_id": "d1", "text": "alpha|", "label": "a"}
+    pages_table("v1").insert(**row)
+
+    table = pages_table("v2")
+    assert table.recipe_drift().children[0].drifted == 2
+    table.sync([row])
+
+    assert _tagged_by(store, table) == {"p0": ("v2:alpha", "tag"), "p1": ("no text", "skip_tag")}
+    assert table.recipe_drift().stale_total == 0
+    assert table.status().is_fresh
+
+
+def test_rederiving_leaves_a_child_column_two_branches_write_with_the_branch_that_ran(store, pages_table) -> None:
+    table = pages_table()
+    table.insert(doc_id="d1", text="alpha|", label="a")
+    expected = {"p0": ("v1:alpha", "tag"), "p1": ("no text", "skip_tag")}
+
+    PAGE_CALLS.clear()
+    table.rederive("digest")
+    assert (_tagged_by(store, table), PAGE_CALLS) == (expected, {})
+    table.rederive_row("d1")
+    assert (_tagged_by(store, table), PAGE_CALLS) == (expected, {"tag": 1, "skip_tag": 1})
+
+
+def test_a_backfilled_column_two_branches_write_keeps_its_declared_type(store) -> None:
+    @ifelse(when_true="double", when_false="negate")
+    def is_positive(value: int) -> bool:
+        return value > 0
+
+    @node(output_name="score")
+    def double(value: int) -> int:
+        return value * 2
+
+    @node(output_name="score")
+    def negate(value: int) -> int:
+        return -value
+
+    @node(output_name="name")
+    def name_value(value: int) -> str:
+        return f"n{value}"
+
+    def build(*nodes):
+        return Graph([name_value, *nodes]).as_table(identity="item_id", store=store, runner=SyncRunner())
+
+    build().sync([{"item_id": "up", "value": 3}, {"item_id": "down", "value": -5}])
+    table = build(is_positive, double, negate)
+    table.rederive("score", missing_only=True)
+
+    assert {row["item_id"]: row["score"] for row in table.rows()} == {"up": 6, "down": 5}

@@ -126,6 +126,18 @@ def test_a_lineage_field_the_store_keeps_no_column_for_reuses_nothing(store):
     assert CALLS == {"enrich": 1, "locate": 1}
 
 
+def test_a_lineage_field_renamed_at_the_boundary_still_finds_the_earlier_page(store):
+    per_page = Graph([enrich, locate.rename_inputs(document_id="document")], name="page").as_node().rename_inputs(document="document_id")
+    pages = per_page.map_over("pages", identity="page_id", schema=Page, lineage=("document_id", "page_number"))
+    table = Graph([split_pages, pages]).as_table(identity="doc_version_id", store=store, runner=SyncRunner())
+
+    table.insert(doc_version_id="7_v1", document_id=7, version="v1", text="a|b")
+    table.insert(doc_version_id="7_v2", document_id=7, version="v2", text="a|c")
+
+    assert CALLS == {"enrich": 3, "locate": 2}
+    assert {page["summary"] for page in table.child("page").rows(parent="7_v2")} == {"A", "C"}
+
+
 def test_a_lineage_field_the_child_rows_do_not_hold_is_refused(store):
     table = _table(store, lineage=("document_id", "chapter"))
     with pytest.raises(GraphConfigError, match="chapter"):

@@ -15,16 +15,18 @@ from collections import Counter
 
 import pytest
 
-from hypergraph import END, AsyncRunner, Graph, InfiniteLoopError, RunStatus, SyncRunner, interrupt, node, route
-from hypergraph.checkpointers import SqliteCheckpointer
+from hypergraph import END, AsyncRunner, Graph, InfiniteLoopError, RunStatus, SyncRunner, ifelse, interrupt, node, route
+from hypergraph.checkpointers import MemoryCheckpointer, SqliteCheckpointer
 from tests._interrupt_questions import StringQuestion
 
 CALLS: Counter = Counter()
+KEPT: list[str] = []
 
 
 @pytest.fixture(autouse=True)
 def _reset():
     CALLS.clear()
+    KEPT.clear()
 
 
 @pytest.fixture(params=[SyncRunner, AsyncRunner], ids=["sync", "async"])
@@ -249,3 +251,163 @@ async def test_a_pause_in_a_loop_with_an_equal_draft_is_a_pause_until_the_loop_e
         assert CALLS["redraft"] == 3
     finally:
         await checkpointer.close()
+
+
+ANSWERS = {
+    "each-different": ["shorter", "warmer", "done"],
+    "all-equal": ["again", "again", "again"],
+    "last-two-equal": ["shorter", "again", "again"],
+    "an-earlier-one-returns": ["shorter", "warmer", "done", "warmer"],
+}
+
+
+@pytest.fixture(params=["sqlite", "memory"])
+async def checkpointer(request, tmp_path):
+    if request.param == "memory":
+        yield MemoryCheckpointer()
+        return
+    durable = SqliteCheckpointer(str(tmp_path / "runs.db"))
+    yield durable
+    await durable.close()
+
+
+@pytest.fixture(params=ANSWERS.values(), ids=ANSWERS.keys())
+def answers(request) -> list[str]:
+    return request.param
+
+
+@route(targets=["editor", END])
+def edited_enough(draft: str, notes: list, rounds: int) -> str:
+    return END if len(notes) >= rounds else "editor"
+
+
+@node(output_name="notes")
+def keep_note(feedback: str) -> list:
+    KEPT.append(feedback)
+    return list(KEPT)
+
+
+def _review_loop(rounds: int, entrypoint: str) -> Graph:
+    return Graph([ask_editor, keep_note, redraft, reviewed_enough], name="review", entrypoint=entrypoint).bind(rounds=rounds)
+
+
+def _nested(graph: Graph, depth: int, name: str) -> Graph:
+    for _ in range(depth):
+        graph = Graph([graph.as_node(name=name)], name=name, entrypoint=name)
+    return graph
+
+
+async def _run_with_answers(graph: Graph, checkpointer, answers: list[str], first: dict | None = None) -> list:
+    """Start the run, then hand each pause the next answer."""
+    runner = AsyncRunner(checkpointer=checkpointer)
+    results = [await runner.run(graph, first or {}, workflow_id="review")]
+    for answer in answers:
+        assert results[-1].paused, f"the run ended before the answer {answer!r}: notes={results[-1].values.get('notes')}"
+        results.append(await runner.run(graph, {results[-1].pause.response_key: answer}, workflow_id="review"))
+    return results
+
+
+@pytest.mark.parametrize("depth", [0, 1, 2], ids=["root", "nested", "nested-twice"])
+async def test_a_loop_takes_every_answer_whatever_the_last_one_was(checkpointer, answers, depth) -> None:
+    graph = _nested(_review_loop(len(answers), "ask_editor"), depth, "review")
+
+    results = await _run_with_answers(graph, checkpointer, answers)
+
+    assert [result.paused for result in results] == [True] * len(answers) + [False]
+    assert results[-1].status is RunStatus.COMPLETED
+    assert results[-1]["notes"] == answers
+
+
+@pytest.mark.parametrize("depth", [0, 1, 2], ids=["root", "nested", "nested-twice"])
+async def test_a_loop_takes_an_answer_equal_to_the_value_it_started_from(checkpointer, answers, depth) -> None:
+    graph = _nested(_review_loop(len(answers), "keep_note"), depth, "review")
+
+    results = await _run_with_answers(graph, checkpointer, answers[1:], first={"feedback": answers[0]})
+
+    assert [result.paused for result in results] == [True] * (len(answers) - 1) + [False]
+    assert results[-1]["notes"] == answers
+
+
+@pytest.mark.parametrize("depth", [1, 2], ids=["nested", "nested-twice"])
+async def test_a_loop_around_a_nested_question_takes_every_answer(checkpointer, answers, depth) -> None:
+    editor = _nested(Graph([ask_editor], name="editor"), depth - 1, "editor").as_node(name="editor")
+    graph = Graph([editor, keep_note, redraft, edited_enough], name="review", entrypoint="editor").bind(rounds=len(answers))
+
+    results = await _run_with_answers(graph, checkpointer, answers)
+
+    assert [result.paused for result in results] == [True] * len(answers) + [False]
+    assert results[-1]["notes"] == answers
+
+
+async def test_a_nested_graph_with_two_questions_reports_both_answers(checkpointer) -> None:
+    @interrupt(answer_name="tone")
+    def ask_tone() -> StringQuestion:
+        return StringQuestion(prompt="Which tone?")
+
+    @interrupt(answer_name="length")
+    def ask_length(tone: str) -> StringQuestion:
+        return StringQuestion(prompt=f"How long, if {tone}?")
+
+    editor = Graph([ask_tone, ask_length], name="editor").as_node()
+    keep_tone = keep_note.rename_inputs(feedback="tone")
+    graph = Graph([editor, keep_tone, redraft, edited_enough], name="review", entrypoint="editor").bind(rounds=2)
+
+    results = await _run_with_answers(graph, checkpointer, ["warm", "short", "warm", "long"])
+
+    assert [result.paused for result in results] == [True, True, True, True, False]
+    assert (results[-1]["notes"], results[-1]["length"]) == (["warm", "warm"], "long")
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["root", "nested"])
+async def test_an_answer_sent_again_beside_the_next_one_is_not_a_second_answer(checkpointer, nested) -> None:
+    @interrupt(answer_name="tone")
+    def ask_tone() -> StringQuestion:
+        return StringQuestion(prompt="Which tone?")
+
+    @interrupt(answer_name="length")
+    def ask_length(tone: str) -> StringQuestion:
+        return StringQuestion(prompt=f"How long, if {tone}?")
+
+    @node(output_name="brief")
+    def write_brief(tone: str, length: str) -> str:
+        CALLS["write_brief"] += 1
+        return f"{tone} and {length}"
+
+    questions = [Graph([ask_tone, ask_length], name="editor").as_node()] if nested else [ask_tone, ask_length]
+    graph = Graph([*questions, write_brief], name="brief")
+    runner = AsyncRunner(checkpointer=checkpointer)
+
+    await runner.run(graph, {}, workflow_id="brief")
+    await runner.run(graph, {"tone": "warm"}, workflow_id="brief")
+    result = await runner.run(graph, {"tone": "warm", "length": "short"}, workflow_id="brief")
+
+    assert result.status is RunStatus.COMPLETED
+    assert result["brief"] == "warm and short"
+    assert CALLS["write_brief"] == 1
+
+
+async def test_an_answer_given_up_front_counts_beside_the_equal_value_the_loop_started_from() -> None:
+    result = await AsyncRunner().run(_review_loop(3, "keep_note"), {"feedback": "again"})
+
+    assert result.paused
+    assert result["notes"] == ["again", "again"]
+
+
+async def test_an_equal_value_no_one_answered_still_leaves_the_loop_quiet() -> None:
+    @ifelse(when_true="ask_editor", when_false="approve")
+    def needs_an_editor(draft: str) -> bool:
+        return "editor" in draft
+
+    @node(output_name="feedback")
+    def approve(draft: str) -> str:
+        CALLS["approve"] += 1
+        return "fine"
+
+    editor = Graph([needs_an_editor, ask_editor, approve], name="editor").as_node()
+    graph = Graph([editor, keep_note, redraft, edited_enough], name="review", entrypoint="editor").bind(rounds=3)
+
+    result = await AsyncRunner().run(graph, {"draft": "a first draft"})
+
+    assert result.status is RunStatus.COMPLETED
+    assert result["notes"] == ["fine"]
+    assert CALLS["approve"] == 2
