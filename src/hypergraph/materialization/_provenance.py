@@ -20,6 +20,7 @@ from hypergraph.materialization._commit import distinct_child_identities
 from hypergraph.materialization._fingerprint import (
     _component_config_hashes,
     _plain_value_payload,
+    _provenance_input,
     combine_recipe_fingerprints,
     compute_child_fingerprint,
     compute_column_provenance,
@@ -30,6 +31,7 @@ from hypergraph.materialization._fingerprint import (
     compute_table_recipe_fingerprint,
     graph_bound_payloads,
     nested_bound_payloads,
+    recorded_values,
 )
 from hypergraph.materialization._recipe_journal import (
     KIND_BOUND_VALUE,
@@ -44,6 +46,7 @@ from hypergraph.materialization._schema import (
     input_names,
     is_internal_column,
     node_func,
+    record_columns,
 )
 
 _Items = tuple[tuple[str, Any], ...]
@@ -250,6 +253,7 @@ class Provenance:
         self.components = components
         self._column_graphs = column_graphs
         self._mounted_payloads_cache: dict[str, list[str]] = {}
+        self._records: dict[str, dict[str, Any]] = {}
         self._bound_by_node: dict[int, tuple[Mapping[str, Any], frozenset[str]]] | None = None
         self._answer_graphs: dict[tuple[str, ...], Any] = {}
         self._routed_graphs: dict[tuple[str, str], Any] = {}
@@ -362,7 +366,20 @@ class Provenance:
         """Every name bound at, above, or anywhere BELOW a node — none is an input."""
         return self._bindings(node)[1]
 
-    def node_provenance(self, node: Any, values: Mapping[str, Any]) -> str | None:
+    def record_columns(self, spec: TableSpec | None = None) -> Mapping[str, Any]:
+        """The Arrow types of a table's declared model and dataclass columns, by name."""
+        target = spec or self.spec
+        if target.name not in self._records:
+            self._records[target.name] = record_columns(target)
+        return self._records[target.name]
+
+    def _hashed_inputs(self, inputs: Mapping[str, Any], spec: TableSpec) -> dict[str, Any]:
+        """Source inputs as a row fingerprint reads them: a declared record alike before and after it is stored."""
+        records = self.record_columns(spec)
+        recorded = recorded_values(inputs, records)
+        return {name: _provenance_input(value) if name in records and value is not None else value for name, value in recorded.items()}
+
+    def node_provenance(self, node: Any, values: Mapping[str, Any], spec: TableSpec | None = None) -> str | None:
         params = self.node_params(node)
         visible, bound = self._bindings(node)
         components = {name: value for name, value in visible.items() if name in params}
@@ -377,7 +394,8 @@ class Provenance:
                 inputs[name] = values[name]
             elif parameter.default is inspect.Parameter.empty:
                 return None
-        return compute_column_provenance(node, inputs, _component_config_hashes(components), frozenset(components))
+        recorded = recorded_values(inputs, self.record_columns(spec))
+        return compute_column_provenance(node, recorded, _component_config_hashes(components), frozenset(components))
 
     def node_recipe(self, node: Any) -> str:
         params = self.node_params(node)
@@ -426,13 +444,13 @@ class Provenance:
         return cached
 
     def root_fingerprint(self, graph_inputs: Mapping[str, Any]) -> str:
-        return compute_row_fingerprint(self.graph, dict(self.components), dict(graph_inputs), self.mounted_payloads())
+        return compute_row_fingerprint(self.graph, dict(self.components), self._hashed_inputs(graph_inputs, self.spec), self.mounted_payloads())
 
     def child_fingerprint(self, child_inputs: Mapping[str, Any], child_spec: TableSpec) -> str:
         return compute_child_fingerprint(
             child_spec.child_graph,
             dict(self.components),
-            dict(child_inputs),
+            self._hashed_inputs(child_inputs, child_spec),
             self.mounted_payloads(child_spec),
         )
 
@@ -626,7 +644,7 @@ class Provenance:
             existing.get(f"{PROVENANCE_PREFIX}{column.name}") is not None or self.column_is_null(existing.get(column.name)) for column in columns
         ):
             return False
-        return self.node_provenance(node, self.stored_values(existing)) == provenance
+        return self.node_provenance(node, self.stored_values(existing), spec) == provenance
 
     def recorded_under_today(self, spec: TableSpec, existing: Mapping[str, Any]) -> bool:
         """Whether a CHILD row carries today's child recipe stamp; a root row never qualifies."""
@@ -702,7 +720,7 @@ class Provenance:
             node = current.nodes[current.node_index]
             values = _thaw(current.values)
             existing = _thaw(current.existing)
-            provenance = self.node_provenance(node, values)
+            provenance = self.node_provenance(node, values, current.spec)
             if provenance is None:
                 return current, ReconcileUnavailable()
             if getattr(node, "is_interrupt", False):
@@ -745,7 +763,7 @@ class Provenance:
             if boundary is None or any(boundary in self.column_producers(column) for column in self.derived_columns()):
                 return current, ReconcileUnavailable()
             values = _thaw(current.values)
-            provenance = self.node_provenance(boundary, values)
+            provenance = self.node_provenance(boundary, values, current.spec)
             if provenance is None:
                 return current, ReconcileUnavailable()
             existing = _thaw(current.existing)

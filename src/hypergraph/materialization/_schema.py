@@ -10,10 +10,15 @@ that the read path strips and that build-time validation rejects.
 
 from __future__ import annotations
 
+import dataclasses
+import inspect
+import types
 import typing
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass, field
 from typing import Any
+
+from pydantic import BaseModel, RootModel
 
 from hypergraph.graph import GraphConfigError
 
@@ -54,6 +59,19 @@ def is_internal_column(name: str) -> bool:
     )
 
 
+def check_public_columns(columns: Collection[str] | None) -> None:
+    """Refuse a ``rows(columns=...)`` list that is one bare string or names a column HyperTable keeps for itself."""
+    if isinstance(columns, str):
+        raise TypeError(f"rows() takes columns as a list of names.\n\nReceived: {columns!r}\n\nHow to fix: pass columns=[{columns!r}].")
+    internal = [name for name in columns or () if is_internal_column(name)]
+    if internal:
+        raise ValueError(
+            "rows() returns public columns only.\n\n"
+            f"Internal columns: {', '.join(internal)}\n\n"
+            "How to fix: leave them out; status(), errors(), partial() and waiting() report what they hold."
+        )
+
+
 # --- Column / table specs ---
 
 
@@ -77,6 +95,19 @@ class TableSpec:
     map_input: str | None = None
     #: Child grains only: the item fields a new row shares with the row it continues (``map_over(lineage=...)``).
     lineage: tuple[str, ...] = ()
+
+
+def record_columns(spec: TableSpec) -> dict[str, Any]:
+    """The columns declared as a model, a dataclass or a list of them, by name, with their Arrow types."""
+    return {column.name: column.arrow_type for column in spec.columns if _holds_struct(column.arrow_type)}
+
+
+def _holds_struct(arrow_type: Any) -> bool:
+    import pyarrow as pa
+
+    while arrow_type is not None and pa.types.is_list(arrow_type):
+        arrow_type = arrow_type.value_type
+    return arrow_type is not None and pa.types.is_struct(arrow_type)
 
 
 # --- Graph introspection helpers ---
@@ -174,12 +205,116 @@ def _input_types(graph: Any) -> dict[str, Any]:
         for name, hint in typing.get_type_hints(func).items():
             if name != "return":
                 input_types.setdefault(name, hint)
+    for name, hint in _consumer_types(graph):
+        if declares_record(hint) and not declares_record(input_types.get(name)):
+            input_types[name] = hint
     return input_types
 
 
-def python_type_to_arrow(tp: Any) -> Any:
+def _consumer_types(graph: Any) -> Iterator[tuple[str, Any]]:
+    """Each node input under the name the graph uses, renamed and nested ones included, with the type its node declares."""
+    for node_obj in graph.nodes.values() if isinstance(graph.nodes, dict) else ():
+        mapped, *_ = getattr(node_obj, "map_config", None) or ((),)
+        for name in node_obj.inputs:
+            hint = node_obj.get_input_type(name)
+            yield name, list[hint] if name in mapped and hint is not None else hint  # type: ignore[valid-type]
+
+
+def record_input_types(graph: Any) -> dict[str, Any]:
+    """The graph inputs a node declares as a model, a dataclass or a list of them, with that type."""
+    return {name: hint for name, hint in _input_types(graph).items() if declares_record(hint)}
+
+
+def _output_type(node: Any, name: str) -> Any:
+    declared = node.get_output_type(name)
+    return declared if declares_record(declared) else return_type(node)
+
+
+def bare_type(hint: Any) -> tuple[Any, bool]:
+    """A type hint without ``Annotated`` and ``| None``, and whether it accepts ``None``."""
+    nullable = False
+    while True:
+        origin, args = typing.get_origin(hint), typing.get_args(hint)
+        members = [member for member in args if member is not types.NoneType]
+        if origin is typing.Annotated:
+            hint = args[0]
+        elif origin in (typing.Union, types.UnionType) and len(members) == 1:
+            hint, nullable = members[0], True
+        else:
+            return hint, nullable
+
+
+def is_record(tp: Any) -> bool:
+    """Whether a bare type is a Pydantic model or a dataclass."""
+    return isinstance(tp, type) and typing.get_origin(tp) is None and (issubclass(tp, BaseModel) or dataclasses.is_dataclass(tp))
+
+
+def declares_record(hint: Any) -> bool:
+    """Whether a type hint is a model or a dataclass, on its own, optional or in a list."""
+    tp, _ = bare_type(hint)
+    if typing.get_origin(tp) is list:
+        return any(declares_record(item) for item in typing.get_args(tp))
+    return is_record(tp)
+
+
+def record_fields(record: Any, *, init_only: bool = False) -> dict[str, Any]:
+    """A model's or dataclass's fields and their type hints; ``init_only`` leaves out what its constructor does not take."""
+    if issubclass(record, BaseModel):
+        return {name: info.annotation for name, info in record.model_fields.items()}
+    hints = typing.get_type_hints(record)
+    return {item.name: hints[item.name] for item in dataclasses.fields(record) if item.init or not init_only}
+
+
+def _unstorable(path: str, reason: str) -> TypeError:
+    return TypeError(
+        f"HyperTable cannot store {path}.\n\n"
+        f"{reason}\n\n"
+        "A model or dataclass is stored field by field: str, int, float, bool, another model or dataclass, "
+        "a list of those, and any of them `| None`.\n\n"
+        "How to fix: declare the field as one of those, or have the node return it as a str."
+    )
+
+
+def _record_to_arrow(record: Any, path: str, inside: tuple[Any, ...]) -> Any:
     import pyarrow as pa
 
+    if record in inside:
+        raise _unstorable(path, f"{record.__name__} contains itself, so its columns never end.")
+    if issubclass(record, RootModel):
+        raise _unstorable(path, f"{record.__name__} is a RootModel, which has no named fields.")
+    if issubclass(record, BaseModel) and record.model_config.get("extra") == "allow":
+        raise _unstorable(path, f'{record.__name__} allows extra fields (extra="allow"), which have no declared type.')
+    fields = record_fields(record)
+    if not fields:
+        raise _unstorable(path, f"{record.__name__} declares no fields.")
+    return pa.struct([pa.field(name, _record_field_to_arrow(hint, f"{path}.{name}", (*inside, record))) for name, hint in fields.items()])
+
+
+def _record_field_to_arrow(hint: Any, path: str, inside: tuple[Any, ...]) -> Any:
+    import pyarrow as pa
+
+    tp, _ = bare_type(hint)
+    if is_record(tp):
+        return _record_to_arrow(tp, path or tp.__name__, inside)
+    args = typing.get_args(tp)
+    if typing.get_origin(tp) is list and args:
+        return pa.list_(_record_field_to_arrow(args[0], f"{path}[]" if path else "", inside))
+    if tp in (str, int, float, bool):
+        return python_type_to_arrow(tp)
+    raise _unstorable(path, f"Its type is {inspect.formatannotation(tp)}.")
+
+
+def python_type_to_arrow(tp: Any) -> Any:
+    """The Arrow type a column of this Python type is stored as.
+
+    A Pydantic model or a dataclass, or a list of them, is a struct of its fields; ``X | None`` is stored as ``X``.
+    A field no column type holds raises ``TypeError`` naming its path.
+    """
+    import pyarrow as pa
+
+    if declares_record(tp):
+        return _record_field_to_arrow(tp, "", ())
+    tp, _ = bare_type(tp)
     if tp is str:
         return pa.utf8()
     if tp is int:
@@ -320,7 +455,7 @@ def analyze_table(
             if out_name not in child_map_inputs:
                 _validate_column_name(out_name, "derived")
                 role = "answer" if getattr(n, "is_interrupt", False) else "derived"
-                python_type = n.get_output_type(out_name) if role == "answer" else return_type(n)
+                python_type = n.get_output_type(out_name) if role == "answer" else _output_type(n, out_name)
                 column = _column(out_name, role=role, produced_by=n, python_type=python_type or str)
                 existing = output_columns.get(out_name)
                 if existing is None:
@@ -389,7 +524,7 @@ def _analyze_map_over(map_node: Any, components: dict[str, Any]) -> TableSpec | 
         for _name, n in nodes_dict.items():
             for out_name in n.data_outputs if hasattr(n, "data_outputs") else []:
                 _validate_column_name(out_name, "derived")
-                child_columns.append(_column(out_name, role="derived", produced_by=n, python_type=return_type(n)))
+                child_columns.append(_column(out_name, role="derived", produced_by=n, python_type=_output_type(n, out_name)))
         derived_child_cols = [c for c in child_columns if c.role == "derived"]
         child_columns.extend(_column(f"{PROVENANCE_PREFIX}{c.name}", role="internal") for c in derived_child_cols)
         # Child rows stamp their own child-graph recipe (scoped, like the

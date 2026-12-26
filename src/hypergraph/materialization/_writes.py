@@ -37,7 +37,9 @@ from hypergraph.materialization._commit import (
     dedup_rows,
     normalize_to_dict,
     refuse_colliding_identities,
+    write_generation,
 )
+from hypergraph.materialization._fingerprint import record_data
 from hypergraph.materialization._provenance import (
     STALE_PROVENANCE,
     DerivedChildren,
@@ -197,6 +199,7 @@ def _as_stored(value: Any, arrow_type: Any) -> Any:
     value = normalize_value(value)
     if value is None or arrow_type is None:
         return value
+    value = record_data(value, arrow_type)
     try:
         return pa.array([value], type=arrow_type).to_pylist()[0]
     except (pa.ArrowException, TypeError, ValueError):
@@ -480,7 +483,7 @@ class WritePlanner:
             return None
         rows = self._commit.read_rows(child_spec.name, tuple((field, "eq", child_item[field]) for field in child_spec.lineage))
         complete = [row for row in rows if RowStatus.of_stored(row) is RowStatus.COMPLETE]
-        return max(complete, key=lambda row: row.get("_write_gen", 0)) if complete else None
+        return max(complete, key=write_generation) if complete else None
 
     def _insert_child_item(
         self,
@@ -507,7 +510,7 @@ class WritePlanner:
                 (child_spec.identity, "eq", child_identity),
             ),
         )
-        existing = max(existing_rows, key=lambda row: row.get("_write_gen", 0)) if existing_rows else None
+        existing = max(existing_rows, key=write_generation) if existing_rows else None
         stored_status = RowStatus.of_stored(existing)
         if existing is not None and existing.get("_row_fingerprint") == fingerprint and stored_status is RowStatus.COMPLETE and not fresh:
             if self._provenance.row_missing_stamp(existing, RECIPE_COLUMN):
@@ -1209,7 +1212,9 @@ class WritePlanner:
             raise KeyError(identity_value)
         item: dict[str, Any] = {self._identity: identity_value}
         for column in self._spec.columns:
-            if column.role in ("source", "answer") and column.name in existing and not self._provenance.column_is_null(existing[column.name]):
+            if column.role not in ("source", "answer") or column.name not in existing:
+                continue
+            if column.role == "source" or not self._provenance.column_is_null(existing[column.name]):
                 item[column.name] = normalize_value(existing[column.name])
         spec_columns = {column.name for column in self._spec.columns}
         for key, value in existing.items():
@@ -1236,15 +1241,25 @@ class WritePlanner:
 
         return (yield from self._insert_one(item, write_gen, provided=set(changes)))
 
-    def rederive_row(self, identity_value: str) -> WriteOperation:
+    def rederive_row(self, identity_value: str, sources: dict[str, Any]) -> WriteOperation:
         """Run one row's whole derivation again from its stored sources and answers, its children's too.
 
+        ``sources`` replaces the stored values it names; a name that is not a source is a ``ValueError``.
         Nothing stored is reused: no step is skipped because its inputs match, and no child row reconciles against
         its own row or a lineage donor. What was set on a child row after its birth (``_child_annotations``) is kept.
         A cache inside a component still answers unless the caller turns it off. ``KeyError`` when the row is not
         stored.
         """
-        item, _existing, _needs_rederive, write_gen = self._prepare_update(identity_value, {})
+        known = [column.name for column in self._spec.columns if column.role == "source"]
+        unknown = sorted(set(sources) - set(known))
+        if unknown:
+            raise ValueError(
+                "HyperTable.rederive_row() takes new values for source columns only.\n\n"
+                f"Not sources: {', '.join(unknown)}\n"
+                f"Sources: {', '.join(known) or 'none'}\n\n"
+                "How to fix: change an answer or an annotation with update(), then call rederive_row()."
+            )
+        item, _existing, _needs_rederive, write_gen = self._prepare_update(identity_value, sources)
         return (yield from self._insert_one(item, write_gen, fresh=True))
 
     def delete(self, identity_value: str) -> None:

@@ -382,7 +382,9 @@ def deserialize_changes(value: Any) -> tuple[ColumnChange, ...]:
 
 @dataclass(frozen=True)
 class RecipeDrift:
-    """Per-table recipe-drift report, returned by ``HyperTable.recipe_drift()``."""
+    """Per-table recipe-drift report, returned by ``HyperTable.recipe_drift()``.
+
+    ``rows`` holds the drifted identities; on a child table, ``(parent identity, child identity)`` pairs."""
 
     table: str
     total: int
@@ -390,6 +392,7 @@ class RecipeDrift:
     drifted: int
     unknown: int
     children: tuple[RecipeDrift, ...] = ()
+    rows: tuple[str | tuple[str, str], ...] = ()
 
     @property
     def stale_total(self) -> int:

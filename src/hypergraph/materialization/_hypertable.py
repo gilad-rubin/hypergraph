@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar, Token
+from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -31,6 +32,7 @@ from hypergraph.materialization._schema import (
     STATUS_COLUMNS,
     TableSpec,
     analyze_table,
+    check_public_columns,
     dead_bound_names,
     is_internal_column,
     python_type_to_arrow,
@@ -156,6 +158,7 @@ class ChildTable:
         *,
         parent: str | None = None,
         limit: int | None = None,
+        columns: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         predicates = _where_predicate(where)
         child_columns = set(self._parent._store.column_names(self._spec.name))
@@ -174,14 +177,14 @@ class ChildTable:
             child_predicates.append((PARENT_LINK_COLUMN, "eq", parent))
         if parent_predicates:
             parents = _dedup_rows(
-                self._parent._store.read_rows(self._parent._spec.name, parent_predicates),
+                self._parent._store._read_projected(self._parent._spec.name, parent_predicates, columns=[self._parent._identity, "_write_gen"]),
                 self._parent._identity,
             )
             parent_ids = [row[self._parent._identity] for row in parents]
             if not parent_ids:
                 return []
             child_predicates.append((PARENT_LINK_COLUMN, "in", parent_ids))
-        rows = self._parent._store.read_rows(self._spec.name, child_predicates or None)
+        rows = self._parent._store._read_projected(self._spec.name, child_predicates or None, columns=columns)
         rows = _dedup_child_rows(rows, self._spec.identity)
         return rows[:limit] if limit is not None else rows
 
@@ -198,8 +201,16 @@ class ChildTable:
         *,
         parent: str | None = None,
         limit: int | None = None,
+        columns: list[str] | None = None,
     ) -> list[dict[str, Any]]:
-        return [self._public_row(row) for row in self._matching_rows(where, parent=parent, limit=limit)]
+        """Return public child rows matching ``where``; ``columns`` reads and returns only those columns."""
+        check_public_columns(columns)
+        physical = None
+        if columns is not None:
+            held = [name for name in columns if name != self._parent._identity]
+            physical = list(dict.fromkeys([self._spec.identity, PARENT_LINK_COLUMN, "_write_gen", *held]))
+        rows = self._matching_rows(where, parent=parent, limit=limit, columns=physical)
+        return self._parent._store._project_rows([self._public_row(row) for row in rows], columns)
 
     def waiting(self) -> tuple[WaitingRow, ...]:
         result: list[WaitingRow] = []
@@ -617,19 +628,12 @@ class HyperTable:
             )
             for child_spec in self._spec.children
         )
-        return RecipeDrift(
-            table=root.table,
-            total=root.total,
-            current=root.current,
-            drifted=root.drifted,
-            unknown=root.unknown,
-            children=children,
-        )
+        return replace(root, children=children)
 
     def _table_recipe_drift(self, table_name: str, identity: str, current_fingerprint: str, *, child: bool) -> RecipeDrift:
         columns = [identity, "_write_gen"]
         if child:
-            columns.append("_parent_id")
+            columns.append(PARENT_LINK_COLUMN)
         # A store that raises on unknown projected columns (LanceDB) reports
         # its physical schema; only ask for the stamp when it exists there. A
         # store that cannot introspect (``column_names() == []``) either
@@ -638,9 +642,10 @@ class HyperTable:
         physical = self._store.column_names(table_name)
         if not physical or RECIPE_COLUMN in physical:
             columns.append(RECIPE_COLUMN)
-        rows = self._read_projected(table_name, columns)
+        rows = self._store._read_projected(table_name, columns=columns)
         rows = _dedup_child_rows(rows, identity) if child else _dedup_rows(rows, identity)
-        current = drifted = unknown = 0
+        current = unknown = 0
+        drifted: list[str | tuple[str, str]] = []
         for row in rows:
             stamp = row.get(RECIPE_COLUMN)
             if not isinstance(stamp, str) or not stamp:
@@ -648,8 +653,9 @@ class HyperTable:
             elif stamp == current_fingerprint:
                 current += 1
             else:
-                drifted += 1
-        return RecipeDrift(table=table_name, total=len(rows), current=current, drifted=drifted, unknown=unknown)
+                row_id = str(row[identity])
+                drifted.append((str(row[PARENT_LINK_COLUMN]), row_id) if child else row_id)
+        return RecipeDrift(table=table_name, total=len(rows), current=current, drifted=len(drifted), unknown=unknown, rows=tuple(drifted))
 
     # --- Public API ---
 
@@ -692,24 +698,9 @@ class HyperTable:
             options=kwargs,
         )
 
-    def _read_projected(self, table_name: str, columns: list[str], where: Any = None) -> list[dict[str, Any]]:
-        """Read only ``columns`` when the store can project; otherwise full rows.
-
-        Gated on ``supports_column_projection`` so an older external store whose
-        ``read_rows`` predates the ``columns=`` kwarg is never handed it — it
-        simply returns full rows and the caller works unchanged. Used only by
-        metadata-only internal reads (count/dedup) where dropping the blob
-        columns is a clear, safe win: the columns requested are always identity
-        and reserved keys, never derived content.
-        """
-        predicate = _where_predicate(where)
-        if self._store.supports_column_projection():
-            return self._store.read_rows(table_name, predicate, columns=columns)
-        return self._store.read_rows(table_name, predicate)
-
     def count(self) -> int:
         self._ensure_analyzed()
-        rows = self._read_projected(self._spec.name, [self._identity, "_write_gen"])
+        rows = self._store._read_projected(self._spec.name, columns=[self._identity, "_write_gen"])
         return len(_dedup_rows(rows, self._identity))
 
     def status(self) -> TableStatus:
@@ -741,7 +732,7 @@ class HyperTable:
         """Attribute a stale row to the specific columns whose provenance no longer matches."""
         values = self._provenance_policy.stored_values(row)
         for node in self._provenance_policy.nodes_in_dependency_order(spec):
-            prov = self._provenance_policy.node_provenance(node, values)
+            prov = self._provenance_policy.node_provenance(node, values, spec)
             for c in self._provenance_policy.node_columns(node, spec):
                 if prov is None or self._provenance_policy.column_is_null(row.get(c.name)) or row.get(f"_provenance_{c.name}") != prov:
                     counts[c.name] = counts.get(c.name, 0) + 1
@@ -864,12 +855,26 @@ class HyperTable:
         self._ensure_analyzed()
         return self._write_planner.journal.rows()
 
-    def rows(self, where: Any = None, *, limit: int | None = None) -> list[dict[str, Any]]:
-        """Return public rows matching a store predicate."""
+    def rows(self, where: Any = None, *, limit: int | None = None, columns: list[str] | None = None) -> list[dict[str, Any]]:
+        """Return public rows matching a store predicate; ``columns`` reads and returns only those columns."""
+        check_public_columns(columns)
         self._ensure_analyzed()
-        rows = self._store.read_rows(self._spec.name, _where_predicate(where), limit=limit)
-        rows = _dedup_rows(rows, self._identity)
-        return [_public_row(row, self._spec) for row in rows]
+        physical = None if columns is None else list(dict.fromkeys([self._identity, "_write_gen", *columns]))
+        predicate = _where_predicate(where)
+        if limit is not None:
+            predicate.append((self._identity, "in", self._first_identities(predicate, limit)))
+        rows = _dedup_rows(self._store._read_projected(self._spec.name, predicate, columns=physical), self._identity)
+        return self._store._project_rows([_public_row(row, self._spec) for row in rows], columns)
+
+    def _first_identities(self, predicate: Any, limit: int) -> list[Any]:
+        """The first ``limit`` identities in scan order: a row's older generations never take another row's place."""
+        window = limit
+        while True:
+            page = self._store._read_projected(self._spec.name, predicate, limit=window, columns=[self._identity])
+            identities = list(dict.fromkeys(row[self._identity] for row in page))
+            if len(identities) >= limit or len(page) < window:
+                return identities[:limit]
+            window *= 2
 
     def waiting(self) -> tuple[WaitingRow, ...]:
         """Return the typed inbox of rows blocked on a human answer."""
@@ -1066,15 +1071,16 @@ class HyperTable:
             return self._drive_async(operation)
         return self._drive_sync(operation)
 
-    def rederive_row(self, identity_value: str) -> RowReceipt | Awaitable[RowReceipt]:
+    def rederive_row(self, identity_value: str, **sources: Any) -> RowReceipt | Awaitable[RowReceipt]:
         """Re-derive one row and its child rows, running every step again; ``KeyError`` when it is not stored.
 
         The row's stored sources and answers are its inputs, and nothing stored is reused: no step is skipped
         because its inputs match. Values set on its child rows after their birth are kept. A cache inside a
-        component still answers unless the caller turns it off.
+        component still answers unless the caller turns it off. ``sources`` replaces the stored values it names,
+        and a name that is not a source is a ``ValueError``.
         """
         self._ensure_analyzed()
-        operation = self._write_planner.rederive_row(identity_value)
+        operation = self._write_planner.rederive_row(identity_value, sources)
         if self._is_async_runner():
             return self._drive_async(operation)
         return self._drive_sync(operation)

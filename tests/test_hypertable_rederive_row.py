@@ -136,3 +136,132 @@ async def test_a_stored_answer_is_an_input_of_the_rederive(store):
     assert receipt.status is RowStatus.COMPLETE
     assert CALLS["split"] == 1 and CALLS["label"] == 1
     assert table.get("d1")["final"] == "Hello:ok"
+
+
+class CountedRoot(SqliteTableStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.root_writes = 0
+
+    def write_rows(self, table_name, rows):
+        self.root_writes += table_name == "doc"
+        super().write_rows(table_name, rows)
+
+
+@pytest.mark.parametrize("runner", [SyncRunner, AsyncRunner])
+async def test_new_sources_replace_the_stored_ones_and_the_rest_stay(store, runner):
+    table = _table(store, runner())
+    await _call(table.insert(doc_id="d1", text="alpha|beta|gamma", tag="a", owner="ann"))
+    table.child("page").set({"page_id": "p0"}, reviewed="yes")
+
+    receipt = await _call(table.rederive_row(identity_value="d1", text="alpha|delta"))
+
+    assert (receipt.id, receipt.outcome, receipt.status) == ("d1", WriteOutcome.UPDATED, RowStatus.COMPLETE)
+    row = table.get("d1")
+    assert (row["text"], row["tag"], row["label"], row["owner"]) == ("alpha|delta", "a", "A", "ann")
+    pages = {page["page_id"]: page for page in table.child("page").rows(parent="d1")}
+    assert {page_id: page["summary"] for page_id, page in pages.items()} == {"p0": "ALPHA#2", "p1": "DELTA#1"}
+    assert pages["p0"]["reviewed"] == "yes"
+    assert table.status().is_fresh
+
+    CALLS.update(split=0, label=0)
+    synced = await _call(table.sync([{"doc_id": "d1", "text": "alpha|delta", "tag": "a", "owner": "ann"}]))
+    assert (synced.skipped, CALLS) == (1, {"split": 0, "label": 0})
+
+
+def test_an_equal_source_still_runs_every_step(store):
+    table = _table(store)
+    table.insert(doc_id="d1", text="alpha", tag="a")
+    CALLS.update(split=0, label=0)
+
+    table.rederive_row("d1", tag="a")
+
+    assert CALLS == {"split": 1, "label": 1}
+    assert [row["summary"] for row in table.child("page").rows()] == ["ALPHA#2"]
+
+
+@pytest.mark.parametrize("runner", [SyncRunner, AsyncRunner])
+@pytest.mark.parametrize("name", ["label", "owner", "doc_id", "pages", "nope"])
+async def test_only_a_source_takes_a_new_value(store, runner, name):
+    table = _table(store, runner())
+    await _call(table.insert(doc_id="d1", text="alpha", tag="a", owner="ann"))
+    before = store.read_rows("doc")
+
+    with pytest.raises(ValueError, match=f"Not sources: {name}\nSources: tag, text"):
+        await _call(table.rederive_row("d1", tag="b", **{name: "x"}))
+
+    assert store.read_rows("doc") == before
+
+
+def test_an_unknown_row_with_new_sources_is_a_key_error(store):
+    table = _table(store)
+    table.insert(doc_id="d1", text="alpha", tag="a")
+    with pytest.raises(KeyError):
+        table.rederive_row("missing", text="beta")
+    assert table.count() == 1
+
+
+@node(output_name="shown")
+def show_note(note: str | None, text: str) -> str:
+    return f"{text}/{note}"
+
+
+def test_a_null_source_is_a_value_and_stays_one(store):
+    table = Graph([show_note]).as_table(identity="doc_id", store=store)
+    table.insert(doc_id="d1", note=None, text="alpha")
+
+    table.rederive_row("d1", text="beta")
+    assert table.get("d1") == {"doc_id": "d1", "note": None, "text": "beta", "shown": "beta/None"}
+    assert table.sync([{"doc_id": "d1", "note": None, "text": "beta"}]).skipped == 1
+
+    table.rederive_row("d1", note="hi")
+    table.rederive_row("d1", note=None)
+    assert table.get("d1")["shown"] == "beta/None"
+
+    table.update("d1", text="gamma")
+    assert table.get("d1")["shown"] == "gamma/None"
+    assert table.sync([{"doc_id": "d1", "note": None, "text": "gamma"}]).skipped == 1
+
+
+def test_the_root_row_is_written_once():
+    store = CountedRoot()
+    table = _table(store)
+    table.insert(doc_id="d1", text="alpha|beta", tag="a")
+    store.root_writes = 0
+
+    table.rederive_row("d1", text="gamma|delta", tag="b")
+
+    assert store.root_writes == 1
+    store.close()
+
+
+@node(output_name="checked")
+def check(text: str) -> str:
+    if text == "bad":
+        raise RuntimeError("cannot check")
+    return text
+
+
+@pytest.mark.parametrize("runner", [SyncRunner, AsyncRunner])
+async def test_a_raised_failure_leaves_the_root_row_as_it_was(store, runner):
+    table = Graph([check]).as_table(identity="doc_id", store=store, runner=runner())
+    await _call(table.insert(doc_id="d1", text="good"))
+    before = store.read_rows("doc")
+
+    with pytest.raises(RuntimeError, match="cannot check"):
+        await _call(table.rederive_row("d1", text="bad"))
+
+    assert store.read_rows("doc") == before
+
+
+def test_a_stored_failure_keeps_the_new_source_with_its_error(store):
+    table = Graph([check]).as_table(identity="doc_id", store=store, on_error="store")
+    table.insert(doc_id="d1", text="good")
+
+    receipt = table.rederive_row("d1", text="bad")
+
+    assert receipt.status is RowStatus.ERROR and "cannot check" in receipt.error
+    (errored,) = table.errors()
+    assert errored.row["text"] == "bad"
+    assert table.rederive_row("d1", text="fine").status is RowStatus.COMPLETE
+    assert table.get("d1")["checked"] == "fine"

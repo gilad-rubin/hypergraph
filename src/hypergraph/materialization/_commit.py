@@ -25,7 +25,8 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 from hypergraph.exceptions import DuplicateChildIdentityError
-from hypergraph.materialization._schema import RECIPE_COLUMN, TableSpec
+from hypergraph.materialization._fingerprint import recorded_values
+from hypergraph.materialization._schema import RECIPE_COLUMN, TableSpec, record_columns
 from hypergraph.materialization._table_store import RowPredicate, TableStore
 
 Predicate = tuple[tuple[str, str, Any], ...]
@@ -41,24 +42,29 @@ def _as_predicate(where: Sequence[tuple[str, str, Any]] | None) -> RowPredicate 
     return None if where is None else cast(RowPredicate, list(where))
 
 
+def write_generation(row: Mapping[str, Any]) -> int:
+    """A stored row's write generation; a missing or null one is older than every allocated one."""
+    return row.get("_write_gen") or 0
+
+
 def dedup_rows(rows: list[dict[str, Any]], identity: str) -> list[dict[str, Any]]:
-    """Keep only the highest write generation for each root identity."""
+    """Keep only the highest write generation for each root identity; a tie keeps the first row."""
     best: dict[str, dict[str, Any]] = {}
     for row in rows:
         identity_value = str(row.get(identity, ""))
         existing = best.get(identity_value)
-        if existing is None or row.get("_write_gen", 0) > existing.get("_write_gen", 0):
+        if existing is None or write_generation(row) > write_generation(existing):
             best[identity_value] = row
     return list(best.values())
 
 
 def dedup_child_rows(rows: list[dict[str, Any]], identity: str) -> list[dict[str, Any]]:
-    """Keep only the highest write generation for each parent/child identity."""
+    """Keep only the highest write generation for each parent/child identity; a tie keeps the first row."""
     best: dict[tuple[str, str], dict[str, Any]] = {}
     for row in rows:
         key = (str(row.get("_parent_id", "")), str(row.get(identity, "")))
         existing = best.get(key)
-        if existing is None or row.get("_write_gen", 0) > existing.get("_write_gen", 0):
+        if existing is None or write_generation(row) > write_generation(existing):
             best[key] = row
     return list(best.values())
 
@@ -172,6 +178,7 @@ class TableCommitter:
         self._store = store
         self._spec = spec
         self._identity = identity
+        self._records = {table.name: record_columns(table) for table in (spec, *spec.children)}
         self._derived_child_writes = 0
         self._child_errors_written = 0
 
@@ -193,15 +200,15 @@ class TableCommitter:
         limit: int | None = None,
         columns: tuple[str, ...] | None = None,
     ) -> list[dict[str, Any]]:
-        predicate = _as_predicate(where)
         projection = list(columns) if columns is not None else None
-        if projection is None or not self._store.supports_column_projection():
-            rows = self._store.read_rows(table, predicate, limit=limit)
-            return self._store._project_rows(rows, projection)
-        return self._store.read_rows(table, predicate, limit=limit, columns=projection)
+        return self._store._read_projected(table, _as_predicate(where), limit=limit, columns=projection)
 
     def column_names(self, table: str) -> Sequence[str]:
         return self._store.column_names(table)
+
+    def record_columns(self, table: str) -> Mapping[str, Any]:
+        """The Arrow types of ``table``'s declared model and dataclass columns, by name."""
+        return self._records.get(table, {})
 
     def max_write_gen(self, table: str) -> int:
         return self._store.max_write_gen(table)
@@ -219,7 +226,8 @@ class TableCommitter:
         self._store.evolve_schema(table, dict(columns))
 
     def write_rows(self, table: str, rows: list[dict[str, Any]]) -> None:
-        self._store.write_rows(table, rows)
+        records = self.record_columns(table)
+        self._store.write_rows(table, [recorded_values(row, records) for row in rows] if records else rows)
 
     def write_derived_child(self, table: str, row: dict[str, Any], *, errored: bool) -> None:
         """Write a child row this plan derived, and remember that it did.

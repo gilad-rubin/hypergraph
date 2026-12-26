@@ -253,6 +253,19 @@ class TableStore(ABC):
                 return False
         return True
 
+    def _read_projected(
+        self,
+        table_name: str,
+        where: RowPredicate | None = None,
+        *,
+        limit: int | None = None,
+        columns: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """``read_rows`` with a projection on any store: one that predates ``columns=`` is never handed it."""
+        if columns is None or not self.supports_column_projection():
+            return self._project_rows(self.read_rows(table_name, where, limit=limit), columns)
+        return self.read_rows(table_name, where, limit=limit, columns=columns)
+
     @staticmethod
     def _project_rows(rows: list[dict[str, Any]], columns: list[str] | None) -> list[dict[str, Any]]:
         """Post-filter full rows to ``columns`` (the base-class projection default).

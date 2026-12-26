@@ -1,16 +1,14 @@
 """A node downstream of a reused structured column stays fresh.
 
-A node's fresh output is a model or a dataclass. A store that keeps structured
-cells as their plain data (any store that serializes them, as a production
-store over JSON cells does) hands the same value back as a dict. A column
-provenance must read both alike, or a node downstream of a reused structured
-column is never fresh and re-runs on every reconcile.
+A node's fresh output is a model or a dataclass. Its column keeps the fields as
+plain data, so the same value read back is a dict. A column provenance must
+read both alike, or a node downstream of a reused structured column is never
+fresh and re-runs on every reconcile.
 """
 
 from __future__ import annotations
 
 import dataclasses
-import json
 from typing import Any
 
 import pytest
@@ -35,53 +33,14 @@ class MetaData:
     tags: list[str]
 
 
-_JSON = "json:"
-
-
-def _encode(value: Any) -> Any:
-    if hasattr(value, "model_dump"):
-        return _JSON + json.dumps(value.model_dump(mode="json"))
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return _JSON + json.dumps(dataclasses.asdict(value))
-    if isinstance(value, dict):
-        return _JSON + json.dumps(value)
-    return value
-
-
-def _decode(row: dict[str, Any]) -> dict[str, Any]:
-    return {key: json.loads(value[len(_JSON) :]) if isinstance(value, str) and value.startswith(_JSON) else value for key, value in row.items()}
-
-
-class _JsonCells:
-    """Keeps a structured cell as JSON text and reads it back as plain data."""
-
-    def write_rows(self, table_name, rows):
-        return super().write_rows(table_name, [{key: _encode(value) for key, value in row.items()} for row in rows])
-
-    def read_rows(self, *args, **kwargs):
-        return [_decode(row) for row in super().read_rows(*args, **kwargs)]
-
-    def read_one(self, *args, **kwargs):
-        row = super().read_one(*args, **kwargs)
-        return None if row is None else _decode(row)
-
-
-class JsonSqliteStore(_JsonCells, SqliteTableStore):
-    pass
-
-
-class JsonLanceStore(_JsonCells, LanceDBStore):
-    pass
-
-
 @pytest.fixture(params=["lance", "sqlite"])
 def store(request, tmp_path):
     if request.param == "sqlite":
-        s = JsonSqliteStore()
+        s = SqliteTableStore()
         yield s
         s.close()
     else:
-        yield JsonLanceStore(str(tmp_path / "store"))
+        yield LanceDBStore(str(tmp_path / "store"))
 
 
 @pytest.fixture(autouse=True)

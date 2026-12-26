@@ -20,6 +20,8 @@ try:
 except ImportError:  # pragma: no cover - LanceDB local storage is POSIX in CI
     fcntl = None  # type: ignore[assignment]
 
+_REMOTE_SCHEMES = ("s3://", "gs://", "az://")
+
 _CAS_LOCKS: dict[str, threading.Lock] = {}
 _CAS_LOCKS_GUARD = threading.Lock()
 
@@ -40,7 +42,8 @@ def _apply_arrow_predicate(table: pa.Table, where: RowPredicate) -> pa.Table:
         if col not in col_names:
             return table.slice(0, 0)
         column = table.column(col)
-        mask = pc.is_in(column, value_set=pa.array(val)) if op == "in" else _PC_OPS[op](column, val)
+        members = pa.array(val, type=None if len(val) else column.type) if op == "in" else None
+        mask = pc.is_in(column, value_set=members) if op == "in" else _PC_OPS[op](column, val)
         table = table.filter(mask)
     return table
 
@@ -74,21 +77,45 @@ def build_lance_filter(where: RowPredicate) -> str:
     return " AND ".join(clauses)
 
 
-class LanceDBStore(TableStore):
-    """LanceDB-backed TableStore implementation.
+def _undeclared_fields(value: Any, arrow_type: pa.DataType, path: str) -> list[str]:
+    """The paths of record fields in ``value`` that a struct column has no place for."""
+    if pa.types.is_struct(arrow_type) and isinstance(value, dict):
+        held = {field.name: field.type for field in arrow_type}
+        return [
+            lost
+            for name, item in value.items()
+            for lost in (_undeclared_fields(item, held[name], f"{path}.{name}") if name in held else [f"{path}.{name}"])
+        ]
+    if pa.types.is_list(arrow_type) and pa.types.is_nested(arrow_type.value_type) and isinstance(value, list):
+        return list(dict.fromkeys(lost for item in value for lost in _undeclared_fields(item, arrow_type.value_type, f"{path}[]")))
+    return []
 
-    Row CAS is serialized across threads and processes sharing a local
-    filesystem path by a process mutex plus POSIX ``flock``. The guarantee
-    applies to contenders using ``compare_and_set`` and relies on the shared
-    filesystem honoring advisory locks; ordinary writes do not join it.
+
+class LanceDBStore(TableStore):
+    """LanceDB-backed TableStore on a local directory or an object store.
+
+    ``path`` is a directory, or an ``s3://``, ``gs://`` or ``az://`` URI that
+    LanceDB opens with ``storage_options`` (credentials, region, endpoint).
+
+    On a local path, row CAS is serialized across threads and processes by a
+    process mutex plus POSIX ``flock``. The guarantee applies to contenders
+    using ``compare_and_set`` and relies on the shared filesystem honoring
+    advisory locks; ordinary writes do not join it.
+
+    On an object store there is no such lock, so a table takes one serialized
+    writer: ``compare_and_set`` raises ``NotImplementedError``, and manifests
+    (named indexes and branches) are not supported. Readers may be many.
     """
 
-    def __init__(self, path: str):
+    def __init__(self, path: str | Path, *, storage_options: dict[str, str] | None = None):
         # Construction is zero-I/O: only the path is recorded. ``lancedb.connect``
         # creates the directory eagerly, so it is deferred to the first
         # store-method use — config functions construct stores without side
         # effects, and empty-store reads (no cached table handle) never connect.
         self._path = Path(path)
+        self._remote = str(path).startswith(_REMOTE_SCHEMES)
+        self._uri = str(path) if self._remote else str(self._path)
+        self._storage_options = storage_options
         self._db_handle: Any | None = None
         self._tables: dict[str, Any] = {}
         self._schemas: dict[str, pa.Schema] = {}
@@ -97,7 +124,7 @@ class LanceDBStore(TableStore):
     @property
     def _db(self) -> Any:
         if self._db_handle is None:
-            self._db_handle = lancedb.connect(str(self._path))
+            self._db_handle = lancedb.connect(self._uri, storage_options=self._storage_options)
         return self._db_handle
 
     def open(self, spec: TableSpec, children: list[TableSpec]) -> dict[str, list[str]]:
@@ -118,15 +145,17 @@ class LanceDBStore(TableStore):
         reads always reflect committed data — the KB gate flow relies on it (an
         operator's KB handle must see a resolver handle's version bump).
 
-        A table this handle never opened may still exist on disk (a fresh handle
-        over an existing store). Mirroring ``search``: an absent on-disk directory
-        means "no rows have ever been written" — a documented empty ``None`` — while
-        a present directory is opened read-only here (opening an existing table
-        creates nothing); one that fails to open is corrupt and must surface.
+        A table this handle never opened may still exist in the store (a fresh
+        handle over an existing one). A table that does not exist means "no rows
+        have ever been written" — a documented empty ``None`` — while an existing
+        one is opened read-only here (opening an existing table creates nothing);
+        one that fails to open is corrupt, unreadable or denied and must surface.
+        LanceDB's open error can't tell these apart (it raises the same "Table
+        '<name>' was not found" for a corrupt table), so existence is asked first.
         """
         tbl = self._tables.get(table_name)
         if tbl is None:
-            if not self._table_dir_exists(table_name):
+            if not self._table_exists(table_name):
                 return None
             tbl = self._db.open_table(table_name)
             self._tables[table_name] = tbl
@@ -145,7 +174,8 @@ class LanceDBStore(TableStore):
         tbl = self._readable(table_name)
         if tbl is None:
             return []
-        at = self._read_arrow(tbl, columns, extra=self._predicate_columns(where))
+        physical = {field.name for field in tbl.schema}
+        at = self._read_arrow(tbl, columns, extra=[name for name in self._predicate_columns(where) if name in physical])
         if where:
             at = _apply_arrow_predicate(at, where)
         if limit is not None:
@@ -219,9 +249,16 @@ class LanceDBStore(TableStore):
             arrays = []
             for field_obj in schema:
                 val = row.get(field_obj.name)
+                if lost := _undeclared_fields(val, field_obj.type, field_obj.name):
+                    raise ValueError(
+                        f"LanceDBStore cannot store {', '.join(lost)} in table {table_name!r}.\n\n"
+                        f"Column {field_obj.name!r} was created before the model gained them, and it keeps only the fields it had; "
+                        "nothing from this call was written.\n\n"
+                        "How to fix: return the new fields from a column of their own, or build the table again under another name=."
+                    )
                 if val is None:
                     arrays.append(pa.array([None], type=field_obj.type))
-                elif pa.types.is_list(field_obj.type) and isinstance(val, list):
+                elif pa.types.is_list(field_obj.type) and not pa.types.is_nested(field_obj.type.value_type) and isinstance(val, list):
                     inner_type = field_obj.type.value_type
                     inner_arr = pa.array(val, type=inner_type)
                     arrays.append(pa.array([inner_arr], type=field_obj.type))
@@ -265,7 +302,13 @@ class LanceDBStore(TableStore):
         changes: dict[str, Any],
         new_columns: dict[str, pa.DataType],
     ) -> bool:
-        """Perform a process-safe CAS using the store location's advisory lock."""
+        """Perform a process-safe CAS using the store location's advisory lock; a local path only."""
+        if self._remote:
+            raise NotImplementedError(
+                f"LanceDBStore cannot compare_and_set on {self._uri!r}.\n\n"
+                "An object store has no lock that spans the read, the schema change and the write, so two writers could both win.\n\n"
+                "How to fix: give the table one writer and use update(), or keep this table in SqliteTableStore or a local LanceDBStore."
+            )
         if fcntl is None:
             raise NotImplementedError("LanceDBStore compare_and_set requires POSIX flock")
         lock_path = str(self._path.resolve() / f".{table_name}.cas.lock")
@@ -305,18 +348,7 @@ class LanceDBStore(TableStore):
             raise ValueError("LanceDBStore.search requires query_vector (text-only search is not supported in v1)")
         tbl = self._readable(table_name)
         if tbl is None:
-            # A table LanceDB never created has no on-disk directory: that means
-            # "no rows have ever been written" — a documented empty result
-            # (mirrors max_write_gen's absent -> 0). But a table whose directory
-            # exists yet fails to open is corrupt / unreadable / permission-denied
-            # — a real failure that must surface, NOT be swallowed into []. The
-            # error message alone can't tell these apart (LanceDB raises the same
-            # "Table '<name>' was not found" ValueError for a corrupt table), so
-            # we key off the on-disk directory, which a corrupt table still has.
-            if not self._table_dir_exists(table_name):
-                return []
-            tbl = self._db.open_table(table_name)
-            self._tables[table_name] = tbl
+            return []
         q = tbl.search(list(query_vector), vector_column_name=vector_column)
         if where:
             q = q.where(build_lance_filter(where), prefilter=True)
@@ -324,12 +356,24 @@ class LanceDBStore(TableStore):
             q = q.limit(limit)
         return q.to_list()
 
+    def supports_manifests(self) -> bool:
+        """Manifests are files beside the tables, written without a lock, so only a local path keeps them."""
+        return not self._remote and super().supports_manifests()
+
     def save_manifest(self, table_name: str, manifest: dict[str, Any]) -> None:
+        if self._remote:
+            raise NotImplementedError(
+                f"LanceDBStore cannot save the manifest of table {table_name!r} on {self._uri!r}.\n\n"
+                "Named indexes and branches are recorded in a manifest file, which only a local path keeps.\n\n"
+                "How to fix: use LanceDBStore with a local path for a table that needs them."
+            )
         path = self._manifest_path(table_name)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(manifest, indent=2, sort_keys=True))
 
     def load_manifest(self, table_name: str) -> dict[str, Any] | None:
+        if self._remote:
+            return None
         path = self._manifest_path(table_name)
         if not path.exists():
             return None
@@ -374,17 +418,18 @@ class LanceDBStore(TableStore):
     def _manifest_path(self, table_name: str) -> Path:
         return self._path / f"{table_name}__manifest.json"
 
-    def _table_dir_exists(self, table_name: str) -> bool:
-        """Whether LanceDB has ever created this table on disk.
+    def _table_exists(self, table_name: str) -> bool:
+        """Whether LanceDB has ever created this table.
 
-        LanceDB stores each table as a ``<name>.lance`` directory under the
-        connection path. Absent directory = never created (no rows ever
-        written); present directory that still fails to open = corrupt.
+        A local table is its ``<name>.lance`` directory, seen without connecting.
+        On an object store a listing that fails raises: it is not an absence.
         """
+        if self._remote:
+            return table_name in self._db
         return (self._path / f"{table_name}.lance").exists()
 
     def _ensure_table(self, spec: TableSpec) -> None:
-        if self._table_dir_exists(spec.name):
+        if self._table_exists(spec.name):
             self._tables[spec.name] = self._db.open_table(spec.name)
         else:
             self._tables[spec.name] = self._db.create_table(spec.name, schema=self._build_schema(spec))
