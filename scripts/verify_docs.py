@@ -55,7 +55,7 @@ except ModuleNotFoundError:
 
 ROOT = Path(__file__).resolve().parents[1]
 HISTORY = "docs/changelog.md"
-STATEMENT_SECONDS = 30
+STATEMENT_SECONDS = 10
 MODULE_NAME = "docs_example"
 TOP_LEVEL_AWAIT = ast.PyCF_ALLOW_TOP_LEVEL_AWAIT
 
@@ -205,15 +205,16 @@ class _GraphMembers(ast.NodeTransformer):
     def visit_Call(self, call: ast.Call) -> ast.Call:
         self.generic_visit(call)
         if isinstance(call.func, ast.Name) and call.func.id == "Graph":
-            nodes = [*call.args[:1], *(keyword.value for keyword in call.keywords if keyword.arg == "nodes")]
+            options = {keyword.arg: keyword.value for keyword in call.keywords}
+            nodes = [*call.args[:1], options.get("nodes"), *getattr(options.get("edges"), "elts", [])]
             for members in nodes:
-                if isinstance(members, ast.List):
+                if isinstance(members, (ast.List, ast.Tuple)):
                     members.elts = [self._member(member) for member in members.elts if not _is_ellipsis(member)]
         return call
 
     @staticmethod
     def _member(member: ast.expr) -> ast.expr:
-        if isinstance(member, ast.Starred):
+        if isinstance(member, (ast.Starred, ast.Constant, ast.List)):
             return member
         label = re.sub(r"\W+", "_", ast.unparse(member)).strip("_")
         wrapped = ast.Call(ast.Name("_node_or_stand_in", ast.Load()), [member, ast.Constant(label)], [])
@@ -283,6 +284,10 @@ class Page:
             self._fail(block, error.lineno or 1, error)
             return
 
+        for name in self.redefined & self.public.keys():
+            self.namespace[name] = self.public[name]
+        self.redefined -= self.public.keys()
+
         inside_loop = any(code.co_flags & inspect.CO_COROUTINE for _, _, code in compiled)
         own: set[str] = set()
         for statement, placeholder, code in compiled:
@@ -301,7 +306,7 @@ class Page:
                 continue
             try:
                 self._execute(code, inside_loop)
-            except (Exception, SystemExit) as error:
+            except (Exception, SystemExit, StatementTimeout) as error:
                 if _named_in(block, error) or (assisted and not _refused_by_hypergraph(error)):
                     continue
                 self._fail(block, statement.lineno, error)
@@ -336,7 +341,7 @@ class Page:
             if inspect.iscoroutine(result):
                 await result
 
-        signal.alarm(STATEMENT_SECONDS)
+        signal.setitimer(signal.ITIMER_REAL, STATEMENT_SECONDS, 1)
         try:
             if inside_loop:
                 self.loop.run_until_complete(in_the_loop())
@@ -346,15 +351,15 @@ class Page:
             self.loop = asyncio.new_event_loop()
             raise
         finally:
-            signal.alarm(0)
+            signal.setitimer(signal.ITIMER_REAL, 0)
 
     def _fail(self, block: Block, statement_line: int, error: BaseException) -> None:
         message = (str(error).strip().splitlines() or [""])[0]
         self.failures.append(f"{self.name}:{block.line + statement_line}: {type(error).__name__}: {message}")
 
 
-class StatementTimeout(Exception):
-    """One statement of an example ran longer than STATEMENT_SECONDS."""
+class StatementTimeout(BaseException):
+    """One statement ran longer than STATEMENT_SECONDS; no `except Exception` in an example hides it."""
 
 
 def _on_alarm(signum, frame) -> None:

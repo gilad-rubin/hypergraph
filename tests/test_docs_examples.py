@@ -22,7 +22,8 @@ _spec.loader.exec_module(verify_docs)
 
 
 def _run(page: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([sys.executable, str(RUNNER), page], cwd=ROOT, capture_output=True, text=True, timeout=600)
+    command = [sys.executable, str(RUNNER), page]
+    return subprocess.run(command, cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
 
 
 @pytest.fixture(scope="module")
