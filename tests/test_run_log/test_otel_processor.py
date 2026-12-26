@@ -56,7 +56,7 @@ class TestImportGuard:
 
         from hypergraph.events.otel import _require_opentelemetry
 
-        with pytest.raises(ImportError, match="pip install 'hypergraph-ai\\[otel\\]'"):
+        with pytest.raises(ImportError, match="pip install 'hypergraph-py\\[otel\\]'"):
             _require_opentelemetry()
 
 
