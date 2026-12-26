@@ -270,9 +270,9 @@ def test_a_routed_child_graph_rederives_with_the_value_it_binds(tmp_path):
     def has_text(page_text: str) -> bool:
         return bool(page_text)
 
-    @node(output_name="tagged")
+    @node(output_name="untagged")
     def skip_tag(page_text: str) -> str:
-        return "untagged"
+        return page_text
 
     def build(value: str) -> HyperTable:
         inner = Graph([has_text, tag, skip_tag], name="per_page").bind(tag_value=value)
