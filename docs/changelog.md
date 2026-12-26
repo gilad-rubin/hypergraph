@@ -434,6 +434,20 @@ was recreated, so they are not links.
 
 ### Fixed
 
+- **A graph can hold the list its map spreads.** `runner.map(graph.bind(question=[...]), map_over="question")` failed with
+  `KeyError`, and so did a `GraphNode` mapped over a list its own graph binds. Every runner now spreads the bound list,
+  and a list passed to the call overrides it; `map_iter` warns of an override once, not once per item. On `DaftRunner`, a
+  value passed to a run now also beats the bound value of that name; it was ignored.
+
+- **HyperTable: a node with renamed inputs records its provenance.** `clean.rename_inputs(text="raw")` was looked up as
+  `text`, so its columns carried no stamp: they re-ran on every write, missed a changed bound value and could not be
+  re-derived. A renamed `int` or other typed source also became a text column and refused its first insert. Rows stored
+  without a stamp get one at their next write.
+
+- **HyperTable: a value a nested graph binds is no longer mistaken for the table's own of the same name.** When the two
+  sat at different addresses, such as after `rename_inputs`, a child row could run with the table's value, and a change to
+  the nested value reported no drift. Such rows re-derive once.
+
 - **Durable Host: a resume that can never succeed ends the Run.** After a deploy changed a node's retry policy, a Run
   that had already started was refused with `RetryPolicyChangedError` and stayed claimed for ever, holding an admission
   slot. Every refusal a retry would only repeat now settles the Run as failed with `reason: "resume_refused"` and releases
@@ -877,6 +891,12 @@ was recreated, so they are not links.
   and `client.rerun()` accepts it. (#496)
 
 ### Changed
+
+- **Breaking: a graph can no longer bind what a nested graph already binds.** The outer value won with a warning, so the
+  inner one was silently out of use. `outer.bind(x=...)` now raises `GraphConfigError` when a nested graph in scope binds
+  that address, even to the same value. To move the value up, unbind it where it is bound:
+  `Graph([inner.unbind("x").as_node()]).bind(x=...)`. Equal binds on sibling graphs, and values passed to a run, work as
+  before.
 
 - **HyperTable: a column declared `X | None` takes `X`'s type on a new table.** It was stored as text before.
 

@@ -343,7 +343,8 @@ def _collect_bound_values(
 
     Inner binds surface under the GraphNode boundary's projected parent-facing
     address: flat for flat graph nodes, namespaced for namespaced graph nodes,
-    or exposed alias for exposed ports.
+    or exposed alias for exposed ports. One graph owns a binding: a value bound
+    both here and on a nested graph raises GraphConfigError, equal or not.
 
     Args:
         nodes: Map of node name -> HyperNode
@@ -353,6 +354,7 @@ def _collect_bound_values(
         Merged dict of all bound values (current graph + nested graphs)
 
     """
+    from hypergraph.graph.validation import GraphConfigError, _values_equal
     from hypergraph.nodes.graph_node import GraphNode
 
     all_bound = dict(bound)
@@ -364,24 +366,19 @@ def _collect_bound_values(
         for inner_key, value in node.graph.inputs.bound.items():
             address = node.map_input_name_from_original(inner_key)
             if address in bound:
-                import warnings
-
-                warnings.warn(
-                    f"Parent bind for {address!r} overrides nested bind from GraphNode {node_name!r}.",
-                    UserWarning,
-                    stacklevel=4,
+                raise GraphConfigError(
+                    f"Cannot bind {address!r} on the parent. GraphNode {node_name!r} already binds {inner_key!r}. "
+                    f"Unbind it on the graph that owns it before nesting, or use a distinct address."
                 )
-                continue
             if address in all_bound:
-                from hypergraph.graph.validation import GraphConfigError, _values_equal
-
                 if not _values_equal(all_bound[address], value):
                     first = inner_bound_sources.get(address, "another GraphNode")
                     raise GraphConfigError(
                         f"Conflicting nested binds for {address!r}\n\n"
                         f"  -> GraphNode {first!r} and GraphNode {node_name!r} both bind this parent-facing address.\n\n"
                         f"How to fix:\n"
-                        f"  Bind {address!r} on the parent graph, or use namespaced/exposed aliases so the binds have distinct addresses."
+                        f"  Unbind it on both nested graphs and bind {address!r} once on the parent graph, "
+                        f"or use namespaced/exposed aliases so the binds have distinct addresses."
                     )
                 continue
             all_bound[address] = value

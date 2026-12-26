@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from functools import cache
 from typing import TYPE_CHECKING, Any
 
@@ -63,6 +63,7 @@ def normalize_inputs(
     call_name: str | None = None,
     graph: Graph | None = None,
     validation_ctx: _InputValidationContext | None = None,
+    map_over: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Normalize inputs from values dict + kwargs shorthand.
 
@@ -71,6 +72,9 @@ def normalize_inputs(
     (``{"A": {"overwrite": True}}`` becomes ``{"A.overwrite": True}``).
     Dict values whose top-level key is not a namespaced GraphNode are passed
     through unchanged.
+
+    ``map_over`` names the inputs a map spreads. Each item gets its own value of
+    one, so a list the graph binds is the map's input here, not its definition.
     """
     base_values = dict(values) if values is not None else {}
 
@@ -99,7 +103,9 @@ def normalize_inputs(
         return merged
     from hypergraph.graph.addressing import flatten_subgraph_addressing
 
-    return without_own_binds(flatten_subgraph_addressing(merged, graph), graph)
+    supplied = without_own_binds(flatten_subgraph_addressing(merged, graph), graph)
+    bound = graph.inputs.bound
+    return {**{name: bound[name] for name in map_over if name in bound}, **supplied}
 
 
 def without_own_binds(values: dict[str, Any], graph: Graph) -> dict[str, Any]:

@@ -20,7 +20,7 @@ import dataclasses
 import hashlib
 import json
 import warnings
-from collections.abc import Collection, Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from typing import Any
 
 from hypergraph._utils import component_settings_payload, hash_definition, is_function
@@ -97,7 +97,7 @@ def combine_recipe_fingerprints(fingerprints: Iterable[str]) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
-def nested_bound_payloads(node: Any, shadowed: Collection[str] = ()) -> list[str]:
+def nested_bound_payloads(node: Any) -> list[str]:
     """Recipe payloads for values bound INSIDE a node's nested graph, recursively.
 
     ``Graph._compute_definition_hash`` deliberately excludes bindings ("runtime
@@ -113,81 +113,65 @@ def nested_bound_payloads(node: Any, shadowed: Collection[str] = ()) -> list[str
     name-qualified so two sibling subgraphs cannot swap values unnoticed.
     Returns ``[]`` for every node that wraps no graph.
 
-    ``shadowed`` names are the ONE precedence rule this module has, applied at
-    every depth: the OUTERMOST binding of a name is the value that actually runs
-    (an outer bind flattens down through the boundary — the graph layer even
-    warns "Parent bind for X overrides nested bind from GraphNode Y"), so every
-    inner value it shadows is not recipe and must not move the fingerprint.
+    One graph owns a binding, so two graphs that bind one name bind it at two
+    addresses: both values run, and both are recipe.
     """
-    return graph_bound_payloads(getattr(node, "graph", None), shadowed)
+    return graph_bound_payloads(getattr(node, "graph", None))
 
 
-def graph_bound_payloads(graph: Any, shadowed: Collection[str] = ()) -> list[str]:
+def graph_bound_payloads(graph: Any) -> list[str]:
     """Every bound-value payload a graph carries, the graphs nested in it included.
 
-    Same payload rules, same name-qualification and the same ``shadowed``
-    precedence as :func:`nested_bound_payloads`, entered from a graph instead of
-    from the node that wraps it — the shape a mounted child graph arrives in.
+    Same payload rules and name-qualification as :func:`nested_bound_payloads`,
+    entered from a graph instead of from the node that wraps it — the shape a
+    mounted child graph arrives in.
     """
     if graph is None or not hasattr(graph, "iter_nodes"):
         return []
-    all_own = getattr(graph, "_bound", None) or {}
-    own = {name: value for name, value in all_own.items() if name not in shadowed}
+    own = getattr(graph, "_bound", None) or {}
     payloads = [f"{name}={payload}" for name, payload in sorted(_component_config_hashes(own).items())]
-    # This graph's own bindings shadow the SAME name deeper, exactly as the
-    # caller's shadow it here — precedence is outermost-wins at every hop, not
-    # just at the first one. Carry the union down, including names already
-    # shadowed from further out.
-    deeper = frozenset(shadowed) | frozenset(all_own)
     for inner in graph.iter_nodes():
-        payloads.extend(f"{inner.name}/{part}" for part in nested_bound_payloads(inner, deeper))
+        payloads.extend(f"{inner.name}/{part}" for part in nested_bound_payloads(inner))
     return payloads
 
 
-def compute_node_recipe_hash(node: Any, shadowed: Collection[str] = ()) -> str:
+def compute_node_recipe_hash(node: Any) -> str:
     """A node's recipe identity: its definition hash plus any nested bindings.
 
     Identical to :func:`compute_node_definition_hash` for every node that wraps
     no graph, and for a ``GraphNode`` whose inner graphs bind nothing hashable —
     so stored stamps only move for the recipes that actually had the hole.
-    ``shadowed`` carries the names the caller already folded in as components.
     """
     definition_hash = compute_node_definition_hash(node)
-    payloads = nested_bound_payloads(node, shadowed)
+    payloads = nested_bound_payloads(node)
     if not payloads:
         return definition_hash
     return hashlib.sha256("|".join([definition_hash, *sorted(payloads)]).encode()).hexdigest()
 
 
-def _node_definition_hashes(graph: Any, shadowed: Collection[str] = ()) -> list[str]:
+def _node_definition_hashes(graph: Any) -> list[str]:
     if graph is None:
         return []
-    return [compute_node_recipe_hash(n, shadowed) for n in graph.iter_nodes()]
+    return [compute_node_recipe_hash(n) for n in graph.iter_nodes()]
 
 
 def recipe_component_hashes(
     graph: Any,
     components: dict[str, Any],
     valid_inputs: set[str] | None = None,
-) -> tuple[dict[str, str], frozenset[str]]:
-    """The component slot for a graph's recipe, and the names it shadows deeper.
+) -> dict[str, str]:
+    """The component slot for a graph's recipe.
 
-    The caller's components are layered OVER the graph's own bindings: a graph
-    mounted as a child carries the ``bind(...)`` values it was built with, and
-    only the ROOT graph's bindings ever reach ``components``. A root bind wins
-    on a shared name, mirroring ``Provenance.bind_child_components`` at run
-    time. For a root table the components ARE the graph's bindings, so the
-    merge is a no-op there.
-
-    The second element is every name this slot accounts for — hashable or not,
-    since an unhashable component still shadows at run time. Pass it down as
-    ``shadowed`` so one name is never counted twice, at two different depths,
-    with two different values.
+    A graph mounted as a child carries the ``bind(...)`` values it was built
+    with, and only the ROOT graph's bindings ever reach ``components``. A name
+    both hold is bound at two addresses, so the graph's own value is the one it
+    runs, as in ``Provenance.bind_child_components``. For a root table the
+    components ARE the graph's bindings, so the merge is a no-op there.
     """
-    merged = {**(getattr(graph, "_bound", None) or {}), **components}
+    merged = {**components, **(getattr(graph, "_bound", None) or {})}
     if valid_inputs is not None:
         merged = {name: value for name, value in merged.items() if name in valid_inputs}
-    return _component_config_hashes(merged), frozenset(merged)
+    return _component_config_hashes(merged)
 
 
 def _plain_value_payload(value: Any) -> str | None:
@@ -212,14 +196,13 @@ def _plain_value_payload(value: Any) -> str | None:
     return None
 
 
-def _bound_values(graph: Any, shadowed: Collection[str] = ()) -> Iterator[tuple[str, Any]]:
+def _bound_values(graph: Any) -> Iterator[tuple[str, Any]]:
     """Every value bound in ``graph`` or a graph nested in it, outermost bind first."""
     if graph is None or not hasattr(graph, "iter_nodes"):
         return
-    own = getattr(graph, "_bound", None) or {}
-    yield from ((name, value) for name, value in own.items() if name not in shadowed)
+    yield from (getattr(graph, "_bound", None) or {}).items()
     for inner in graph.iter_nodes():
-        yield from _bound_values(getattr(inner, "graph", None), {*shadowed, *own})
+        yield from _bound_values(getattr(inner, "graph", None))
 
 
 def warn_on_unreported_settings(graph: Any, *, stacklevel: int) -> None:
@@ -284,11 +267,10 @@ def compute_row_fingerprint(
     analysis time, so without them a value bound on the child graph is invisible
     here and ``sync()`` skips the very row whose children need re-deriving.
     """
-    component_hashes, shadowed = recipe_component_hashes(graph, components)
     return _fingerprint(
         graph_inputs,
-        [*_node_definition_hashes(graph, shadowed), *mounted_payloads],
-        component_hashes,
+        [*_node_definition_hashes(graph), *mounted_payloads],
+        recipe_component_hashes(graph, components),
     )
 
 
@@ -305,15 +287,14 @@ def compute_child_fingerprint(
     change is visible at the grain that gates it and not only at the root.
     """
     valid_inputs = set(child_graph.inputs.all) if child_graph is not None and hasattr(child_graph.inputs, "all") else set()
-    component_hashes, shadowed = recipe_component_hashes(child_graph, components, valid_inputs)
     return _fingerprint(
         child_inputs,
-        [*_node_definition_hashes(child_graph, shadowed), *mounted_payloads],
-        component_hashes,
+        [*_node_definition_hashes(child_graph), *mounted_payloads],
+        recipe_component_hashes(child_graph, components, valid_inputs),
     )
 
 
-def compute_recipe_fingerprint(node_fn: Any, component_hashes: dict[str, str], shadowed: Collection[str] = ()) -> str:
+def compute_recipe_fingerprint(node_fn: Any, component_hashes: dict[str, str]) -> str:
     """Recipe identity for a column's producing node: hash(node code + consumed component configs).
 
     Unlike ``compute_column_provenance`` this excludes input values — it names
@@ -322,7 +303,7 @@ def compute_recipe_fingerprint(node_fn: Any, component_hashes: dict[str, str], s
     """
     payload = json.dumps(
         {
-            "node": compute_node_recipe_hash(node_fn, shadowed),
+            "node": compute_node_recipe_hash(node_fn),
             "components": component_hashes,
         },
         sort_keys=True,
@@ -348,11 +329,10 @@ def compute_table_recipe_fingerprint(
     to the child graph's inputs (mirroring ``compute_child_fingerprint``).
     ``mounted_payloads`` mirrors ``compute_row_fingerprint``'s.
     """
-    component_hashes, shadowed = recipe_component_hashes(graph, components, valid_inputs)
     return _fingerprint(
         {},
-        [*_node_definition_hashes(graph, shadowed), *mounted_payloads],
-        component_hashes,
+        [*_node_definition_hashes(graph), *mounted_payloads],
+        recipe_component_hashes(graph, components, valid_inputs),
     )
 
 
@@ -416,7 +396,6 @@ def compute_column_provenance(
     node_fn: Any,
     inputs: dict[str, Any],
     component_hashes: dict[str, str],
-    shadowed: Collection[str] = (),
 ) -> str:
     """Per-column provenance: hash(producing node's code + its direct input values + consumed component configs).
 
@@ -426,7 +405,7 @@ def compute_column_provenance(
     """
     payload = json.dumps(
         {
-            "node": compute_node_recipe_hash(node_fn, shadowed),
+            "node": compute_node_recipe_hash(node_fn),
             "inputs": {k: _provenance_input(v) for k, v in sorted(inputs.items())},
             "components": component_hashes,
         },

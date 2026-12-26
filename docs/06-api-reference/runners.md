@@ -230,7 +230,7 @@ Execute a graph multiple times with different inputs.
 
 **Args:**
 - `graph` - The graph to execute
-- `values` - Optional input values. Parameters in `map_over` should be lists
+- `values` - Optional input values. Parameters in `map_over` should be lists, given here or bound on the graph
 - `map_over` - Parameter name(s) to iterate over
 - `map_mode` - `"zip"` for parallel iteration, `"product"` for cartesian product
 - `clone` - Deep-copy mutable values for each iteration. `True` clones all non-`map_over` values; pass a list of names to clone selectively. Prevents cross-iteration mutation.
@@ -497,7 +497,7 @@ entrypoint when your data is a Python collection.
 
 **Args:**
 - `graph` - The graph to execute (must be a DAG)
-- `values` - Optional input values. Parameters in `map_over` should be lists
+- `values` - Optional input values. Parameters in `map_over` should be lists, given here or bound on the graph
 - `map_over` - Parameter name(s) to iterate over
 - `map_mode` - `"zip"` for parallel iteration or `"product"` for cartesian product
 - `clone` - Deep-copy mutable broadcast values for each row. `True` clones all non-`map_over` values; pass a list of names to clone selectively

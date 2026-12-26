@@ -430,6 +430,42 @@ Best practices:
 2. Include `END` in your route targets
 3. Track iteration count and bail out if needed
 
+### A pass that changes nothing ends the loop
+
+A node runs again when a value it reads changed. If the gate routes back and the new pass returns a value equal to the last one, nothing downstream is woken, so nothing is left to run: the run completes, even though the gate asked for another pass and never returned `END`. The iteration limit is not involved.
+
+That is right for a loop that settles on a fixed point. It is wrong for a refinement loop, where it means the model returned the same draft and the run finished with a score that was never good enough. Hypergraph cannot tell the two apart, so a loop that must not stall checks its own progress. Hand on the value the pass replaced, and let the gate compare the two:
+
+```python
+@node(output_name=("previous_draft", "draft"))
+def revise(draft: str) -> tuple[str, str]:
+    """Improve the draft, and hand on the one it replaces."""
+    return draft, llm.revise(draft)
+
+@node(output_name="score", emit="graded")
+def grade(draft: str, previous_draft: str) -> float:
+    return quality_model.score(draft)
+
+@route(targets=["revise", END], wait_for="graded")
+def good_enough(score: float, draft: str, previous_draft: str) -> str:
+    if score >= 0.8:
+        return END
+    if draft == previous_draft:
+        raise ValueError("Refinement asked for another pass without changing the draft.")
+    return "revise"
+
+guarded_loop = Graph([revise, grade, good_enough], entrypoint="revise")
+```
+
+Every part is needed:
+
+- `previous_draft` changes on the stalled pass, when `draft` does not. That wakes `grade` and the gate. A gate that reads only `score` would stay asleep.
+- `emit="graded"` and `wait_for="graded"` keep the gate from reading the score of the draft before.
+
+Compare whatever progress means in your loop: the draft here, the number of open findings, or a hash of the files an agent edits.
+
+When an identical pass is worth repeating, such as a retry or a poll, return an attempt counter beside the value, or put an `emit` on the node and a `wait_for` on the gate. Both advance on every pass, so the gate always gets to decide. Return `END` once there were enough attempts.
+
 ## What's Next?
 
 - [Hierarchical Composition](04-hierarchical.md) — Nest loops inside DAGs
