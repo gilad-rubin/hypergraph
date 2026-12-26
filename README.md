@@ -73,26 +73,26 @@ from hypergraph import Graph, node, SyncRunner
 
 @node(output_name="embedding")
 def embed(text: str) -> list[float]:
-    return model.embed(text)
+    # Your embedding model here
+    return [0.1, 0.2, 0.3]
 
 @node(output_name="docs")
 def retrieve(embedding: list[float]) -> list[str]:
-    return db.search(embedding)
+    # Your vector search here
+    return ["Document 1", "Document 2"]
 
 @node(output_name="answer")
 def generate(docs: list[str], query: str) -> str:
-    return llm.generate(docs, query)
+    # Your LLM here
+    return f"Based on {len(docs)} docs: answer to {query}"
 
-# Edges inferred from names - no wiring needed
+# Edges inferred from matching names
 graph = Graph(nodes=[embed, retrieve, generate])
 
 # Run the graph
 runner = SyncRunner()
 result = runner.run(graph, {"text": "RAG tutorial", "query": "What is RAG?"})
-print(result["answer"])
-
-# kwargs shorthand (equivalent)
-result = runner.run(graph, text="RAG tutorial", query="What is RAG?")
+print(result["answer"])  # Based on 2 docs: answer to What is RAG?
 ```
 
 `embed` produces `embedding`. `retrieve` takes `embedding`. Connected automatically.
