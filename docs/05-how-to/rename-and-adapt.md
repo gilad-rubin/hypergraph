@@ -159,24 +159,26 @@ def retrieve(embedding: list[float]) -> list[str]:
 def generate(docs: list[str], query: str) -> str:
     return llm.generate(docs, query)
 
-# Original RAG pipeline
-rag = Graph([embed, retrieve, generate], name="rag")
-print(rag.inputs.required)  # ('text', 'query')
+# Original RAG pipeline. `embed` reads the same `query` as `generate`.
+rag = Graph([embed.rename_inputs(text="query"), retrieve, generate], name="rag")
+print(rag.inputs.required)  # ('query',)
 
 # Adapt for search context
 search_rag = (
     rag.as_node()
     .with_name("search_rag")
-    .rename_inputs(text="search_query", query="search_query")
+    .rename_inputs(query="search_query")
 )
 
 # Adapt for chat context
 chat_rag = (
     rag.as_node()
     .with_name("chat_rag")
-    .rename_inputs(text="user_message", query="user_message")
+    .rename_inputs(query="user_message")
 )
 ```
+
+Two inputs of one node cannot take the same new name: that raises `RenameError`. To feed one value to two nodes, rename inside the graph, as `embed` does here.
 
 ## Error Handling
 

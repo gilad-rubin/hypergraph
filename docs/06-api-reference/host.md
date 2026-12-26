@@ -1178,13 +1178,14 @@ instead of translating `RunView` independently:
 from hypergraph import RunHomeReadModel, RunQuery
 
 read = RunHomeReadModel(client)
-rows = await read.list_runs(RunQuery(definition="ingest"))
 
 # A framework-agnostic route is now only serialization plus a domain join.
-return [
-    {**row.to_dict(), "title": titles[row.inputs["document_id"]]}
-    for row in rows
-]
+async def list_ingest_runs(titles: dict[str, str]) -> list[dict]:
+    rows = await read.list_runs(RunQuery(definition="ingest"))
+    return [
+        {**row.to_dict(), "title": titles[row.inputs["document_id"]]}
+        for row in rows
+    ]
 ```
 
 `client` is any `RunHomeClient`; a process that owns its Host passes

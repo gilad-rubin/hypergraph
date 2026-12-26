@@ -145,17 +145,17 @@ def smoke(wheel: Path, extra: str) -> str | None:
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
         python = Path(directory, "venv", "bin", "python")
         script = Path(directory, "smoke.py")
-        script.write_text(PIPELINE + CHECKS[extra])
+        script.write_text(f"{PIPELINE}{CHECKS[extra]}\nprint('checks passed', flush=True)\n")
         requirement = f"hypergraph-py{f'[{extra}]' if extra else ''} @ {wheel.as_uri()}"
         environment = {key: value for key, value in os.environ.items() if key not in {"PYTHONPATH", "VIRTUAL_ENV"}}
         for command in (
             ["uv", "venv", "-q", "--no-project", "--python", sys.executable, str(python.parents[1])],
             ["uv", "pip", "install", "-q", "--python", str(python), requirement],
-            [str(python), "-I", str(script)],
+            [str(python), "-I", "-X", "faulthandler", str(script)],
         ):
             result = subprocess.run(command, cwd=directory, env=environment, capture_output=True, text=True, timeout=900)
             if result.returncode:
-                return f"{' '.join(command[:3])}\n{result.stdout}{result.stderr}"
+                return f"{' '.join(command[:3])} exited with {result.returncode}\n{result.stdout}{result.stderr}"
     return None
 
 

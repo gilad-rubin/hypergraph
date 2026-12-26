@@ -49,7 +49,7 @@ pipeline = Graph([generate], name="pipeline")
 @node(output_name="variants")
 def generate_variants(
     base_prompt: str,
-    feedback: str = "",
+    feedback: str,
     num_variants: int = 3,
 ) -> list[str]:
     """
@@ -200,7 +200,7 @@ optimization_loop = Graph([
 # HUMAN-IN-THE-LOOP (OUTER)
 # ═══════════════════════════════════════════════════════════════
 
-@node(output_name="feedback")
+@node(output_name="feedback", emit="reviewed")
 def get_human_feedback(best_variant: dict, test_results: list[dict]) -> str:
     """
     Display results and get human feedback.
@@ -223,7 +223,7 @@ def get_human_feedback(best_variant: dict, test_results: list[dict]) -> str:
     return feedback
 
 
-@route(targets=["optimization", END])
+@route(targets=["optimization", END], wait_for="reviewed")
 def human_gate(feedback: str) -> str:
     """Check if human wants to continue."""
     if feedback.lower() in ("done", "quit", "exit", ""):
@@ -266,6 +266,7 @@ async def main():
 
     result = await runner.run(human_loop, {
         "base_prompt": "You are a helpful assistant that explains technical concepts.",
+        "feedback": "",  # Seed: nothing to address in the first round
         "test_cases": test_cases,
         "target_score": 0.85,
         "max_iterations": 3,
