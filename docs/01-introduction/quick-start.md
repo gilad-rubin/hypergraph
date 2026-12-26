@@ -5,11 +5,12 @@ Get up and running with hypergraph in 5 minutes.
 ## Installation
 
 ```bash
-pip install hypergraph-py
+uv add "hypergraph-py>=0.2.0b1"
+# or
+pip install "hypergraph-py>=0.2.0b1"
 ```
 
-The first beta publish is pending. The distribution name is `hypergraph-py`;
-the Python import remains `hypergraph`.
+The distribution name is `hypergraph-py`; the Python import remains `hypergraph`.
 
 ## Your First Graph
 
