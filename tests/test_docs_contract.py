@@ -112,6 +112,14 @@ def _parameter_names(function: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[
     return tuple(names)
 
 
+def test_no_changelog_release_repeats_a_section_heading() -> None:
+    for release in _read("docs/changelog.md").split("\n## ")[1:]:
+        title, *lines = release.splitlines()
+        headings = [line for line in lines if line.startswith("### ")]
+        repeated = sorted({heading for heading in headings if headings.count(heading) > 1})
+        assert not repeated, f"{title}: merge the repeated sections {repeated}"
+
+
 def test_public_docs_track_current_api_contracts() -> None:
     runners = _read("docs/06-api-reference/runners.md")
     graph_api = _read("docs/06-api-reference/graph.md")

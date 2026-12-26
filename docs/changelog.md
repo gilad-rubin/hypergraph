@@ -55,220 +55,6 @@
   hand-written Playwright script, and Fit View stopped at the readable zoom.
   SVG is not offered: nodes are HTML, not SVG.
 
-### Changed
-
-- **HyperTable: a child step that recorded no provenance is judged by its
-  inputs.** A child row derived before its graph's own bound values entered
-  provenance holds values but no provenance for the steps that read them, so
-  each later reconcile re-ran those steps. On a child row stamped with today's
-  child recipe, such a step is now kept when its inputs, read back from the
-  row, are today's; the reconciled row records the provenance it was missing.
-  `rederive(column)` stales a column with a marker instead of None, so a column
-  staled on purpose is never taken for an unrecorded one.
-
-- **HyperTable: a re-derived child row keeps what was set on it.** A child row
-  that re-derives because its item's content changed is written from the new
-  item, which knows nothing of the values `ChildTable.set()` wrote after the
-  row's birth, so they were lost. The row now keeps every value it holds
-  outside its sources, outputs and internal columns; one it holds no value for
-  takes the item's.
-
-- **HyperTable: an unchanged child row stays where it is.** A parent write
-  whose fan-out yields a child item with unchanged inputs no longer rewrites
-  that child row at a new write generation: the row is kept as it is, and the
-  cleanup that follows retires only the rows the write superseded and the rows
-  whose items are gone. A store that projects child rows elsewhere (a search
-  index) saw every such rewrite as a change. A row that predates the recipe
-  stamp is still re-stamped. Child rows are read in physical order, so a kept
-  row no longer moves behind the rows written around it.
-
-- **HyperTable: a structured input reads as its plain data in a column's
-  provenance.** A model, a dataclass, a dict, or a list holding one, now enters
-  a column provenance as its JSON-plain data with sorted keys. A node's fresh
-  output is a model; a store that keeps structured cells as their plain data
-  reads the same value back as a dict, and before this the two hashed apart, so
-  a node downstream of a reused structured column re-ran on every reconcile.
-  Scalars hash as before. A column whose node reads a dict-valued input was
-  stamped the old way, so it re-derives once, at its row's next reconcile.
-
-- **Visualization: `visualize()` opens fitted to its frame (#598).** The
-  notebook widget and the standalone HTML page now open on the whole graph at
-  no more than its natural size. They zoom out no further than the size at
-  which node names and output types stay readable: 11 px text, zoom 11/12. A
-  graph too large for that opens on its first steps, at the top, centred
-  horizontally. It no longer opens at zoom 1 on one corner, or with its top
-  node above a standalone page. Toggling inputs, types, separate outputs or
-  simplify in the toolbar fits the graph again, unless you have panned or
-  zoomed since the last fit. **Fit View** fits it and turns that back on.
-  Pinning a step pans to its ghost pills without zooming below that
-  readable size. When they do not all fit, it shows the step and the pills
-  nearest to it.
-
-- **BREAKING (visualization): inputs are hidden by default and revealed on
-  demand; bound inputs are shown, faded and dashed, by default (#595).**
-  `visualize()` now defaults to `show_inputs=False` everywhere
-  (`Graph.visualize`, `hypergraph.viz.visualize`, `HyperTable.visualize`,
-  `extract_debug_data`), so the diagram shows steps only. Hovering a step, or
-  tapping it on a touch screen, draws its inputs as ghost pills beside it:
-  graph inputs as `name : Type`, bound tools faded and dashed, and a value
-  whose arrow `simplify` hides as `raw ← fetch` (tapping a collapsed container
-  opens it, as before). The step's upstream and
-  downstream path stays lit while the rest dims, gate labels included. A click
-  or tap pins the ghosts and pans them on screen; an empty-canvas click,
-  `Escape` or the Show/Hide Inputs toggle clears them. `show_bounded_inputs`
-  now defaults to True, for input boxes and ghosts alike; pass False to leave
-  bound inputs out. Pass `show_inputs=True, show_bounded_inputs=False` for the
-  previous picture. The
-  standalone HTML also lays out at device width on phones, and a tapped
-  toolbar button no longer leaves its tooltip up. The widget HTML grows by
-  about 31.5 KB for the ghost layer, and the payload-size test's per-cell
-  ceiling moved from 800 KB to 864 KB (#599 tracks trimming it).
-
-- **BREAKING (OpenTelemetry): natural names, collapsed nested runs, migrated
-  identity, and a >=1.24 floor.** Span names are now the user-authored graph or
-  node name (unnamed graphs use `graph`); mapped items use `<graph>.item`.
-  Structure moved to `hypergraph.span.role`. `role=node` means ordinary nodes
-  only, `role=graph|map` includes collapsed GraphNodes, and presence of
-  `hypergraph.node_name` selects all node executions. A GraphNode and its first
-  child run now share one physical span at every nesting depth; outer identity
-  remains at the existing keys and nested run identity/duration/outcome moves
-  to `hypergraph.nested.*`. Eventless delegation and checkpoint-restored
-  children have no run to collapse and remain `role=node`. Collapsed lineage
-  links are added post-creation, and the final collapsed role and nested/map/
-  lineage attributes are likewise known only after creation; none can affect
-  head sampling. This requires OTel API/SDK/HTTP exporter >=1.24. Although the
-  upstream changelog attributes `Span.add_link` to 1.23.0, the published 1.23.0
-  API and SDK artifacts do not contain it; 1.24.0 is the first released version
-  that implements it. Success remains `UNSET` by default;
-  `set_success_status=True` opts into `OK` only for genuine completion.
-  `enrich_openinference=True` opts into `CHAIN` plus Hypergraph's documented
-  logical-name containment interpretation of `graph.node.*`; it is not an
-  OpenInference portability guarantee. Both flags default to `False`, all
-  spans stay `INTERNAL`, and Hypergraph attributes override extra attributes.
-
-- **BREAKING (Durable Host API): new work is graph-first, and Batch
-  submission speaks runner-map vocabulary.** `host.submit()`,
-  `host.submit_batch()`, and `host.fork(into=...)` now take the served
-  `Graph` object instead of a Definition-name string; the Host resolves it by
-  the graph's own pinned identity (name **and** `structural_hash`), so the
-  code you hold a reference to is the code that runs. An unserved or
-  structurally drifted graph raises the new `UnservedGraphError` at the call
-  site instead of being accepted and parked; a bare string raises
-  `TypeError`. `submit_batch()` replaces its mapping-of-item-key-to-inputs
-  `items=` parameter with `values` plus `map_over` / `map_mode` / `identity` —
-  the same input-expansion vocabulary as `runner.map()`, frozen into the same
-  immutable manifest. `identity` names one expanded input whose JSON-safe
-  scalar value is the logical item key; missing, empty, non-scalar, or
-  duplicate keys raise the new `ItemKeyError` before anything is written.
-  Runner map's `max_concurrency` and `error_handling` are deliberately not
-  carried over: durable concurrency is Host admission and durable failure
-  policy is `BatchTolerance`. There is no `host.map()` — it would promise an
-  immediate `MapResult` where a durable Batch returns a receipt.
-
-- **BREAKING (checkpointers): a checkpointed run now stores its graph inputs,
-  so those inputs must be storable.** Step records fold node *outputs*, which
-  left the values a run started from unrecorded — a node placed after an
-  interrupt that consumed a raw graph input could never be satisfied on
-  resume. `create_run()` / `create_run_sync()` therefore take a new
-  `inputs=` keyword and `SqliteCheckpointer` persists it to `runs.inputs_data`
-  first-write-wins (a resume carries only the answer port and must not clobber
-  the originals). Three consequences:
-
-  - **A graph input the serializer cannot encode now fails the run at start.**
-    Previously only node outputs went through the serializer, so a live client
-    or connection handle passed as a graph input ran fine; it now raises
-    `TypeError` naming the run and the offending input. Pass a storable
-    stand-in and build the object inside a node, or configure a serializer
-    that accepts it (`SqliteCheckpointer(..., serializer=JsonSerializer(lossy=True))`).
-  - **`Checkpoint.values` gained the run's own inputs**, layered *underneath*
-    the folded step values (a node output shadowing an input name still wins).
-    Code that treated `Checkpoint.values` as "node outputs only" now sees more
-    keys.
-  - **`create_run` / `create_run_sync` gained a parameter.** Third-party
-    checkpointers that do not accept `inputs=` must add it; ignoring the
-    argument and keeping the inherited `get_run_inputs()` (which returns `{}`)
-    preserves the previous behavior exactly. There is no capability probe —
-    the ABC and the protocol both declare the parameter, and
-    `docs/06-api-reference/checkpointers.md` documents it.
-
-  This also **inverts two resume refusals**, deliberately. Resuming a
-  checkpoint whose source run consumed a graph input no later node reproduces
-  used to raise `MissingInputError`, because the value genuinely was not
-  available; it now restores the input and does real work
-  (`test_checkpoint_resume_restores_a_source_run_input`, async and sync). The
-  guard itself is unchanged and still fires for a genuinely absent seed.
-
-- **BREAKING (durable record content): raw exception text no longer enters
-  durable or telemetry surfaces.** Previously `str(exception)` flowed
-  verbatim through `NodeErrorEvent.error` → `RunLog` / checkpoint
-  `StepRecord.error` → `RunResult.to_dict()` → OpenTelemetry
-  `exception.message`, and (capped) into attempt-ledger rows — so a secret
-  embedded in an exception message was persisted and exported. These surfaces
-  now store a privacy-safe projection: the exception type name, a stable
-  diagnostic code such as `[HG_NODE_FAILED]`, and static wording (for
-  example `"ValueError [HG_NODE_FAILED]: Node 'charge' raised ValueError."`).
-  Attempt-ledger rows keep the type name with an empty message. **Local
-  object surfaces are unchanged**: the raised exception, `RunResult.error`,
-  and `FailureEvidence.error` still carry the exact exception object with its
-  full message. Code that parsed raw messages out of durable records must
-  switch to the exact local objects or the new typed
-  `FailureEvidence.diagnostic`.
-
-- **BREAKING (HyperTable): a colliding child identity is refused, not silently
-  merged.** Two mapped items under one parent that produced the same child
-  identity used to share one child row: both child graphs ran and one item's
-  derived values were lost without a word. That write now raises
-  `DuplicateChildIdentityError` (a `ValueError` exported from `hypergraph`,
-  carrying `table`, `identity`, `value` and `parent`) before any child graph
-  runs and before any child row of that parent is written; every child table
-  of the row is checked together. Under `on_error="store"` the row is stored as
-  an `ERROR` row naming the collision and the other rows proceed. An item
-  without the identity field counts as the empty identity, so two such items
-  collide too. A row stored earlier over colliding items becomes an `ERROR`
-  row on the next write that re-runs its fan-out boundary, never `SKIPPED` or
-  `HEALED`. Two fan-outs whose child tables resolve to one name (the name comes
-  from the child identity) are now refused at table analysis with
-  `GraphConfigError` naming both, instead of writing into one table; so is a
-  fan-out whose child table resolves to the root table's own name, which used
-  to write its child rows among the root rows (a phantom row in `rows()`, a
-  `KeyError` from `child()`), and a root or child table that resolves to the
-  recipe journal's reserved name `recipe_journal`, which used to share the
-  journal's table. Derive a child identity from something unique per item, and
-  give each fan-out its own. (#499, #519)
-
-- **`gen_sync` refuses a rename-table name used as a keyword argument** — the sync-template
-  generator rewrites names, not the signatures they bind to, so `f(checkpointer=x)` now
-  exits with a `GenerationError` naming the line instead of silently generating
-  `f(sync_cp=x)` and a confusing `TypeError` at run time. Dev tooling only; no shipped
-  file changed. (#461)
-
-- **`gen_sync` compiles what it writes** — both generator gates now `compile()` the
-  generated template instead of only parsing it, so an `await` left in a plain `def` is
-  caught before the file is written, and the generator refuses f-string replacement fields
-  it cannot read the same way on every supported interpreter. Literal parts of f-strings
-  and the documented `# sync:skip` escape hatch are untouched. Dev tooling only. (#491)
-
-- **The `create_v5_schema` … `create_v9_schema` aliases are gone** — all five were aliases
-  of `create_v10_schema` in the private `hypergraph.checkpointers._migrate`, each naming a
-  schema it did not create. They had no callers; use `create_v11_schema` (named
-  `create_v10_schema` until schema v11). (#486)
-
-- **The routed reconcile is a first-class step kind** — HyperTable's write planner drives a
-  gate-routed slice as explicit state instead of three mutable sets and a forged provenance
-  stamp. Nothing user-visible changed. (#489)
-
-- **A SQLite write path opens a transaction instead of writing one** — the checkpointer's
-  write methods share one transaction context manager per family (sync and async) rather
-  than hand-writing the begin/commit/rollback scaffold fifteen times. Nothing user-visible
-  changed. (#483)
-
-- **`submit()` and `submit_sync()` refuse unknown input fields** — a submission naming a
-  graph input the served graph does not have now raises `ValueError` at accept time, naming
-  the unknown fields and the expected ones, instead of being stored and refused later by
-  the worker. `submit_batch()` items are checked the same way. (#496)
-
-### Added
-
 - **Four read-outs a queue page needs, on `RunReadModel` and `RunQuery`.** Each is
   read from a fact the Run Home already commits, and each costs one statement per page,
   never one per Run:
@@ -1022,6 +808,216 @@
   and `client.rerun()` accepts it. (#496)
 
 ### Changed
+
+- **HyperTable: a child step that recorded no provenance is judged by its
+  inputs.** A child row derived before its graph's own bound values entered
+  provenance holds values but no provenance for the steps that read them, so
+  each later reconcile re-ran those steps. On a child row stamped with today's
+  child recipe, such a step is now kept when its inputs, read back from the
+  row, are today's; the reconciled row records the provenance it was missing.
+  `rederive(column)` stales a column with a marker instead of None, so a column
+  staled on purpose is never taken for an unrecorded one.
+
+- **HyperTable: a re-derived child row keeps what was set on it.** A child row
+  that re-derives because its item's content changed is written from the new
+  item, which knows nothing of the values `ChildTable.set()` wrote after the
+  row's birth, so they were lost. The row now keeps every value it holds
+  outside its sources, outputs and internal columns; one it holds no value for
+  takes the item's.
+
+- **HyperTable: an unchanged child row stays where it is.** A parent write
+  whose fan-out yields a child item with unchanged inputs no longer rewrites
+  that child row at a new write generation: the row is kept as it is, and the
+  cleanup that follows retires only the rows the write superseded and the rows
+  whose items are gone. A store that projects child rows elsewhere (a search
+  index) saw every such rewrite as a change. A row that predates the recipe
+  stamp is still re-stamped. Child rows are read in physical order, so a kept
+  row no longer moves behind the rows written around it.
+
+- **HyperTable: a structured input reads as its plain data in a column's
+  provenance.** A model, a dataclass, a dict, or a list holding one, now enters
+  a column provenance as its JSON-plain data with sorted keys. A node's fresh
+  output is a model; a store that keeps structured cells as their plain data
+  reads the same value back as a dict, and before this the two hashed apart, so
+  a node downstream of a reused structured column re-ran on every reconcile.
+  Scalars hash as before. A column whose node reads a dict-valued input was
+  stamped the old way, so it re-derives once, at its row's next reconcile.
+
+- **Visualization: `visualize()` opens fitted to its frame (#598).** The
+  notebook widget and the standalone HTML page now open on the whole graph at
+  no more than its natural size. They zoom out no further than the size at
+  which node names and output types stay readable: 11 px text, zoom 11/12. A
+  graph too large for that opens on its first steps, at the top, centred
+  horizontally. It no longer opens at zoom 1 on one corner, or with its top
+  node above a standalone page. Toggling inputs, types, separate outputs or
+  simplify in the toolbar fits the graph again, unless you have panned or
+  zoomed since the last fit. **Fit View** fits it and turns that back on.
+  Pinning a step pans to its ghost pills without zooming below that
+  readable size. When they do not all fit, it shows the step and the pills
+  nearest to it.
+
+- **BREAKING (visualization): inputs are hidden by default and revealed on
+  demand; bound inputs are shown, faded and dashed, by default (#595).**
+  `visualize()` now defaults to `show_inputs=False` everywhere
+  (`Graph.visualize`, `hypergraph.viz.visualize`, `HyperTable.visualize`,
+  `extract_debug_data`), so the diagram shows steps only. Hovering a step, or
+  tapping it on a touch screen, draws its inputs as ghost pills beside it:
+  graph inputs as `name : Type`, bound tools faded and dashed, and a value
+  whose arrow `simplify` hides as `raw ← fetch` (tapping a collapsed container
+  opens it, as before). The step's upstream and
+  downstream path stays lit while the rest dims, gate labels included. A click
+  or tap pins the ghosts and pans them on screen; an empty-canvas click,
+  `Escape` or the Show/Hide Inputs toggle clears them. `show_bounded_inputs`
+  now defaults to True, for input boxes and ghosts alike; pass False to leave
+  bound inputs out. Pass `show_inputs=True, show_bounded_inputs=False` for the
+  previous picture. The
+  standalone HTML also lays out at device width on phones, and a tapped
+  toolbar button no longer leaves its tooltip up. The widget HTML grows by
+  about 31.5 KB for the ghost layer, and the payload-size test's per-cell
+  ceiling moved from 800 KB to 864 KB (#599 tracks trimming it).
+
+- **BREAKING (OpenTelemetry): natural names, collapsed nested runs, migrated
+  identity, and a >=1.24 floor.** Span names are now the user-authored graph or
+  node name (unnamed graphs use `graph`); mapped items use `<graph>.item`.
+  Structure moved to `hypergraph.span.role`. `role=node` means ordinary nodes
+  only, `role=graph|map` includes collapsed GraphNodes, and presence of
+  `hypergraph.node_name` selects all node executions. A GraphNode and its first
+  child run now share one physical span at every nesting depth; outer identity
+  remains at the existing keys and nested run identity/duration/outcome moves
+  to `hypergraph.nested.*`. Eventless delegation and checkpoint-restored
+  children have no run to collapse and remain `role=node`. Collapsed lineage
+  links are added post-creation, and the final collapsed role and nested/map/
+  lineage attributes are likewise known only after creation; none can affect
+  head sampling. This requires OTel API/SDK/HTTP exporter >=1.24. Although the
+  upstream changelog attributes `Span.add_link` to 1.23.0, the published 1.23.0
+  API and SDK artifacts do not contain it; 1.24.0 is the first released version
+  that implements it. Success remains `UNSET` by default;
+  `set_success_status=True` opts into `OK` only for genuine completion.
+  `enrich_openinference=True` opts into `CHAIN` plus Hypergraph's documented
+  logical-name containment interpretation of `graph.node.*`; it is not an
+  OpenInference portability guarantee. Both flags default to `False`, all
+  spans stay `INTERNAL`, and Hypergraph attributes override extra attributes.
+
+- **BREAKING (Durable Host API): new work is graph-first, and Batch
+  submission speaks runner-map vocabulary.** `host.submit()`,
+  `host.submit_batch()`, and `host.fork(into=...)` now take the served
+  `Graph` object instead of a Definition-name string; the Host resolves it by
+  the graph's own pinned identity (name **and** `structural_hash`), so the
+  code you hold a reference to is the code that runs. An unserved or
+  structurally drifted graph raises the new `UnservedGraphError` at the call
+  site instead of being accepted and parked; a bare string raises
+  `TypeError`. `submit_batch()` replaces its mapping-of-item-key-to-inputs
+  `items=` parameter with `values` plus `map_over` / `map_mode` / `identity` —
+  the same input-expansion vocabulary as `runner.map()`, frozen into the same
+  immutable manifest. `identity` names one expanded input whose JSON-safe
+  scalar value is the logical item key; missing, empty, non-scalar, or
+  duplicate keys raise the new `ItemKeyError` before anything is written.
+  Runner map's `max_concurrency` and `error_handling` are deliberately not
+  carried over: durable concurrency is Host admission and durable failure
+  policy is `BatchTolerance`. There is no `host.map()` — it would promise an
+  immediate `MapResult` where a durable Batch returns a receipt.
+
+- **BREAKING (checkpointers): a checkpointed run now stores its graph inputs,
+  so those inputs must be storable.** Step records fold node *outputs*, which
+  left the values a run started from unrecorded — a node placed after an
+  interrupt that consumed a raw graph input could never be satisfied on
+  resume. `create_run()` / `create_run_sync()` therefore take a new
+  `inputs=` keyword and `SqliteCheckpointer` persists it to `runs.inputs_data`
+  first-write-wins (a resume carries only the answer port and must not clobber
+  the originals). Three consequences:
+
+  - **A graph input the serializer cannot encode now fails the run at start.**
+    Previously only node outputs went through the serializer, so a live client
+    or connection handle passed as a graph input ran fine; it now raises
+    `TypeError` naming the run and the offending input. Pass a storable
+    stand-in and build the object inside a node, or configure a serializer
+    that accepts it (`SqliteCheckpointer(..., serializer=JsonSerializer(lossy=True))`).
+  - **`Checkpoint.values` gained the run's own inputs**, layered *underneath*
+    the folded step values (a node output shadowing an input name still wins).
+    Code that treated `Checkpoint.values` as "node outputs only" now sees more
+    keys.
+  - **`create_run` / `create_run_sync` gained a parameter.** Third-party
+    checkpointers that do not accept `inputs=` must add it; ignoring the
+    argument and keeping the inherited `get_run_inputs()` (which returns `{}`)
+    preserves the previous behavior exactly. There is no capability probe —
+    the ABC and the protocol both declare the parameter, and
+    `docs/06-api-reference/checkpointers.md` documents it.
+
+  This also **inverts two resume refusals**, deliberately. Resuming a
+  checkpoint whose source run consumed a graph input no later node reproduces
+  used to raise `MissingInputError`, because the value genuinely was not
+  available; it now restores the input and does real work
+  (`test_checkpoint_resume_restores_a_source_run_input`, async and sync). The
+  guard itself is unchanged and still fires for a genuinely absent seed.
+
+- **BREAKING (durable record content): raw exception text no longer enters
+  durable or telemetry surfaces.** Previously `str(exception)` flowed
+  verbatim through `NodeErrorEvent.error` → `RunLog` / checkpoint
+  `StepRecord.error` → `RunResult.to_dict()` → OpenTelemetry
+  `exception.message`, and (capped) into attempt-ledger rows — so a secret
+  embedded in an exception message was persisted and exported. These surfaces
+  now store a privacy-safe projection: the exception type name, a stable
+  diagnostic code such as `[HG_NODE_FAILED]`, and static wording (for
+  example `"ValueError [HG_NODE_FAILED]: Node 'charge' raised ValueError."`).
+  Attempt-ledger rows keep the type name with an empty message. **Local
+  object surfaces are unchanged**: the raised exception, `RunResult.error`,
+  and `FailureEvidence.error` still carry the exact exception object with its
+  full message. Code that parsed raw messages out of durable records must
+  switch to the exact local objects or the new typed
+  `FailureEvidence.diagnostic`.
+
+- **BREAKING (HyperTable): a colliding child identity is refused, not silently
+  merged.** Two mapped items under one parent that produced the same child
+  identity used to share one child row: both child graphs ran and one item's
+  derived values were lost without a word. That write now raises
+  `DuplicateChildIdentityError` (a `ValueError` exported from `hypergraph`,
+  carrying `table`, `identity`, `value` and `parent`) before any child graph
+  runs and before any child row of that parent is written; every child table
+  of the row is checked together. Under `on_error="store"` the row is stored as
+  an `ERROR` row naming the collision and the other rows proceed. An item
+  without the identity field counts as the empty identity, so two such items
+  collide too. A row stored earlier over colliding items becomes an `ERROR`
+  row on the next write that re-runs its fan-out boundary, never `SKIPPED` or
+  `HEALED`. Two fan-outs whose child tables resolve to one name (the name comes
+  from the child identity) are now refused at table analysis with
+  `GraphConfigError` naming both, instead of writing into one table; so is a
+  fan-out whose child table resolves to the root table's own name, which used
+  to write its child rows among the root rows (a phantom row in `rows()`, a
+  `KeyError` from `child()`), and a root or child table that resolves to the
+  recipe journal's reserved name `recipe_journal`, which used to share the
+  journal's table. Derive a child identity from something unique per item, and
+  give each fan-out its own. (#499, #519)
+
+- **`gen_sync` refuses a rename-table name used as a keyword argument** — the sync-template
+  generator rewrites names, not the signatures they bind to, so `f(checkpointer=x)` now
+  exits with a `GenerationError` naming the line instead of silently generating
+  `f(sync_cp=x)` and a confusing `TypeError` at run time. Dev tooling only; no shipped
+  file changed. (#461)
+
+- **`gen_sync` compiles what it writes** — both generator gates now `compile()` the
+  generated template instead of only parsing it, so an `await` left in a plain `def` is
+  caught before the file is written, and the generator refuses f-string replacement fields
+  it cannot read the same way on every supported interpreter. Literal parts of f-strings
+  and the documented `# sync:skip` escape hatch are untouched. Dev tooling only. (#491)
+
+- **The `create_v5_schema` … `create_v9_schema` aliases are gone** — all five were aliases
+  of `create_v10_schema` in the private `hypergraph.checkpointers._migrate`, each naming a
+  schema it did not create. They had no callers; use `create_v11_schema` (named
+  `create_v10_schema` until schema v11). (#486)
+
+- **The routed reconcile is a first-class step kind** — HyperTable's write planner drives a
+  gate-routed slice as explicit state instead of three mutable sets and a forged provenance
+  stamp. Nothing user-visible changed. (#489)
+
+- **A SQLite write path opens a transaction instead of writing one** — the checkpointer's
+  write methods share one transaction context manager per family (sync and async) rather
+  than hand-writing the begin/commit/rollback scaffold fifteen times. Nothing user-visible
+  changed. (#483)
+
+- **`submit()` and `submit_sync()` refuse unknown input fields** — a submission naming a
+  graph input the served graph does not have now raises `ValueError` at accept time, naming
+  the unknown fields and the expected ones, instead of being stored and refused later by
+  the worker. `submit_batch()` items are checked the same way. (#496)
 
 - **`MapResult.failed` now mirrors the aggregate status (alpha breaking
   change)** — `batch.failed` is True only when `status == RunStatus.FAILED`
