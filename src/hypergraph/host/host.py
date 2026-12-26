@@ -48,7 +48,7 @@ from hypergraph.host._batch_store import BatchAcceptance, DefinitionPin
 from hypergraph.host._bus import _BusEventProcessor, _PreviewBus, _register_bus
 from hypergraph.host.batch import BatchTolerance, MapMode, _validate_item_fields, expand_batch_items, freeze_batch_items
 from hypergraph.host.client import RunHomeClient
-from hypergraph.host.definition import DefinitionId, definition_struct_hash, narrowing_description
+from hypergraph.host.definition import DefinitionId, definition_struct_hash, narrowing_description, refuse_other_binds
 from hypergraph.host.errors import (
     BuilderIdentityError,
     ForkCompatibilityError,
@@ -274,6 +274,7 @@ class Host:
         # build once, and a builder whose arguments differ builds again.
         self._builders: dict[str, GraphBuilder] = dict(builders or {})
         self._builder_definitions: dict[tuple[str, str], _Definition] = {}
+        self._built_from: dict[str, _BuilderAddress] = {}
         # Deployment-wide processors: every durable Run this worker executes
         # gets them, whichever Definition it belongs to and whichever runner
         # that Definition carries.
@@ -387,10 +388,11 @@ class Host:
     def add_definition(self, graph: Graph) -> None:
         """Add one Definition without restarting this Host's worker.
 
-        Re-adding the same Definition identity is a no-op. A served name
-        cannot be replaced with a different structural identity; replacement
-        remains an explicit worker restart so in-flight work never changes
-        code underneath its pinned Definition.
+        Re-adding the same setup is a no-op, a rebuild over fresh live parts
+        included. A served name cannot be replaced with a different structural
+        identity or other bound values; replacement remains an explicit worker
+        restart so in-flight work never changes code underneath its pinned
+        Definition.
 
         Args:
             graph: A named graph with a runner bound via ``with_runner()``.
@@ -403,6 +405,7 @@ class Host:
         existing = self._definitions.get(definition.name)
         if existing is not None:
             if existing.struct_hash == definition.struct_hash:
+                refuse_other_binds(existing.graph, graph, names={*existing.graph.inputs.bound, *graph.inputs.bound})
                 return
             raise ValueError(
                 f"Definition {definition.name!r} is already served with structural hash {existing.struct_hash!r}; "
@@ -922,7 +925,9 @@ class Host:
         The pinned hash is the Definition's, not the Graph's: it folds in a
         ``select()`` / ``with_entrypoint()`` narrowing, because the worker
         executes the SERVED graph object and a narrowing this host never saw
-        would otherwise be discarded in silence (#408).
+        would otherwise be discarded in silence (#408). Bound values are not
+        pinned, so a graph binding other values than the served one is refused
+        too; one that leaves them unbound takes the served values.
 
         A ``builder`` address widens where the Definition may COME from,
         never what it has to be: a graph this host does not serve is built
@@ -944,6 +949,7 @@ class Host:
         struct_hash = definition_struct_hash(graph)
         definition = self._definitions.get(graph.name or "")
         if definition is not None and definition.struct_hash == struct_hash:
+            refuse_other_binds(definition.graph, graph, names=graph.inputs.bound)
             return definition
         if builder is not None and builder.key in self._builders:
             built = self._build_definition(builder)
@@ -979,13 +985,11 @@ class Host:
         if cached is not None:
             return cached
         graph = self._builders[builder.key](json.loads(builder.args_json))
-        definition = _definition_from(graph, home=self._home, deployment_version=self._deployment_version, taken=())
-        served = self._definitions.get(definition.name)
-        if served is None or served.struct_hash != definition.struct_hash:
-            self.add_definition(graph)
-            definition = self._definitions[definition.name]
-        else:
-            definition = served
+        known = set(self._definitions)
+        self.add_definition(graph)
+        definition = self._definitions[graph.name or ""]
+        if definition.name not in known:
+            self._built_from[definition.name] = builder
         self._builder_definitions[memo] = definition
         return definition
 
@@ -1326,7 +1330,9 @@ class Host:
         the identity is one this host declared — exactly, or through an
         ``accepts=`` migration declaration — so the named Definition is by
         construction the one entitled to execute it (``_validate_accepts``
-        pins that equivalence at ``serve()`` time).
+        pins that equivalence at ``serve()`` time). A Definition that one
+        builder address built does not answer for another address: that row
+        builds its own, and is refused when the two setups share a name.
 
         A row claimed by BUILDER KEY carries an identity this host never
         declared, so a name lookup could hand it a same-named Definition
@@ -1344,14 +1350,13 @@ class Host:
         registry truth.
         """
         pinned = DefinitionId(row["definition_name"], row["def_version"], row["def_struct_hash"])
-        if pinned in self._served_identities:
-            served = self._definitions.get(pinned.name)
-            if served is not None:
-                return served
+        served = self._definitions.get(pinned.name) if pinned in self._served_identities else None
         builder_key = row["builder_key"]
         if builder_key is None or builder_key not in self._builders:
-            return None
+            return served
         address = _BuilderAddress(builder_key, row["builder_args_json"] or "{}")
+        if served is not None and self._built_from.get(pinned.name, address) == address:
+            return served
         try:
             built = self._build_definition(address)
         except Exception as error:
@@ -1363,7 +1368,7 @@ class Host:
                 detail={"error": type(error).__name__},
             )
             return None
-        if built.definition_id != pinned:
+        if built is not served and built.definition_id != pinned:
             await self._home._dead_letter(
                 row["workflow_id"],
                 DEAD_LETTER_BUILDER_IDENTITY_MISMATCH,
