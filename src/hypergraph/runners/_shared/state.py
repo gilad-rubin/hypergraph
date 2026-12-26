@@ -186,6 +186,11 @@ class GraphState:
             Runtime-only: checkpoint restores start fresh (False).
         stop_info: Optional metadata passed to ``runner.stop(info=...)``.
             Runtime-only: checkpoint restores start fresh (None).
+        pending_answers: The answers this resume brought to the questions its
+            checkpoint is paused at, until a question takes them, each with
+            the version it holds once taken.
+        node_answers: The outputs of each node's latest pass that were
+            answers. Runtime-only: a restored step has none.
     """
 
     values: dict[str, Any] = field(default_factory=dict)
@@ -201,6 +206,8 @@ class GraphState:
     # diverge from the loop's precomputed candidate). Runtime-only: checkpoint
     # restores start fresh.
     graphnode_child_run_ids: dict[str, str] = field(default_factory=dict)
+    pending_answers: dict[str, int] = field(default_factory=dict)
+    node_answers: dict[str, frozenset[str]] = field(default_factory=dict)
 
     def update_value(self, name: str, value: Any) -> None:
         """Update a value and increment its version if value changed.
@@ -236,6 +243,12 @@ class GraphState:
             if changed:
                 self.versions[name] = self.versions.get(name, 0) + 1
 
+    def record_answer(self, name: str, value: Any) -> None:
+        """Set an interrupt's answer: one answer is one new version, also when it equals the value already held."""
+        version = self.get_version(name)
+        self.values[name] = value
+        self.versions[name] = max(version, self.pending_answers.get(name, version + 1))
+
     def get_version(self, name: str) -> int:
         """Get current version of a value (0 if not set)."""
         return self.versions.get(name, 0)
@@ -266,4 +279,6 @@ class GraphState:
             stopped=self.stopped,
             stop_info=self.stop_info,
             graphnode_child_run_ids=dict(self.graphnode_child_run_ids),
+            pending_answers=dict(self.pending_answers),
+            node_answers=dict(self.node_answers),
         )

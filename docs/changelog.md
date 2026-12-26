@@ -434,6 +434,12 @@ was recreated, so they are not links.
 
 ### Fixed
 
+- **A loop takes an answer that repeats.** An interrupt's answer equal to the one before it was treated as no change, so
+  the loop's next node did not run and the run completed early: `["again", "again", "again"]` ended after two rounds. In a
+  checkpointed loop that asks one question, at the root or in a nested graph, an answer that repeats now moves the loop
+  on. An outer loop around a nested graph that asks a question also takes the answer of its second and later rounds, where
+  it used to ask again.
+
 - **A graph can hold the list its map spreads.** `runner.map(graph.bind(question=[...]), map_over="question")` failed with
   `KeyError`, and so did a `GraphNode` mapped over a list its own graph binds. Every runner now spreads the bound list,
   and a list passed to the call overrides it; `map_iter` warns of an override once, not once per item. On `DaftRunner`, a

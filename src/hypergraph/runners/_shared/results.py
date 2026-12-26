@@ -162,6 +162,7 @@ class RunResult:
     checkpoint_errors: tuple[str, ...] = ()
     restored: bool = False
     node_failures: tuple[FailureEvidence, ...] = ()
+    _answered_outputs: frozenset[str] = field(default=frozenset(), repr=False, compare=False)
     _inspection: RunInspection | None = field(default=None, repr=False, compare=False)
 
     @property
@@ -304,6 +305,7 @@ def build_terminal_run_result(
     log: RunLog,
     checkpoint_errors: Sequence[str] = (),
     inspection: RunInspection | None = None,
+    answered: frozenset[str] = frozenset(),
 ) -> RunResult:
     """Build a completed or stopped result with durability evidence."""
     errors = tuple(checkpoint_errors)
@@ -316,6 +318,7 @@ def build_terminal_run_result(
         checkpoint_ok=not errors,
         checkpoint_errors=errors,
         _inspection=inspection,
+        _answered_outputs=answered,
     )
 
 
