@@ -299,7 +299,7 @@ class AsyncGraphNodeExecutor:
         result = await run_call if inspect.isawaitable(run_call) else run_call
         if ctx.on_inner_log and result.log is not None:
             ctx.on_inner_log(result.log)
-        state.graphnode_answers[node.name] = frozenset(node.map_output_name_from_original(name) for name in result._answered_outputs)
+        state.node_answers[node.name] = frozenset(node.map_output_name_from_original(name) for name in result._answered_outputs)
         return self._handle_nested_result(node, result)
 
     def _handle_nested_result(self, node: GraphNode, result: RunResult) -> dict[str, Any]:

@@ -186,10 +186,11 @@ class GraphState:
             Runtime-only: checkpoint restores start fresh (False).
         stop_info: Optional metadata passed to ``runner.stop(info=...)``.
             Runtime-only: checkpoint restores start fresh (None).
-        pending_answers: The answers this resume brought that no interrupt has
-            taken yet, each with the version it holds once taken.
-        graphnode_answers: The outputs each GraphNode's latest child run
-            reported as answers. Runtime-only: a restored step has none.
+        pending_answers: The answers this resume brought to the questions its
+            checkpoint is paused at, until a question takes them, each with
+            the version it holds once taken.
+        node_answers: The outputs of each node's latest pass that were
+            answers. Runtime-only: a restored step has none.
     """
 
     values: dict[str, Any] = field(default_factory=dict)
@@ -206,7 +207,7 @@ class GraphState:
     # restores start fresh.
     graphnode_child_run_ids: dict[str, str] = field(default_factory=dict)
     pending_answers: dict[str, int] = field(default_factory=dict)
-    graphnode_answers: dict[str, frozenset[str]] = field(default_factory=dict)
+    node_answers: dict[str, frozenset[str]] = field(default_factory=dict)
 
     def update_value(self, name: str, value: Any) -> None:
         """Update a value and increment its version if value changed.
@@ -279,5 +280,5 @@ class GraphState:
             stop_info=self.stop_info,
             graphnode_child_run_ids=dict(self.graphnode_child_run_ids),
             pending_answers=dict(self.pending_answers),
-            graphnode_answers=dict(self.graphnode_answers),
+            node_answers=dict(self.node_answers),
         )

@@ -343,7 +343,7 @@ def initialize_state_with_checkpoint(
             state.routing_decisions[node.name] = _END if routed == "END" else routed
 
     type_map = _build_output_type_map(graph)
-    answer_names = _collect_interrupt_resume_keys(graph)
+    answer_names = _waiting_answers(graph, steps)
     for name in list(runtime_values):
         hint = type_map.get(name)
         if hint is not None:
@@ -377,6 +377,16 @@ def is_interrupt_resume_payload(
     allowed_outputs = _collect_interrupt_resume_keys(graph)
 
     return bool(allowed_outputs) and set(values).issubset(allowed_outputs)
+
+
+def _waiting_answers(graph: Graph, steps: list[StepRecord]) -> set[str]:
+    """The answers the checkpoint is paused for: those of each node whose latest step, failed ones aside, is a pause."""
+    latest_status: dict[str, StepStatus] = {}
+    for step in sorted(steps, key=lambda step: (step.superstep, step.index)):
+        if step.status in (StepStatus.PAUSED, StepStatus.COMPLETED):
+            latest_status[step.node_name] = step.status
+    paused_nodes = tuple(node for node in graph.iter_nodes() if latest_status.get(node.name) == StepStatus.PAUSED)
+    return _collect_interrupt_resume_keys_from_nodes(paused_nodes)
 
 
 def _collect_interrupt_resume_keys(
@@ -451,17 +461,34 @@ def graphnode_resume_values(node: GraphNode, state: GraphState) -> dict[str, Any
 def interrupt_answers(node: HyperNode, state: GraphState) -> frozenset[str]:
     """The outputs of ``node`` that an interrupt answered, in the node itself or in the graph it wraps.
 
-    A GraphNode's child run reports its own. A restored step kept no report, so
-    every output an interrupt inside can answer counts.
+    ``take_answers`` records them when the node runs. A restored step has no
+    record, so every output an interrupt inside can answer counts.
     """
     from hypergraph.nodes.graph_node import GraphNode
 
+    if isinstance(node, GraphNode) and node.map_config is not None:
+        return frozenset()
+    if node.name in state.node_answers:
+        return state.node_answers[node.name]
+    return frozenset(_collect_interrupt_resume_keys_from_nodes((node,)))
+
+
+def take_answers(node: HyperNode, state: GraphState) -> frozenset[str]:
+    """Record and return the answers this pass of ``node`` took.
+
+    Those are the pending answers to its questions and, for a GraphNode, the
+    answers its child run reported.
+    """
+    from hypergraph.nodes.graph_node import GraphNode
+
+    reported: frozenset[str] = frozenset()
     if isinstance(node, GraphNode):
         if node.map_config is not None:
             return frozenset()
-        if node.name in state.graphnode_answers:
-            return state.graphnode_answers[node.name]
-    return frozenset(_collect_interrupt_resume_keys_from_nodes((node,)))
+        reported = state.node_answers.get(node.name, frozenset())
+    taken = reported | (_collect_interrupt_resume_keys_from_nodes((node,)) & state.pending_answers.keys())
+    state.node_answers[node.name] = taken
+    return taken
 
 
 def discard_pending_answers(node: HyperNode, state: GraphState) -> None:

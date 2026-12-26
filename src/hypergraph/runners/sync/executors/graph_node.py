@@ -206,5 +206,5 @@ class SyncGraphNodeExecutor:
         result = runner.run(child_graph, inner_inputs, **run_kwargs)
         if ctx.on_inner_log and result.log is not None:
             ctx.on_inner_log(result.log)
-        state.graphnode_answers[node.name] = frozenset(node.map_output_name_from_original(name) for name in result._answered_outputs)
+        state.node_answers[node.name] = frozenset(node.map_output_name_from_original(name) for name in result._answered_outputs)
         return node.map_outputs_from_original(result.values)

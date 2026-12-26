@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 from hypergraph.nodes.base import HyperNode
 from hypergraph.runners._shared.scheduling import ExecutionComponent, compute_startup_predecessors
 from hypergraph.runners._shared.state import GraphState, NodeExecution
-from hypergraph.runners._shared.state_restore import discard_pending_answers, interrupt_answers
+from hypergraph.runners._shared.state_restore import discard_pending_answers, take_answers
 from hypergraph.runners._shared.value_resolution import (
     address_for_node_input,
     graphnode_has_resume_values,
@@ -475,7 +475,7 @@ def apply_node_result(
     cached: bool,
 ) -> None:
     """Apply node execution results to state in place."""
-    answered = frozenset() if cached else interrupt_answers(node, state)
+    answered = frozenset() if cached else take_answers(node, state)
     for name, value in outputs.items():
         if name in answered:
             state.record_answer(name, value)
