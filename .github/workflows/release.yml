@@ -16,18 +16,8 @@ permissions:
 jobs:
   build:
     name: Build distributions
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - name: Validate production release tag
-        if: github.event_name == 'release'
-        env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: |
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+.*$ ]]; then
-            echo "Release tag must match vX.Y.Z or a prerelease suffix, got: $RELEASE_TAG" >&2
-            exit 1
-          fi
-
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v7
         with:
@@ -35,10 +25,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build wheel and source distribution
-        run: uv build
-      - name: Verify distribution contents
-        run: uv run python scripts/verify_distribution.py dist/*.whl dist/*.tar.gz
+      - name: Release tag matches the version in pyproject.toml
+        if: github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          VERSION="$(uv version --short)"
+          if [[ "$RELEASE_TAG" != "v$VERSION" ]]; then
+            echo "::error::Release tag is $RELEASE_TAG, but pyproject.toml has version $VERSION: expected tag v$VERSION" >&2
+            exit 1
+          fi
+      - name: Build, verify and smoke-test the distributions
+        run: scripts/ci.sh wheel
       - name: Store distributions
         uses: actions/upload-artifact@v4
         with:
@@ -49,10 +47,10 @@ jobs:
     name: Publish to PyPI
     if: github.event_name == 'release'
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     environment:
       name: pypi
-      url: https://pypi.org/p/hypergraph-ai
+      url: https://pypi.org/p/hypergraph-py
     permissions:
       id-token: write
     steps:
@@ -68,10 +66,10 @@ jobs:
     name: Publish to TestPyPI
     if: github.event_name == 'workflow_dispatch' && inputs.publish_testpypi == true
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     environment:
       name: testpypi
-      url: https://test.pypi.org/p/hypergraph-ai
+      url: https://test.pypi.org/p/hypergraph-py
     permissions:
       id-token: write
     steps:
