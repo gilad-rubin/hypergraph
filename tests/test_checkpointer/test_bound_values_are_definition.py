@@ -86,5 +86,5 @@ async def test_a_different_value_for_a_bound_name_is_still_an_input(checkpointer
     """Only the graph's own object is its definition: a value handed in over a bind is an override, and is stored
     as an input like any other (so an unstorable one still refuses, by name)."""
     case = Graph([answer], name="case").bind(live=Live())
-    with pytest.raises(TypeError, match="live"):
+    with pytest.warns(UserWarning, match="overrides bound value for 'live'"), pytest.raises(TypeError, match="live"):
         await AsyncRunner(checkpointer=checkpointer).run(case, {"query": "a", "live": Live()}, workflow_id="override")
