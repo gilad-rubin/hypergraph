@@ -58,6 +58,7 @@ from hypergraph.materialization._schema import (
     TableSpec,
     input_names,
     is_internal_column,
+    refuse_computed_columns,
 )
 from hypergraph.materialization._types import (
     ChangeReason,
@@ -1340,6 +1341,7 @@ class WritePlanner:
                 f"Fields: {', '.join(blocked)}\n\n"
                 "How to fix: update annotation metadata only; converge content changes with update()."
             )
+        refuse_computed_columns("HyperTable.set()", self._spec, fields)
         rows = dedup_rows(self._commit.read_rows(self._spec.name, where), self._identity)
         if not rows:
             return 0

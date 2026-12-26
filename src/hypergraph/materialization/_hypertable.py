@@ -34,6 +34,7 @@ from hypergraph.materialization._schema import (
     dead_bound_names,
     is_internal_column,
     python_type_to_arrow,
+    refuse_computed_columns,
 )
 from hypergraph.materialization._types import (
     ErroredRow,
@@ -216,8 +217,8 @@ class ChildTable:
     def set(self, where: Any, **fields: Any) -> int:
         # A bound name the spec declares no column for would otherwise evolve a
         # brand-new physical column nothing can read back as data. A name the
-        # spec DOES declare keeps its ordinary behavior (the content-key refusal
-        # below, or a plain derived-column overwrite).
+        # spec DOES declare meets the content-key and computed-column refusals
+        # below instead.
         bound = sorted(self._dead_bound & set(fields))
         if bound:
             raise ValueError(
@@ -233,6 +234,7 @@ class ChildTable:
                 f"Fields: {', '.join(blocked)}\n\n"
                 "How to fix: update annotation metadata only; converge content changes through the parent graph."
             )
+        refuse_computed_columns("ChildTable.set()", self._spec, fields)
         rows = self._matching_rows(where)
         if not rows:
             return 0
@@ -1050,8 +1052,12 @@ class HyperTable:
         return receipt.receipts[0] if single else receipt
 
     def update(self, identity_value: str, **changes: Any) -> RowReceipt | Awaitable[RowReceipt]:
-        """Update a row. Re-derives downstream if source columns changed."""
+        """Update a row's sources, answers or metadata; a changed source re-derives what depends on it.
+
+        A column a node computes is refused with ``ValueError``.
+        """
         self._ensure_analyzed()
+        refuse_computed_columns("HyperTable.update()", self._spec, changes)
         operation = self._write_planner.update(identity_value, changes)
         if self._is_async_runner():
             return self._drive_async(operation)
