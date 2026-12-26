@@ -593,7 +593,7 @@ class Provenance:
                 [node for name, node in source.nodes.items() if name in selected],
                 name=f"{table_name}__{gate.name}",
             ),
-            self.components,
+            {**self.components, **source._bound},
         )
         self._routed_graphs[cache_key] = graph
         return graph
