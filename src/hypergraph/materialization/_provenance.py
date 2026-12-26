@@ -15,6 +15,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from hypergraph import Graph
+from hypergraph._utils import component_settings_payload
 from hypergraph.materialization._commit import distinct_child_identities
 from hypergraph.materialization._fingerprint import (
     _component_config_hashes,
@@ -479,9 +480,9 @@ class Provenance:
 
     @staticmethod
     def component_payload(component: Any) -> tuple[str | None, str]:
-        config = getattr(component, "__component_config__", None) or (component._config() if hasattr(component, "_config") else None)
-        if config is not None:
-            return str(config), KIND_COMPONENT_CONFIG
+        settings = component_settings_payload(component)
+        if settings is not None:
+            return settings, KIND_COMPONENT_CONFIG
         plain = _plain_value_payload(component)
         if plain is not None:
             return plain, KIND_BOUND_VALUE

@@ -18,7 +18,7 @@ from hypergraph.materialization._commit import (
 from hypergraph.materialization._commit import (
     dedup_rows as _dedup_rows,
 )
-from hypergraph.materialization._fingerprint import compute_node_definition_hash
+from hypergraph.materialization._fingerprint import compute_node_definition_hash, warn_on_unreported_settings
 from hypergraph.materialization._hypertable_viz import render_hypertable
 from hypergraph.materialization._indexes import IndexPolicy
 from hypergraph.materialization._provenance import Provenance
@@ -346,6 +346,7 @@ class HyperTable:
         self._indexes_obj: IndexPolicy | None = None
         self._write_planner_obj: WritePlanner | None = None
         self._branches_obj: Any | None = None
+        warn_on_unreported_settings(graph, stacklevel=3)
 
     def _ensure_analyzed(self):
         if self._analyzed:
@@ -940,7 +941,9 @@ class HyperTable:
             from hypergraph.materialization._branches import BranchPolicy
 
             self._branches_obj = BranchPolicy(self)
-        return self._branches_obj.attach(name, graph, outputs)
+        branch = self._branches_obj.attach(name, graph, outputs)
+        warn_on_unreported_settings(graph, stacklevel=2)
+        return branch
 
     # --- Named indexes (persisted query specs) ---
     #

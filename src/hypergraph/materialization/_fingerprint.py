@@ -19,10 +19,11 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
-from collections.abc import Collection, Iterable
+import warnings
+from collections.abc import Collection, Iterable, Iterator
 from typing import Any
 
-from hypergraph._utils import hash_definition
+from hypergraph._utils import component_settings_payload, hash_definition, is_function
 from hypergraph.materialization._schema import node_func
 
 
@@ -106,9 +107,9 @@ def nested_bound_payloads(node: Any, shadowed: Collection[str] = ()) -> list[str
     like a root binding, and the run path already honors them — so identity has
     to see them too.
 
-    Payload rules are the root's rules, unchanged at every depth: a
-    ``__component_config__`` first, then a stable plain value, and an object
-    with neither stays excluded (never a repr hash). Inner nodes are
+    Payload rules are the root's rules, unchanged at every depth: the settings a
+    component reports first, then a stable plain value, and an object with
+    neither stays excluded (never a repr hash). Inner nodes are
     name-qualified so two sibling subgraphs cannot swap values unnoticed.
     Returns ``[]`` for every node that wraps no graph.
 
@@ -211,21 +212,47 @@ def _plain_value_payload(value: Any) -> str | None:
     return None
 
 
+def _bound_values(graph: Any, shadowed: Collection[str] = ()) -> Iterator[tuple[str, Any]]:
+    """Every value bound in ``graph`` or a graph nested in it, outermost bind first."""
+    if graph is None or not hasattr(graph, "iter_nodes"):
+        return
+    own = getattr(graph, "_bound", None) or {}
+    yield from ((name, value) for name, value in own.items() if name not in shadowed)
+    for inner in graph.iter_nodes():
+        yield from _bound_values(getattr(inner, "graph", None), {*shadowed, *own})
+
+
+def warn_on_unreported_settings(graph: Any, *, stacklevel: int) -> None:
+    """Warn for each bound component this graph's recipe fingerprint cannot see."""
+    for name, value in _bound_values(graph):
+        if is_function(value) or component_settings_payload(value) is not None or _plain_value_payload(value) is not None:
+            continue
+        kind = type(value).__name__
+        warnings.warn(
+            f"Bound component {name!r} ({kind}) does not report its settings, so the table cannot tell when they change: "
+            f"rows derived with the old settings will read as up to date.\n\n"
+            f"How to fix: define cache_key() on {kind}, returning the settings that shape its output. "
+            f"For a list or dict of components, bind one object that holds them and defines cache_key().",
+            UserWarning,
+            stacklevel=stacklevel + 1,
+        )
+
+
 def _component_config_hashes(components: dict[str, Any], valid_inputs: set[str] | None = None) -> dict[str, str]:
     hashes: dict[str, str] = {}
     for name, comp in components.items():
         if valid_inputs is not None and name not in valid_inputs:
             continue
-        config = getattr(comp, "__component_config__", None) or (comp._config() if hasattr(comp, "_config") else None)
-        if config is not None:
-            hashes[name] = str(config)
+        settings = component_settings_payload(comp)
+        if settings is not None:
+            hashes[name] = settings
             continue
         # A bound non-component plain value (a scalar such as segment_semantics,
         # or a plain list/dict of scalars) parameterizes derivation the same way
         # a component config does — it is recipe by definition. Fold its value
         # in so changing it stales exactly the columns whose nodes consume it.
-        # Objects without a config and without a stable value payload stay
-        # excluded, as before.
+        # An object with no identity hook and no stable value payload stays
+        # excluded; as_table() and attach() warn about it.
         plain = _plain_value_payload(comp)
         if plain is not None:
             hashes[name] = plain

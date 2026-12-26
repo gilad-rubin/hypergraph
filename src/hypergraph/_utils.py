@@ -238,6 +238,29 @@ def _instance_fingerprint(instance: Any) -> str | None:
     )
 
 
+def is_function(value: Any) -> bool:
+    """Whether a value is code to call (a function, method, class or partial) rather than a component."""
+    return inspect.isroutine(value) or isinstance(value, (type, functools.partial))
+
+
+def component_settings_payload(component: Any) -> str | None:
+    """The settings a component reports about itself, or None when it has no identity hook."""
+    config = getattr(component, "__component_config__", None) or (component._config() if hasattr(component, "_config") else None)
+    if config is not None:
+        return str(config)
+    if is_function(component) or not _takes_no_arguments(getattr(component, "cache_key", None)):
+        return None
+    return _instance_fingerprint(component)
+
+
+def _takes_no_arguments(hook: Any) -> bool:
+    try:
+        inspect.signature(hook).bind()
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 def _canonicalize(value: Any, *, active: set[int]) -> Any:
     """Convert supported state to type-preserving canonical JSON values."""
     value_type = type(value)
