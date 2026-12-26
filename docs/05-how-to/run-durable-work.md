@@ -125,7 +125,7 @@ for step in timings.nodes:
     print(step.node_name, step.executions, step.total_seconds)
 ```
 
-`run_ids` names the runs to add up. Leave it out for the newest 200 runs, or narrow with `definition=` or `batch=`. See [What did the work cost?](../06-api-reference/host.md#what-did-the-work-cost).
+`run_ids` names the runs to add up; the default `limit` of 200 still applies, so raise it if you pass more ids. Leave it out for the newest 200 runs, or narrow with `definition=` or `batch=`. See [What did the work cost?](../06-api-reference/host.md#what-did-the-work-cost).
 
 ## Limit how much runs at once
 
