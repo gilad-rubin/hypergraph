@@ -387,6 +387,8 @@ port. When the cycle reaches `ask_user` again after consuming that value, the
 handler runs and produces the next question. Every answer moves the cycle on,
 including one equal to the answer before it.
 
+In a loop, a question that takes no inputs can be asked again after a resume, and the answer you just gave to a later question can be lost.
+
 ## Nested graphs and renaming
 
 Nested pauses prefix `node_name` and project `response_key` to the outer graph's

@@ -73,26 +73,26 @@ from hypergraph import Graph, node, SyncRunner
 
 @node(output_name="embedding")
 def embed(text: str) -> list[float]:
-    return model.embed(text)
+    # Your embedding model here
+    return [0.1, 0.2, 0.3]
 
 @node(output_name="docs")
 def retrieve(embedding: list[float]) -> list[str]:
-    return db.search(embedding)
+    # Your vector search here
+    return ["Document 1", "Document 2"]
 
 @node(output_name="answer")
 def generate(docs: list[str], query: str) -> str:
-    return llm.generate(docs, query)
+    # Your LLM here
+    return f"Based on {len(docs)} docs: answer to {query}"
 
-# Edges inferred from names - no wiring needed
+# Edges inferred from matching names
 graph = Graph(nodes=[embed, retrieve, generate])
 
 # Run the graph
 runner = SyncRunner()
 result = runner.run(graph, {"text": "RAG tutorial", "query": "What is RAG?"})
-print(result["answer"])
-
-# kwargs shorthand (equivalent)
-result = runner.run(graph, text="RAG tutorial", query="What is RAG?")
+print(result["answer"])  # Based on 2 docs: answer to What is RAG?
 ```
 
 `embed` produces `embedding`. `retrieve` takes `embedding`. Connected automatically.
@@ -103,8 +103,8 @@ Runners accept inputs either via `values={...}` or kwargs shorthand.
 
 ```python
 # Same effect
-runner.run(graph, values={"query": "hello", "llm": llm})
-runner.run(graph, query="hello", llm=llm)
+runner.run(graph, values={"text": "RAG tutorial", "query": "What is RAG?"})
+runner.run(graph, text="RAG tutorial", query="What is RAG?")
 ```
 
 Rules:
@@ -359,22 +359,21 @@ graph = Graph(nodes=[embed, retrieve, generate])
 
 # What does a graph need?
 print(graph.inputs)
-# InputSpec(required=('text', 'query'), optional=('config',), ...)
+# InputSpec(required=('text', 'query'), optional=(), bound={})
 
 # Get a compact human-readable summary of the active graph scope
 print(graph.describe())
 # unnamed
 #   Inputs:
 #     required: text (str), query (str)
-#     optional: top_k (int)
 #   Outputs: embedding (list[float]) → docs (list[str]) → answer (str)
 #   Nodes: embed → retrieve → generate
 
 # Pre-fill inputs for reuse
-configured = graph.bind(model="gpt-4", temperature=0.7)
+configured = graph.bind(query="What is RAG?")
 
 # Return only specific outputs
-focused = graph.select("answer", "confidence")
+focused = graph.select("answer", "docs")
 
 # Start execution from a specific node (skip upstream)
 partial = graph.with_entrypoint("retrieve")
@@ -383,7 +382,6 @@ print(partial.describe())
 # unnamed
 #   Inputs:
 #     required: embedding (list[float]), query (str)
-#     optional: top_k (int)
 #   Outputs: docs (list[str]) → answer (str)
 #   Nodes: retrieve → generate
 
