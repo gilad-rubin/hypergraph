@@ -8,9 +8,10 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from hypergraph._thread_settle import to_thread_settled
 from hypergraph.host._bus import _PreviewBus, _register_bus
 from hypergraph.host.client import RunHomeClient
-from hypergraph.host.home import _UNSET, RunHome, _Unset, _validate_max_active_runs
+from hypergraph.host.home import _UNSET, RunHome, _Unset, _validate_max_active_runs, _validate_max_admission_units
 from hypergraph.host.host import GraphBuilder, Host, _normalize_event_processors
 
 if TYPE_CHECKING:
@@ -23,8 +24,9 @@ if TYPE_CHECKING:
 class HostRuntime:
     """A lazy process-level Run Home, incremental Host, and worker.
 
-    Nothing is opened at construction. Accessing :attr:`client` or serving a
-    first graph opens the Home. Unbound graphs are served with an
+    Nothing is opened at construction. ``await open()``, serving or
+    registering a first graph, or accessing :attr:`client` opens the Home;
+    the awaited ways do it off the event loop. Unbound graphs are served with an
     :class:`~hypergraph.AsyncRunner`; an explicit graph runner is preserved.
 
     Args:
@@ -56,6 +58,10 @@ class HostRuntime:
             an operator's stored cap on every restart. Over-limit Runs are
             never rejected: they wait in claim order as
             ``WaitingCondition.ADMISSION_LIMITED``.
+        max_admission_units: Weighted admission budget for the Home this
+            runtime opens, spent by each Run's ``admission_cost``. The same
+            rule as ``max_active_runs``: passing it writes through (``None``
+            for unlimited), omitting it adopts the stored budget.
     """
 
     def __init__(
@@ -66,13 +72,17 @@ class HostRuntime:
         event_processors: Sequence[EventProcessor] | None = None,
         worker_id: str = "",
         max_active_runs: int | None | _Unset = _UNSET,
+        max_admission_units: int | None | _Unset = _UNSET,
     ) -> None:
         if not isinstance(max_active_runs, _Unset):
             # Refuse at construction rather than out of the first serving()
             # call: this runtime opens its Home lazily, and a bad cap would
             # otherwise surface far from the argument that caused it.
             _validate_max_active_runs(max_active_runs)
+        if not isinstance(max_admission_units, _Unset):
+            _validate_max_admission_units(max_admission_units)
         self._max_active_runs = max_active_runs
+        self._max_admission_units = max_admission_units
         self._path = Path(path)
         self._deployment_version = deployment_version
         self._event_processors = _normalize_event_processors(event_processors, caller="HostRuntime()")
@@ -105,10 +115,32 @@ class HostRuntime:
 
     @property
     def client(self) -> RunHomeClient:
-        """The client for this runtime's Run Home, opened on first access."""
+        """The client for this runtime's Run Home, opened on first access.
+
+        A first access opens the Home on the calling thread. In an event loop,
+        ``await open()`` first.
+        """
         self._require_not_closing()
         self._raise_worker_failure()
+        if self._host is None and self._lock.locked():
+            raise RuntimeError("HostRuntime is opening its Run Home; use the client that `await runtime.open()` returns.")
         return self._ensure_host().client
+
+    async def open(self) -> RunHomeClient:
+        """Open the Run Home off the event loop, and start no worker.
+
+        Opening creates or migrates the database, which can take a while on a
+        large one or wait for another process's write. Awaiting this at
+        startup keeps the loop answering meanwhile. It is idempotent, and
+        :meth:`serving` and :meth:`registering` open the Home the same way
+        when this was not called first.
+
+        Returns:
+            The runtime's client, the same object as :attr:`client`.
+        """
+        async with self._lock:
+            host = await self._open_host()
+            return host.client
 
     async def serving(self, graph: Graph) -> Host:
         """Serve ``graph`` incrementally and ensure the worker is running.
@@ -126,10 +158,8 @@ class HostRuntime:
         if not isinstance(graph, Graph):
             raise TypeError(f"HostRuntime.serving() expects a Graph, got {type(graph).__name__}.")
         async with self._lock:
-            self._require_not_closing()
-            self._raise_worker_failure()
+            host = await self._open_host()
             served_graph = graph if graph.bound_runner is not None else graph.with_runner(AsyncRunner())
-            host = self._ensure_host()
             host.add_definition(served_graph)
             self._ensure_worker(host)
             return host
@@ -154,9 +184,7 @@ class HostRuntime:
             The runtime's stable Host, for ``submit`` and ``submit_batch``.
         """
         async with self._lock:
-            self._require_not_closing()
-            self._raise_worker_failure()
-            host = self._ensure_host()
+            host = await self._open_host()
             host.serve_builder(key, builder)
             self._ensure_worker(host)
             await self._wait_until_builder_is_served(host, key)
@@ -189,10 +217,8 @@ class HostRuntime:
         if not isinstance(graph, Graph):
             raise TypeError(f"HostRuntime.registering() expects a Graph, got {type(graph).__name__}.")
         async with self._lock:
-            self._require_not_closing()
-            self._raise_worker_failure()
+            host = await self._open_host()
             registered = graph if graph.bound_runner is not None else graph.with_runner(AsyncRunner())
-            host = self._ensure_host()
             host.add_definition(registered)
             return host
 
@@ -203,9 +229,7 @@ class HostRuntime:
         say "I can rebuild this" without also saying "I will run it".
         """
         async with self._lock:
-            self._require_not_closing()
-            self._raise_worker_failure()
-            host = self._ensure_host()
+            host = await self._open_host()
             host.serve_builder(key, builder)
             return host
 
@@ -274,6 +298,15 @@ class HostRuntime:
         if self._closing or self._close_pending:
             raise RuntimeError("HostRuntime is closing; await close() before using it again.")
 
+    async def _open_host(self) -> Host:
+        """The runtime's Host, its Home open and migrated off the event loop. Callers hold the lock."""
+        self._require_not_closing()
+        self._raise_worker_failure()
+        if self._home is None:
+            await to_thread_settled(self._open_home)
+        await self._open_home().initialize()
+        return self._ensure_host()
+
     def _ensure_host(self) -> Host:
         if self._host is None:
             home = self._open_home()
@@ -292,7 +325,11 @@ class HostRuntime:
         if self._home is None:
             if str(self._path) != ":memory:":
                 self._path.parent.mkdir(parents=True, exist_ok=True)
-            self._home = RunHome.open(self._path, max_active_runs=self._max_active_runs)
+            self._home = RunHome.open(
+                self._path,
+                max_active_runs=self._max_active_runs,
+                max_admission_units=self._max_admission_units,
+            )
         return self._home
 
     def _ensure_worker(self, host: Host) -> None:

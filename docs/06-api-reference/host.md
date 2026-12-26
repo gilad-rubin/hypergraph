@@ -50,9 +50,32 @@ await runtime.close()  # stop claiming, drain active Runs, close the Home
 
 `serving()` returns the same `Host` on every call. Re-serving the same
 Definition identity is a no-op; a new name is added to the live worker. A
-served name cannot be replaced with a structurally different Definition
-without closing and creating a new runtime. Worker startup runs the ordinary
+served name cannot be replaced with a structurally different Definition, or
+with [other bound values](#bound-values-under-one-served-name), without closing
+and creating a new runtime. Worker startup runs the ordinary
 restart scan, so unfinished durable work is re-adopted without resubmission.
+
+### Opening without blocking the event loop
+
+`await runtime.open()` opens the Run Home and returns the runtime's
+`RunHomeClient`. It starts no worker:
+
+```python
+client = await runtime.open()
+```
+
+Opening creates or migrates the database, which can take a while on a large
+one or wait for another process's write. `open()` does that on a worker thread,
+so an application can await it at startup and keep answering. `serving()`,
+`serving_builder()`, `registering()` and `registering_builder()` open the Home
+the same way when `open()` was not called first, and concurrent first calls
+share one opening. A failed `open()` raises its error and can be called again.
+A cancelled one waits for the thread to finish before it raises
+`CancelledError`, so `close()` afterwards leaves nothing open.
+
+`runtime.client` stays the synchronous way in, and a first access opens the
+Home on the calling thread. While one of the calls above is still opening it,
+a first access raises `RuntimeError`: use the client that `open()` returns.
 
 ### Registering without working
 
@@ -84,7 +107,8 @@ it does not need to poll for worker startup.
 per-process name, which is right for a throwaway process and wrong for a
 supervised one: a restart under a new name is a stranger to its own
 outstanding claims and waits out their lease instead of reclaiming them at
-once. Name a supervised deployment after the DEPLOYMENT.
+once. Name a supervised deployment after the DEPLOYMENT. A name belongs to
+[one live worker at a time](#one-live-worker-per-name).
 
 `max_active_runs=` declares [Host work admission](#host-work-admission) for
 the Home this runtime opens, so a process that lets the runtime own the Home
@@ -106,6 +130,10 @@ while a restart that names one re-asserts it, which is the point of declaring
 it in code. Over-limit work is not rejected; it waits in claim order as
 `ADMISSION_LIMITED`. A cap that is not a positive int or `None` is refused by
 `HostRuntime(...)` itself, not later by the first `serving()` call.
+
+`max_admission_units=` declares the weighted budget beside it, by the same
+rules: written through when passed, cleared by `None`, adopted when omitted,
+and refused at construction when it is not a positive int or `None`.
 
 `client` is the runtime's `RunHomeClient` and is also lazy: accessing it before
 `serving()` opens the Home for detached reads without starting a worker. If the
@@ -245,6 +273,22 @@ structure and no active node set is *not* identity: `with_runner()` and
 `with_provider_limit()` are excluded, and so is `bind()` — a bound value
 pre-fills an input, and which values belong in a recipe fingerprint is
 a separate question.
+
+### Bound values under one served name
+
+Because `bind()` is not identity, two graphs that differ only in what they bind
+resolve to the same served Definition, and its Runs use the values of the graph
+that was served first. So a graph that binds **other** values under a served
+name is refused with `ValueError`, naming the inputs that differ: by
+`serving()`, `registering()` and `host.add_definition()`, and by `submit()` and
+`submit_batch()`. Give each setup its own graph name. A submitted graph that
+leaves those inputs unbound is accepted and takes the served values.
+
+Bound values are compared by content, including arrays and tables, and a
+component by what its `cache_key()` or `_config()` reports. Two separate objects
+that report nothing (a client, a store) cannot be compared: the served one stays
+in use and a `UserWarning` names the input. Define `cache_key()` on the
+component to settle it.
 
 ### Computing the pinned hash
 
@@ -418,13 +462,26 @@ before any `runs` row existed: nothing executed and nothing was recorded.
 
 It is reserved for refusals a retry is **guaranteed** to reproduce —
 boundary-input validation (`ValueError`, `MissingInputError`),
-`IncompatibleRunnerError`, and the restore guards (`GraphChangedError`,
-`CompactedRetentionError`, `CheckpointCoercionError`,
-`InputOverrideRequiresForkError`). Each is a pure function of what the
-submission pinned — its stored inputs, its Definition's graph, that graph's
-bound runner — and a re-adoption can change none of them, so it could only
-repeat the refusal while holding an admission slot. The exception type is on
-the durable fact (`error`) and the full traceback is in a worker `WARNING`.
+`IncompatibleRunnerError`, and the lineage and restore guards
+(`GraphChangedError`, `RetryPolicyChangedError`, `WorkflowAlreadyCompletedError`,
+`WorkflowStoppedError`, `CompactedRetentionError`, `CheckpointCoercionError`,
+`InputOverrideRequiresForkError`). Each is a pure function of what is stored and
+served — the inputs, the recorded history, the Definition's graph and policies,
+that graph's bound runner — and a re-adoption can change none of them, so it
+could only repeat the refusal while holding an admission slot. The exception
+type is on the durable fact (`error`) and the full traceback is in a worker
+`WARNING`.
+
+**The same refusal on a resume is a failed Run, not a dead letter.** When an
+earlier attempt already left a `runs` row — the process died, or the Run was
+answered after a pause — and the resume is refused, for example with
+`RetryPolicyChangedError` after a deploy changed a node's retry policy, no node
+runs and the Run settles `FAILED`. Its last `status` update carries
+`reason: "resume_refused"` and the exception type as `error`. The admission slot
+is released, `watch()` ends, and a Batch waiting on the Run settles. A Run that
+had already settled keeps its outcome. `client.rerun(ref)` revives a refused Run
+under a new id, reusing the steps it committed, and is free to run under the new
+policy.
 
 Two neighbouring cases are deliberately **not** dead letters:
 
@@ -435,9 +492,13 @@ Two neighbouring cases are deliberately **not** dead letters:
   once that worker stops renewing (it exits, or it loses the lease), under
   the pinned `recovery_cap` brake's budget. A live worker does not release
   a claim it failed to start — unchanged here, and tracked separately;
-- a raise *after* a `runs` row exists, for the same reason one step later:
-  the run committed something, so the submission stays claimed and is
-  recovered the same way.
+- a raise *after this attempt* started the Run, for the same reason one step
+  later: the attempt committed something, so the submission stays claimed and
+  is recovered the same way.
+
+Those two are what `host.worker_errors` collects: the exception of every
+execution that ended with its submission still claimed, each also logged at
+`ERROR` with its traceback. A refusal is handled, so it is not in that list.
 
 A tolerance trip deliberately does **not** count dead letters as failures —
 including `start_refused`, where the work arguably did fail. One rule for the
@@ -1281,7 +1342,7 @@ number of statements however many children it spans.
 
 ### What did the work cost?
 
-`node_timings(definition=None, batch=None, limit=200)` folds the **durable**
+`node_timings(definition=None, batch=None, limit=200, descend=True, run_ids=None)` folds the **durable**
 timing facts the execution journal already committed — `steps.duration_ms`,
 `cached`, `error`, and each Run's own `duration_ms`/`node_count`:
 
@@ -1328,6 +1389,19 @@ outer = await read.node_timings(definition="ingest", descend=False)   # the docu
 The selection is identical either way; only the fold narrows. The two
 answers differ by the entire fan-out and neither estimates the other, so a
 report quoting one should say which it read.
+
+`run_ids` narrows the selection to the Host Runs you name, by workflow id:
+
+```python
+timings = await read.node_timings(run_ids=["claims:c-42", "claims:c-43"])
+```
+
+It combines with `definition` and `batch` (a Run must match all of them) and
+applies before `limit`, so an old Run is found however many newer ones there
+are; raise `limit` to name more than 200. A repeated id counts once, and an id
+no submission has, a nested run's included, selects nothing. An empty sequence
+asks about no Run and reads nothing. Anything but a sequence of strings is a
+`TypeError`. `node_timings_sync` takes the same arguments.
 
 That walk reaches a `HyperTable` fan-out too. A table drives its derivation
 recipe with its **own** runner, so the checkpointer a nested `GraphNode`
@@ -1956,11 +2030,25 @@ worker may wake up and finish; what it can no longer do is **commit**,
 because the adopted submission carries a new claim and every transition
 that speaks for one execution compare-and-sets on the claim it was handed.
 
-Give each live worker its own `worker_id`. A restart under the same name
-reclaims that name's outstanding work at once, which is what makes a
-supervised restart resume immediately instead of waiting out the lease; a
-clean `shutdown()` surrenders its leases and withdraws its registration, so
-work moves without waiting either.
+A restart under the same `worker_id` reclaims that name's outstanding work at
+once, which is what makes a supervised restart resume immediately instead of
+waiting out the lease; a clean `shutdown()` surrenders its leases and withdraws
+its registration, so work moves without waiting either.
+
+### One live worker per name
+
+A worker holds its `worker_id` for as long as `work_forever()` runs, through a
+small lock file beside the database. The operating system releases the lock when
+the process ends, however it ends, so a restarted worker takes its name, and its
+claims, back at once.
+
+A second worker started while the first is alive, as in a rolling deploy, does
+not get the name. It logs a warning and runs as `<worker_id>@<random>`: it
+leaves the first worker's claims alone, claims other work, and keeps that name
+until it stops. Claims an earlier worker left under the plain name then wait for
+their lease. Give each live worker its own `worker_id` to avoid both. The same
+warning and suffix appear where the lock file cannot be locked: a directory the
+process cannot write to, or Windows.
 
 Earlier releases enforced one worker per Home with an OS-level lock, and a
 second `work_forever` raised `WorkerLockError`. That rule is retired: the
@@ -1994,7 +2082,8 @@ RunHome.open("file:./runs.db")                        # adopts the stored cap
 
 A process that never opens the Home itself declares the same cap on
 [`HostRuntime`](#owning-a-host-process), which forwards it to the `open()`
-call it makes: `HostRuntime("./data/runs.db", max_active_runs=4)`.
+call it makes: `HostRuntime("./data/runs.db", max_active_runs=4)`. It forwards
+`max_admission_units`, below, the same way.
 
 For differently sized Runs, `max_admission_units` adds a durable weighted
 budget while `max_active_runs` remains an independent safety cap:

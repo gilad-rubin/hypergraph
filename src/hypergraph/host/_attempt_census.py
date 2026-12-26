@@ -36,17 +36,22 @@ CENSUS_SELECT = "SELECT s.run_id, MAX(a.attempt_number) FROM attempt_series s JO
 DEFINITION_JOIN = " JOIN host_submissions h ON h.workflow_id = s.run_id"
 
 
+def validate_run_ids(run_ids: Sequence[str] | None, *, verb: str) -> None:
+    """Refuse a ``run_ids`` selection that is not a sequence of strings, naming the read it was given to."""
+    if run_ids is None:
+        return
+    if isinstance(run_ids, str) or not isinstance(run_ids, Sequence):
+        raise TypeError(f"{verb}() run_ids must be a sequence of run id strings or None, got {type(run_ids).__name__}.")
+    for run_id in run_ids:
+        if not isinstance(run_id, str):
+            raise TypeError(f"{verb}() run_ids must contain run id strings, got {type(run_id).__name__}.")
+
+
 def validate_census_request(run_ids: Sequence[str] | None, definition: str | None) -> None:
     """Refuse a census the ledger cannot answer, before it reads."""
     if definition is not None and not isinstance(definition, str):
         raise TypeError(f"retry_census() definition must be a Definition name string or None, got {type(definition).__name__}.")
-    if run_ids is None:
-        return
-    if isinstance(run_ids, str) or not isinstance(run_ids, Sequence):
-        raise TypeError(f"retry_census() run_ids must be a sequence of run id strings or None, got {type(run_ids).__name__}.")
-    for run_id in run_ids:
-        if not isinstance(run_id, str):
-            raise TypeError(f"retry_census() run_ids must contain run id strings, got {type(run_id).__name__}.")
+    validate_run_ids(run_ids, verb="retry_census")
 
 
 def census_query(run_ids: Sequence[str] | None, definition: str | None) -> tuple[str, list[Any]]:

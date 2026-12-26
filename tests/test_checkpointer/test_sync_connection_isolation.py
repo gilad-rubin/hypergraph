@@ -35,6 +35,7 @@ import pytest
 
 from hypergraph.checkpointers._migrate import ensure_schema
 from hypergraph.checkpointers.sqlite import SqliteCheckpointer
+from tests._migration_gate import MigrationGate
 
 aiosqlite = pytest.importorskip("aiosqlite")
 
@@ -153,3 +154,85 @@ class TestASyncReadNeverWaitsForAnotherThreadsWrite:
 
         with pytest.raises(sqlite3.ProgrammingError):
             elsewhere[0].execute("SELECT 1")
+
+
+@pytest.mark.parametrize("location", ["runs.db", ":memory:"])
+class TestInitializeMigratesOffTheLoop:
+    async def test_the_loop_runs_while_the_schema_is_settled(self, tmp_path, monkeypatch, location):
+        gate = MigrationGate(monkeypatch)
+        store = SqliteCheckpointer(location if location == ":memory:" else tmp_path / location)
+        opening = asyncio.create_task(store.initialize())
+        try:
+            await gate.reached()
+            assert not opening.done()
+            gate.release()
+            await opening
+
+            # Both halves see one database, which for :memory: means the async
+            # connection was already holding it open when the schema arrived.
+            await store.create_run("wf", graph_name="probe")
+            assert store.get_run("wf") is not None
+        finally:
+            gate.release()
+            await store.close()
+
+    async def test_a_sync_read_during_the_migration_waits_for_it(self, tmp_path, monkeypatch, location):
+        gate = MigrationGate(monkeypatch)
+        store = SqliteCheckpointer(location if location == ":memory:" else tmp_path / location)
+        opening = asyncio.create_task(store.initialize())
+        try:
+            await gate.reached()
+            reading = asyncio.create_task(asyncio.to_thread(store.get_run, "wf"))
+            await asyncio.sleep(0.1)
+            assert not reading.done()
+            assert gate.calls == 1, "a second connection must not migrate beside the first"
+            gate.release()
+            await opening
+            assert await reading is None
+            assert gate.calls == 1
+        finally:
+            gate.release()
+            await store.close()
+
+    async def test_a_cancelled_initialize_settles_first_and_can_be_repeated(self, tmp_path, monkeypatch, location):
+        gate = MigrationGate(monkeypatch)
+        store = SqliteCheckpointer(location if location == ":memory:" else tmp_path / location)
+        opening = asyncio.create_task(store.initialize())
+        try:
+            await gate.reached()
+            opening.cancel()
+            await asyncio.sleep(0.05)
+            assert not opening.done(), "the migration thread is still running"
+            gate.release()
+            with pytest.raises(asyncio.CancelledError):
+                await opening
+
+            await store.create_run("wf", graph_name="probe")
+            assert store.get_run("wf") is not None
+        finally:
+            gate.release()
+            await store.close()
+
+
+async def test_a_failed_migration_leaves_no_connection_holding_the_file(tmp_path, monkeypatch):
+    path = tmp_path / "runs.db"
+    store = SqliteCheckpointer(path)
+
+    def dies_mid_migration(conn):
+        conn.execute("BEGIN IMMEDIATE")
+        raise sqlite3.OperationalError("disk I/O error")
+
+    with monkeypatch.context() as patched:
+        patched.setattr("hypergraph.checkpointers.sqlite.ensure_schema", dies_mid_migration)
+        with pytest.raises(sqlite3.OperationalError, match="disk I/O") as failure:
+            store.get_run("wf")
+
+    other = sqlite3.connect(path, timeout=0)
+    try:
+        other.execute("BEGIN IMMEDIATE")
+        other.rollback()
+    finally:
+        other.close()
+    assert failure.traceback, "a caller that keeps the error keeps the frame that opened the connection"
+    assert store.get_run("wf") is None
+    await store.close()

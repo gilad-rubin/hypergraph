@@ -1282,7 +1282,9 @@ def test_durable_host_docs_pin_public_contract() -> None:
         "event_processors",
         "worker_id",
         "max_active_runs",
+        "max_admission_units",
     )
+    assert tuple(inspect.signature(HostRuntime.open).parameters) == ("self",)
     # The seam an embedding application observes durable execution through: the
     # runners that execute durable Runs are built by the library, so the Host
     # takes the processors rather than one runner carrying them.

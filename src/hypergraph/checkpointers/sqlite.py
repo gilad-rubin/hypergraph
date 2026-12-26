@@ -33,6 +33,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
+from hypergraph._thread_settle import to_thread_settled
 from hypergraph.checkpointers._lineage import build_lineage
 from hypergraph.checkpointers._migrate import ensure_schema
 from hypergraph.checkpointers._retention import (
@@ -803,7 +804,7 @@ class SqliteCheckpointer(Checkpointer):
             # For file-backed DBs, create/migrate schema before async connect to
             # avoid opening a second connection while async holds a write lock.
             if not self._is_memory:
-                self._ensure_sync_schema()
+                await to_thread_settled(self._ensure_sync_schema)
 
             db = await self._aiosqlite.connect(self._connect_path, uri=self._connect_uri)
             try:
@@ -816,7 +817,7 @@ class SqliteCheckpointer(Checkpointer):
                 # For in-memory DBs, schema must be created after async connect
                 # so the shared-cache database stays alive across connections.
                 if self._is_memory:
-                    self._ensure_sync_schema()
+                    await to_thread_settled(self._ensure_sync_schema)
                 await db.execute(_FOREIGN_KEYS_PRAGMA)
                 await db.commit()
             except BaseException:
@@ -1711,19 +1712,29 @@ class SqliteCheckpointer(Checkpointer):
                     uri=self._connect_uri,
                     check_same_thread=False,
                 )
-                conn.execute(_BUSY_TIMEOUT_PRAGMA)
-                if not self._schema_ready:
-                    # Schema and journal mode belong to the DATABASE, not to a
-                    # connection: settling them once per thread would take a
-                    # database-wide lock on every new thread to answer a
-                    # question already answered. A sync-only caller that never
-                    # awaited ``initialize`` settles them here instead.
-                    _ensure_wal(conn)
-                    ensure_schema(conn)
-                    self._schema_ready = True
-                # After ensure_schema, so a v4->v5 table rebuild runs with
-                # foreign keys off.
-                conn.execute(_FOREIGN_KEYS_PRAGMA)
+                try:
+                    conn.execute(_BUSY_TIMEOUT_PRAGMA)
+                    if not self._schema_ready:
+                        # Schema and journal mode belong to the DATABASE, not to a
+                        # connection: settling them once per thread would take a
+                        # database-wide lock on every new thread to answer a
+                        # question already answered. A sync-only caller that never
+                        # awaited ``initialize`` settles them here instead, and one
+                        # that arrives while ``initialize`` is settling them on its
+                        # worker thread waits its turn: a shared-cache ``:memory:``
+                        # database refuses a second migrating connection with
+                        # "table is locked" at once, whatever ``busy_timeout`` says.
+                        with self._sync_registry_lock:
+                            if not self._schema_ready:
+                                _ensure_wal(conn)
+                                ensure_schema(conn)
+                                self._schema_ready = True
+                    # After ensure_schema, so a v4->v5 table rebuild runs with
+                    # foreign keys off.
+                    conn.execute(_FOREIGN_KEYS_PRAGMA)
+                except BaseException:
+                    conn.close()
+                    raise
                 self._sync_conn = conn
                 with self._sync_registry_lock:
                     self._sync_connections.append((self._sync_lock, conn))
