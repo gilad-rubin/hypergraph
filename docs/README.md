@@ -57,9 +57,9 @@ Your functions are just functions. Test them directly, with any test framework.
 
 ```python
 Graph([producer, consumer], strict_types=True)
-# GraphConfigError: Type mismatch on edge 'producer' → 'consumer'
-#   Output type: int
-#   Input type:  str
+# GraphConfigError: Type mismatch between nodes
+#   -> Node 'producer' output 'value' has type: <class 'int'>
+#   -> Node 'consumer' input 'value' expects type: <class 'str'>
 ```
 
 Type mismatches, missing connections, invalid configurations - caught when you build the graph, not at runtime.
