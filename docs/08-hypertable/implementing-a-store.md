@@ -9,7 +9,7 @@ Use a shipped store unless you are adapting another database:
 ```python
 from hypergraph.materialization import LanceDBStore, SqliteTableStore
 
-store = LanceDBStore("./data")             # needs the [materialization] extra
+store = LanceDBStore("./data")             # needs the [materialization] extra; a folder or an object-store address
 store = SqliteTableStore("./data/app.db")  # stdlib sqlite3; ":memory:" by default
 ```
 
@@ -17,10 +17,10 @@ store = SqliteTableStore("./data/app.db")  # stdlib sqlite3; ":memory:" by defau
 
 | | `LanceDBStore(path)` | `SqliteTableStore(path=":memory:")` |
 |---|---|---|
-| Backend | LanceDB folder (`[materialization]` extra) | one SQLite file, or one in-memory database per instance |
+| Backend | LanceDB folder, or an `s3://`, `gs://` or `az://` address (`[materialization]` extra) | one SQLite file, or one in-memory database per instance |
 | Vector `search()` | yes | no |
-| Manifests (named indexes, `HyperTable.attach`) | yes | no; using them fails loudly, naming the store |
-| `compare_and_set` | atomic across threads and processes (`flock`) | atomic across threads and processes (one transaction) |
+| Manifests (named indexes, `HyperTable.attach`) | yes in a folder; no in an object store | no; using them fails loudly, naming the store |
+| `compare_and_set` | in a folder, atomic across threads and processes (`flock`); in an object store, `NotImplementedError` | atomic across threads and processes (one transaction) |
 | List, struct and other non-scalar cells | native Arrow columns | JSON text, decoded on read |
 | A value that does not match its column's type | converts some (2.5 → 2 in int64, str → bytes in large_binary, True → 1.0 in float64); raises an Arrow error on others, such as int into utf8, int into bool, bool into int64 | `TypeError` for each of those six, and nothing from the call is written; an int is stored in a float64 column as a float, and a JSON column takes any JSON-serializable value |
 | A `list[float]` column | float32: a vector reads back rounded (0.1 → 0.10000000149011612) | JSON: reads back the float64 values written |
@@ -32,6 +32,23 @@ so a read waits while that store is writing; a file store runs in WAL mode and
 waits up to 30 seconds for another process's write. Call `close()` when you are
 done with it. `Table.append()` checks for the identity and then writes, so it
 is not atomic on either store; use `compare_and_set` when two writers can race.
+
+### `LanceDBStore` on an object store
+
+`LanceDBStore(path, *, storage_options=None)` passes an `s3://`, `gs://` or
+`az://` address and its `storage_options` to LanceDB unchanged. Nothing is
+written to the local disk.
+
+**A table there takes one serialized writer.** Two writers that add a column,
+pick the next write generation or remove older rows at the same time are not
+kept apart, so run one writing process per table and let its writes follow each
+other. Readers need no such care. `compare_and_set` and manifests are refused
+rather than offered without that guarantee.
+
+A table is created only when the listing says it is absent. A listing or an open
+that is denied, or a table that is corrupt, raises and never replaces the table.
+The first connection adds LanceDB's own small `__manifest` catalog beside the
+tables. A reader whose credentials cannot write works without it.
 
 ## Required methods
 
@@ -69,6 +86,10 @@ physical tables exist and returns their column names.
 `write_rows` may receive keys that are not physical columns (a mapped item's
 field that no child node consumes, for example); a schema'd store ignores them.
 
+A column declared as a Pydantic model or a dataclass arrives as an Arrow struct
+type, and its values as plain dicts. A list of them is a list of structs. Return
+the same plain data from both read methods.
+
 ## Predicates
 
 `where` is a sequence of `(column, operator, value)` tuples. Implement `eq`,
@@ -101,7 +122,10 @@ Override `column_names()` when the backend can inspect its schema. Returning
 
 Projection is optional to push down. A store that accepts `columns=` on both
 read methods advertises projection automatically. Otherwise HyperTable reads
-full rows and uses `TableStore._project_rows()`.
+full rows and uses `TableStore._project_rows()`. `rows(columns=...)` reaches
+`read_rows()` with the identity and `_write_gen` added, and may filter on a
+column it does not ask for. Raise `KeyError` for a requested column the table
+does not have.
 
 ## Reserved storage
 
@@ -126,8 +150,23 @@ Import these from `hypergraph.materialization`; the modules behind them are priv
 | `normalize_value(value)` | A stored NumPy or Arrow value as plain Python |
 | `is_internal_column(name)` | Whether HyperTable owns the column, so a public row leaves it out |
 | `RECIPE_COLUMN` | The column holding the recipe each row was derived with |
+| `dedup_rows(rows, identity)` | The newest write of each root identity |
 | `dedup_child_rows(rows, identity)` | The newest write of each parent and child identity |
 | `build_lance_filter(where)` | A predicate as a LanceDB filter (needs the `materialization` extra) |
+
+Both dedup helpers read a missing or null `_write_gen` as 0, and keep the first
+of two rows with the same generation:
+
+```python
+from hypergraph.materialization import dedup_rows
+
+stored = [
+    {"doc_id": "d-1", "title": "draft", "_write_gen": 1},
+    {"doc_id": "d-1", "title": "final", "_write_gen": 2},
+    {"doc_id": "d-2", "title": "other", "_write_gen": None},
+]
+assert [row["title"] for row in dedup_rows(stored, "doc_id")] == ["final", "other"]
+```
 
 ## Optional capabilities
 

@@ -19,7 +19,8 @@ from hypergraph.materialization._branch_registry import (
     load_branch_records,
     save_branch_record,
 )
-from hypergraph.materialization._commit import dedup_child_rows, dedup_rows, refuse_colliding_identities
+from hypergraph.materialization._commit import dedup_child_rows, dedup_rows, refuse_colliding_identities, write_generation
+from hypergraph.materialization._fingerprint import recorded_values
 from hypergraph.materialization._indexes import BranchIndexBinding, IndexPolicy
 from hypergraph.materialization._provenance import Provenance, normalize_value, split_boundary_provenance
 from hypergraph.materialization._recipe_journal import RecipeJournal
@@ -329,8 +330,8 @@ class BranchPolicy:
         if not self._root._store.supports_manifests():
             raise NotImplementedError(
                 f"{type(self._root._store).__name__} cannot persist Materialization Branches.\n\n"
-                "The store does not implement save_manifest/load_manifest.\n\n"
-                "How to fix: implement both manifest hooks or use LanceDBStore."
+                "The store does not support manifests (save_manifest/load_manifest), where a branch is recorded.\n\n"
+                "How to fix: implement both manifest hooks or use LanceDBStore with a local path."
             )
         layout = _build_layout(graph, self._root._identity, self._root.table_name)
         base_layout = _build_layout(self._root.graph, self._root._identity, self._root.table_name)
@@ -457,8 +458,9 @@ class MaterializationBranch:
         values: dict[str, Any],
     ) -> Generator[RunGraph, Any, dict[str, Any]]:
         changes: dict[str, Any] = {}
+        records = self._layout.provenance.record_columns(grain.spec)
         for node in self._layout.provenance.nodes_in_dependency_order(grain.spec):
-            provenance = self._layout.provenance.node_provenance(node, values)
+            provenance = self._layout.provenance.node_provenance(node, values, grain.spec)
             if provenance is None:
                 raise RuntimeError(
                     "Materialization Branch cannot derive a column from the stored lineage.\n\n"
@@ -480,7 +482,7 @@ class MaterializationBranch:
                 self._layout.provenance.column_graph(node),
                 self._layout.provenance.node_inputs(node, values),
             )
-            outputs = _run_values(result)
+            outputs = recorded_values(_run_values(result), records)
             for column in columns:
                 if column.name not in outputs:
                     continue
@@ -579,7 +581,7 @@ class MaterializationBranch:
             table_name,
             [(PARENT_LINK_COLUMN, "eq", parent_id), (identity, "eq", identity_value)],
         )
-        existing = max(rows, key=lambda row: row.get("_write_gen", 0)) if rows else None
+        existing = max(rows, key=write_generation) if rows else None
         logical_values = dict(item)
         if existing is not None:
             logical_values.update(self._logical_values(grain, grain.key, existing))
@@ -599,9 +601,10 @@ class MaterializationBranch:
                 "_error": None,
                 QUESTION_COLUMN: None,
             }
+            recorded = recorded_values(item, self._layout.provenance.record_columns(grain.spec))
             for column in grain.spec.columns:
-                if column.role == "source" and column.name in item:
-                    row[self._physical_name(grain.key, column.name)] = item[column.name]
+                if column.role == "source" and column.name in recorded:
+                    row[self._physical_name(grain.key, column.name)] = recorded[column.name]
         else:
             row = {key: normalize_value(value) for key, value in existing.items()}
         row.update(changes)
@@ -707,7 +710,7 @@ class MaterializationBranch:
         values = self._logical_values(grain, grain_key, row)
         stale: list[str] = []
         for node in self._layout.provenance.nodes_in_dependency_order(grain.spec):
-            provenance = self._layout.provenance.node_provenance(node, values)
+            provenance = self._layout.provenance.node_provenance(node, values, grain.spec)
             for column in self._layout.provenance.node_columns(node, grain.spec):
                 physical = self._physical_name(grain_key, column.name)
                 if provenance is None or row.get(physical) is None or row.get(f"{PROVENANCE_PREFIX}{physical}") != provenance:

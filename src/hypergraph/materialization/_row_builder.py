@@ -74,8 +74,9 @@ class RowBuilder:
         if not known_columns:
             sample = self._commit.read_rows(target, limit=1)
             known_columns = set(sample[0]) if sample else {column.name for column in self._spec.columns}
+        records = self._commit.record_columns(target)
         new_metadata = {
-            key: python_type_to_arrow(type(value) if value is not None else str)
+            key: records.get(key) or python_type_to_arrow(type(value) if value is not None else str)
             for key, value in item.items()
             if key not in known_columns and key != identity_column
         }
@@ -86,6 +87,7 @@ class RowBuilder:
         """Add a derived column and its provenance column for a backfill."""
         sample = self._commit.read_rows(self._spec.name, limit=1)
         if sample and column not in sample[0]:
+            declared = self._commit.record_columns(self._spec.name).get(column)
             column_type = str
             for spec_column in self._spec.columns:
                 if spec_column.name == column and spec_column.role == "derived" and spec_column.produced_by:
@@ -94,7 +96,7 @@ class RowBuilder:
             self._commit.evolve_schema(
                 self._spec.name,
                 {
-                    column: python_type_to_arrow(column_type),
+                    column: declared or python_type_to_arrow(column_type),
                     f"_provenance_{column}": python_type_to_arrow(str),
                 },
             )
@@ -298,7 +300,7 @@ class RowBuilder:
         for node in self._provenance.nodes_in_dependency_order(spec):
             if executed is not None and node.name not in executed:
                 continue
-            provenance = self._provenance.node_provenance(node, values)
+            provenance = self._provenance.node_provenance(node, values, spec)
             if provenance is None:
                 continue
             for column in self._provenance.node_columns(node, spec):
@@ -309,7 +311,7 @@ class RowBuilder:
     def child_provenances(self, child_spec: TableSpec, values: dict[str, Any]) -> dict[str, str | None]:
         provenances: dict[str, str | None] = {}
         for node in self._provenance.nodes_in_dependency_order(child_spec):
-            provenance = self._provenance.node_provenance(node, values)
+            provenance = self._provenance.node_provenance(node, values, child_spec)
             for column in self._provenance.node_columns(node, child_spec):
                 provenances[column.name] = provenance
         return provenances

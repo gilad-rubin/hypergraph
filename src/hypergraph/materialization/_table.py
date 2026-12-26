@@ -7,7 +7,7 @@ import json
 from typing import Any
 
 from hypergraph.materialization._provenance import normalize_value
-from hypergraph.materialization._schema import ColumnSpec, TableSpec, is_internal_column, python_type_to_arrow
+from hypergraph.materialization._schema import ColumnSpec, TableSpec, check_public_columns, is_internal_column, python_type_to_arrow
 from hypergraph.materialization._table_store import TableStore
 from hypergraph.materialization._types import RowReceipt, RowStatus, TableReceipt, WriteOutcome
 
@@ -153,9 +153,13 @@ class Table:
             return None
         return {name: normalize_value(value) for name, value in row.items() if not is_internal_column(name)}
 
-    def rows(self, where: Any = None, *, limit: int | None = None) -> list[dict[str, Any]]:
-        rows = self._store.read_rows(self.table_name, _predicate(where), limit=limit)  # type: ignore[arg-type]
-        return [{name: normalize_value(value) for name, value in row.items() if not is_internal_column(name)} for row in rows]
+    def rows(self, where: Any = None, *, limit: int | None = None, columns: list[str] | None = None) -> list[dict[str, Any]]:
+        """Stored rows matching ``where``; ``columns`` reads and returns only those columns."""
+        check_public_columns(columns)
+        physical = None if columns is None else list(dict.fromkeys(columns)) or [self._identity]
+        rows = self._store._read_projected(self.table_name, _predicate(where), limit=limit, columns=physical)  # type: ignore[arg-type]
+        public = [{name: normalize_value(value) for name, value in row.items() if not is_internal_column(name)} for row in rows]
+        return self._store._project_rows(public, columns)
 
     def count(self) -> int:
         return len(self.rows())

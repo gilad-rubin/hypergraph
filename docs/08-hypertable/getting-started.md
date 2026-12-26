@@ -60,12 +60,58 @@ assert documents.get("d-1") == {
 `SyncRunner()` is the default. Pass `runner=AsyncRunner()` when the graph is
 asynchronous or contains interrupts; its write methods then return coroutines.
 
-## Give every component a `_config()`
+## Store a model or a dataclass
+
+A node can return a Pydantic model or a dataclass, and a source can be one.
+The table stores its fields and reads them back as plain data; a node that
+declares the model gets the model again, also when it runs on stored values:
+
+```python
+from pydantic import BaseModel
+
+
+class Section(BaseModel):
+    heading: str
+    page: int | None = None
+
+
+class Outline(BaseModel):
+    title: str
+    sections: list[Section]
+
+
+@node(output_name="outline")
+def read_outline(text: str) -> Outline:
+    title, *headings = text.split("|")
+    return Outline(title=title, sections=[Section(heading=heading) for heading in headings])
+
+
+@node(output_name="section_count")
+def count_sections(outline: Outline) -> int:
+    return len(outline.sections)
+
+
+outlines = Graph([read_outline, count_sections], name="outlines").as_table(
+    identity="document_id",
+    store=LanceDBStore("./data/outlines"),
+)
+
+outlines.insert(document_id="d-1", text="Guide|Start|Finish")
+assert outlines.get("d-1")["outline"] == {
+    "title": "Guide",
+    "sections": [{"heading": "Start", "page": None}, {"heading": "Finish", "page": None}],
+}
+```
+
+[What a field can be](api-reference.md#declared-models-and-dataclasses) lists
+the supported types.
+
+## Give every component its settings
 
 A table re-derives a row when its recipe changes: the node's code, a plain
 bound value, or the configuration of a bound component. A component is any
 object you `bind()`, such as an embedding model. The table knows which one it
-is only if the object says so through `_config()`:
+is only if the object says so, through `_config()` or `cache_key()`:
 
 ```python
 class Embedder:
@@ -91,15 +137,22 @@ vectors = Graph([embed], name="vectors").bind(embedder=Embedder("small")).as_tab
 ```
 
 Return everything that changes the output (model name, dimensions, prompt)
-and leave out what does not (an API key, a timeout). **Without `_config()`,
-swapping the component is not noticed**: `status()` reports the rows as fresh
-and the old vectors stay beside new ones.
+and leave out what does not (an API key, a timeout).
+
+A component that already defines `cache_key()`, with no arguments, for
+[node caching](../03-patterns/08-caching.md) needs nothing more: the table
+reads its settings from there. When an object has both, `_config()` is used.
+
+**With neither, swapping the component is not noticed**: `status()` reports the
+rows as fresh and the old vectors stay beside new ones. `as_table()` and
+`attach()` warn about such a component and name it.
 
 ## Let a person override a derived value
 
-Do not write a correction into the derived column itself: the next change to
-its sources derives it again and the correction is gone. Give the correction
-its own source column, and let one node choose:
+A correction cannot go into the derived column itself: the next change to its
+sources would derive it again and the correction would be gone. So `update()`
+and `set()` refuse a column a node computes, with a `ValueError`. Give the
+correction its own source column, and let one node choose:
 
 ```python
 @node(output_name="suggested_title")
@@ -124,7 +177,14 @@ assert articles.get("a-1")["title"] == "A better title"
 ```
 
 Read `title` everywhere. Set `title_override` back to `""` to return to the
-suggestion.
+suggestion. Writing `title` or `suggested_title` directly is refused:
+
+```python
+try:
+    articles.update("a-1", title="Typed over the result")
+except ValueError as refused:
+    print(refused)  # names the column and suggests title_override
+```
 
 ## Pause, inspect, and answer
 
@@ -269,6 +329,18 @@ boundary also produces a stored parent column (it returns the item list and,
 say, a `word_count`), the repair runs the parent's nodes once as well, because
 that is the only way to regenerate the item list.
 
+## Read only the columns you need
+
+`rows(columns=[...])` reads and returns only the columns it names, so a list of
+titles does not load every vector or file from storage:
+
+```python
+documents.rows(columns=["document_id", "word_count"])
+documents.rows({"word_count": 3}, limit=20, columns=["document_id"])
+```
+
+It works on child tables and on a plain `Table` too.
+
 ## Stored errors
 
 The default `on_error="raise"` is best for development. Opt into durable row
@@ -345,6 +417,40 @@ documents.rederive("word_count", missing_only=True)
 
 The first form derives the selected column for every row. The second only
 fills rows where that column is missing.
+
+## Re-derive one row
+
+`rederive_row()` runs every step of one row again, reusing nothing stored. Pass
+new values for its sources to replace them in the same call:
+
+```python
+documents.insert(document_id="d-7", text="First draft")
+
+documents.rederive_row("d-7")
+documents.rederive_row("d-7", text="Second draft")
+assert documents.get("d-7")["clean_text"] == "second draft"
+```
+
+Sources you do not pass, stored answers and metadata stay as they are.
+
+## Keep the tables in object storage
+
+`LanceDBStore` takes an `s3://`, `gs://` or `az://` address in place of a
+folder. `storage_options` goes to LanceDB as it is: credentials, region,
+endpoint. The names are in
+[LanceDB's storage guide](https://docs.lancedb.com/storage/configuration).
+
+```python
+shared = LanceDBStore(
+    "s3://my-bucket/documents",
+    storage_options={"aws_region": "eu-central-1"},
+)
+```
+
+**Let one writer at a time change a table there.** Any number of processes can
+read it, but an object store has no lock two writers can share. So
+`compare_and_set` raises `NotImplementedError` on it, and named indexes and
+Materialization Branches, which need a local folder, are refused as well.
 
 ## Related guides
 

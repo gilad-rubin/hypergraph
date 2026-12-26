@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from hypergraph.materialization._branches import MaterializationBranch, MaterializedArtifact
-from hypergraph.materialization._commit import dedup_child_rows
+from hypergraph.materialization._commit import dedup_child_rows, dedup_rows
 from hypergraph.materialization._hypertable import ChildTable, HyperTable
 from hypergraph.materialization._provenance import normalize_value
 from hypergraph.materialization._schema import RECIPE_COLUMN, is_internal_column, python_type_to_arrow
@@ -51,6 +51,7 @@ __all__ = [
     "RECIPE_COLUMN",
     "build_lance_filter",
     "dedup_child_rows",
+    "dedup_rows",
     "is_internal_column",
     "normalize_value",
     "python_type_to_arrow",

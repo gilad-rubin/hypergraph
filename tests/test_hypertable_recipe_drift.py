@@ -275,3 +275,49 @@ def test_sync_stamps_unstamped_child_rows_via_the_bump_path(tmp_path):
     build().sync([{"doc_id": "d1", "text": "alpha beta"}])
     drift = build().recipe_drift()
     assert drift.stale_total == 0, f"sync must stamp what it proves current, got {drift}"
+
+
+def test_drift_names_the_rows_that_drifted(tmp_path):
+    @node(output_name="pages")
+    def split(text: str) -> list[dict]:
+        return [{"page_id": f"p{i}", "page_text": part} for i, part in enumerate(text.split(), start=1)]
+
+    @node(output_name="tagged")
+    def tag(page_text: str, tag_value: str) -> str:
+        return f"{tag_value}:{page_text}"
+
+    store = RecordingStore(str(tmp_path))
+    per_page = Graph([tag], name="per_page").as_node(name="pages").map_over("pages", identity="page_id")
+
+    def build(tag_value: str) -> HyperTable:
+        return Graph([split, per_page]).bind(tag_value=tag_value).as_table(identity="doc_id", store=store, runner=SyncRunner())
+
+    v1 = build("v1")
+    for doc_id, text in (("d1", "alpha beta"), ("d2", "gamma"), ("d3", "delta")):
+        v1.insert(doc_id=doc_id, text=text)
+    superseded = store.read_one("page", "_parent_id", "d2")
+    v2 = build("v2")
+    v2.insert(doc_id="d2", text="gamma")
+    store.write_rows("page", [superseded])
+    store.write_rows("doc", [{"doc_id": "d4", "text": "old", "_write_gen": 9, "_status": "complete"}])
+    store.write_rows("page", [{"page_id": "p1", "_parent_id": "d4", "page_text": "old", "_write_gen": 9, "_status": "complete"}])
+    store.read_projections.clear()
+
+    drift = v2.recipe_drift()
+
+    assert (drift.total, drift.current, drift.drifted, drift.unknown) == (4, 1, 2, 1)
+    assert sorted(drift.rows) == ["d1", "d3"]
+    (pages,) = drift.children
+    assert (pages.total, pages.current, pages.drifted, pages.unknown) == (5, 1, 3, 1)
+    assert sorted(pages.rows) == [("d1", "p1"), ("d1", "p2"), ("d3", "p1")]
+    assert drift.stale_total == 7
+    assert [table_name for table_name, _columns in store.read_projections] == ["doc", "page"]
+
+
+def test_drift_rows_is_the_last_field_and_optional():
+    pages = RecipeDrift("page", 2, 1, 1, 0)
+    drift = RecipeDrift("doc", 3, 1, 1, 1, (pages,))
+
+    assert pages.rows == () and drift.rows == ()
+    assert drift.children == (pages,)
+    assert drift.stale_total == 3

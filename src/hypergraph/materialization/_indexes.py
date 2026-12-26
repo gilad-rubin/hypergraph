@@ -67,9 +67,9 @@ class IndexPolicy:
     def _require_manifests(self) -> None:
         if not self._store.supports_manifests():
             raise NotImplementedError(
-                f"{type(self._store).__name__} does not implement save_manifest/load_manifest, "
+                f"{type(self._store).__name__} does not support manifests (save_manifest/load_manifest), "
                 "so it cannot persist named indexes. Implement both manifest hooks to support "
-                "create_index, or use a store that does (e.g. LanceDBStore)."
+                "create_index, or use a store that does (e.g. LanceDBStore with a local path)."
             )
 
     @staticmethod

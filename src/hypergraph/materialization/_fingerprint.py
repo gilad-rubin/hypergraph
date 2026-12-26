@@ -20,7 +20,7 @@ import dataclasses
 import hashlib
 import json
 import warnings
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from typing import Any
 
 from hypergraph._utils import component_settings_payload, hash_definition, is_function
@@ -375,6 +375,27 @@ def _is_structured(value: Any) -> bool:
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return True
     return isinstance(value, (list, tuple)) and any(_is_structured(item) for item in value)
+
+
+def record_data(value: Any, arrow_type: Any) -> Any:
+    """``value`` as the plain data a declared record column keeps: its declared fields, whatever serializer it has."""
+    import pyarrow as pa
+
+    if value is None:
+        return None
+    if pa.types.is_list(arrow_type) and isinstance(value, (list, tuple)):
+        return [record_data(item, arrow_type.value_type) for item in value]
+    if pa.types.is_struct(arrow_type) and _is_structured(value) and not isinstance(value, (list, tuple)):
+        held = {field.name: value.get(field.name) if isinstance(value, dict) else getattr(value, field.name) for field in arrow_type}
+        return {field.name: record_data(held[field.name], field.type) for field in arrow_type}
+    if pa.types.is_floating(arrow_type) and type(value) is int:
+        return float(value)
+    return value
+
+
+def recorded_values(values: Mapping[str, Any], records: Mapping[str, Any]) -> dict[str, Any]:
+    """``values`` with each declared record column's value as the plain data the column keeps."""
+    return {name: record_data(value, records[name]) if name in records else value for name, value in values.items()}
 
 
 def _provenance_input(value: Any) -> str:
