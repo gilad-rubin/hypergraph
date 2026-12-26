@@ -730,7 +730,7 @@ starts a new execution under the existing resume rules.
 ### Quick Start
 
 ```bash
-pip install 'hypergraph-ai[checkpoint]'
+pip install 'hypergraph-py[checkpoint]'
 ```
 
 ```python
@@ -774,6 +774,8 @@ result = runner.run(graph, {"x": 5}, workflow_id="my-run-1")
 
 ```python
 # From any process that can access the DB file:
+from datetime import datetime
+
 from hypergraph.checkpointers import SqliteCheckpointer, WorkflowStatus
 
 cp = SqliteCheckpointer("./runs.db")

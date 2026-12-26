@@ -2,7 +2,16 @@
 
 ## Unreleased
 
+Issue and pull request numbers in this file refer to the repository before it
+was recreated, so they are not links.
+
 ### Added
+
+- **The package on PyPI is `hypergraph-py`.** The import stays `hypergraph`. The earlier plan, the name
+  `hypergraph-ai`, was never published. `[materialization]` now brings `pylance`, without which the first
+  `LanceDBStore` write failed; `[all]` holds every extra a user can ask for (it missed `checkpoint`, `materialization`,
+  `otel` and `cache`'s disk store); the unused `modal` and empty `dev` extras are gone. CI and the release job install the
+  built wheel into a clean environment for each extra and use it there, and CI runs the Python examples in the docs.
 
 - **HyperTable: the helpers a store outside this package needs are public.** `RECIPE_COLUMN`,
   `is_internal_column`, `python_type_to_arrow`, `normalize_value`, `dedup_child_rows` and `build_lance_filter`
@@ -1027,15 +1036,15 @@
   `partial`, not `failed`, and `batch.stopped` and `batch.failed` can no
   longer both be True — a curtailed stopped batch with real attempted-item
   failures reports `stopped=True, failed=False, any_failed=True`.
-  ([#296](https://github.com/gilad-rubin/hypergraph/issues/296), decision
-  [#251](https://github.com/gilad-rubin/hypergraph/issues/251))
+  (#296, decision
+  #251)
 
 - **Active workflow identity covers every execution shape** — a runner permits
   only one active execution per `workflow_id`; duplicate blocking/background
   starts fail before a second handle is returned. Different IDs are
   independently controllable without a parallelism or start-order guarantee.
 
-- **GraphNode boundary projection (breaking refinement)** — `Graph.as_node()` is flat by default again: a wrapped graph's inputs and outputs appear in the parent graph under their local names. Use `Graph.as_node(namespaced=True)` to project a boundary under the resolved GraphNode name, e.g. `retrieval.query` and `retrieval.docs`. ([#97](https://github.com/gilad-rubin/hypergraph/issues/97))
+- **GraphNode boundary projection (breaking refinement)** — `Graph.as_node()` is flat by default again: a wrapped graph's inputs and outputs appear in the parent graph under their local names. Use `Graph.as_node(namespaced=True)` to project a boundary under the resolved GraphNode name, e.g. `retrieval.query` and `retrieval.docs`. (#97)
 
   **Why:** common parameters such as `query`, `messages`, and `config` often intentionally belong to the parent flow. Namespacing is still available when sibling subgraphs need independent parameters with the same local name.
 
@@ -1120,7 +1129,7 @@
 
 ## Recent Merged PRs
 
-### [PR #61](https://github.com/gilad-rubin/hypergraph/pull/61) (Merged February 28, 2026) - DiskCache HMAC integrity hardening
+### PR #61 (Merged February 28, 2026) - DiskCache HMAC integrity hardening
 
 - Added HMAC-SHA256 signing for `DiskCache` payloads using a per-cache-directory secret key.
 - `DiskCache.get()` now verifies HMAC integrity **before** deserialization (`pickle.loads`), preventing untrusted/tampered payload deserialization.
@@ -1131,7 +1140,7 @@
   - deserialization failures evict the bad entry and return miss
 - Expanded disk cache integrity tests to cover tampering, key initialization races, and bad metadata handling.
 
-### [PR #59](https://github.com/gilad-rubin/hypergraph/pull/59) (Merged February 26, 2026) - Non-TTY progress fallback
+### PR #59 (Merged February 26, 2026) - Non-TTY progress fallback
 
 - Added non-TTY mode to `RichProgressProcessor` for CI/piped environments where live Rich bars are not appropriate.
 - Added milestone-based map progress logging at 10%, 25%, 50%, 75%, and 100%.
@@ -1140,7 +1149,7 @@
 - Cleaned up non-TTY tracking internals after review (removed unused fields and simplified state).
 - Added dedicated tests for non-TTY behavior.
 
-### [PR #58](https://github.com/gilad-rubin/hypergraph/pull/58) (Merged February 25, 2026) - PR workflow and contributor docs updates
+### PR #58 (Merged February 25, 2026) - PR workflow and contributor docs updates
 
 - Added `.github/PULL_REQUEST_TEMPLATE.md` with a problem + before/after structure.
 - Updated internal skills and contributor instructions to reuse the PR template and reduce duplicated guidance.

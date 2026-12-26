@@ -76,7 +76,11 @@ Hypergraph's hierarchical composition makes this explicit:
 
 ```python
 # The chat is a cyclic graph
-chat = Graph([retrieve, generate, accumulate, should_continue])
+chat = Graph(
+    [retrieve, generate, accumulate, should_continue],
+    name="chat",
+    entrypoint="retrieve",
+)
 
 # Wrap it as a node for evaluation
 eval_pipeline = Graph([
@@ -102,8 +106,8 @@ def accumulate(history: list, response: str, query: str) -> list:
     return history + [{"role": "user", "content": query},
                       {"role": "assistant", "content": response}]
 
-# Edges inferred from parameter names
-graph = Graph([chatbot, accumulate])
+# Edges inferred from parameter names. `history` loops back, so say where a run starts.
+graph = Graph([chatbot, accumulate], entrypoint="chatbot")
 ```
 
 For a detailed comparison with other frameworks, see [Comparison](comparison.md).

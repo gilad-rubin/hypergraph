@@ -138,6 +138,7 @@ with amendments A1–A16.
 ### How-To Guides
 - [Batch Processing](05-how-to/batch-processing.md) - Process multiple inputs with runner.map()
 - [Control Work After It Starts](05-how-to/control-background-execution.md) - Background handles, cooperative stop, and process recovery
+- [Run Durable Work](05-how-to/run-durable-work.md) - Submit, follow, answer and rerun work that survives a restart
 - [Rename and Adapt](05-how-to/rename-and-adapt.md) - Reuse functions in different contexts
 - [Integrate with LLMs](05-how-to/integrate-with-llms.md) - Patterns for OpenAI, Anthropic, and others
 - [Test Without Framework](05-how-to/test-without-framework.md) - Test nodes as pure functions

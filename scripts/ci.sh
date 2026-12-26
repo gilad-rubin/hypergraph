@@ -3,7 +3,7 @@
 # script too, so the local check and CI cannot drift apart.
 #
 #   scripts/ci.sh                  every stage, the test stage on Python 3.12
-#   scripts/ci.sh test 3.11        one stage (lint, typecheck, otel-floor, test, viz-webkit)
+#   scripts/ci.sh test 3.11        one stage (lint, typecheck, otel-floor, wheel, test, viz-webkit)
 #
 # Each Python gets its own environment under .venv-ci/, so a 3.10 stage never
 # rebuilds the worktree's .venv. The browser stages install their engine with
@@ -58,6 +58,14 @@ PY
   uv run --no-sync pytest tests/test_run_log "${PYTEST_WARNINGS[@]}"
 }
 
+wheel() {
+  # What a user installs: the built wheel, alone with each extra in a clean environment.
+  use_env py3.12 3.12
+  uv build --clear
+  uv run --no-project python scripts/verify_distribution.py dist/*.whl dist/*.tar.gz
+  uv run --no-project python scripts/smoke_installed_wheel.py dist/*.whl
+}
+
 test_stage() {  # test_stage PYTHON
   # The JS scene-builder parity tests run in Node, which GitHub's runner ships; without it they
   # skip and the zero-skip check fails late, so refuse at once.
@@ -85,9 +93,10 @@ stage() {
     lint) lint ;;
     typecheck) typecheck ;;
     otel-floor) otel_floor ;;
+    wheel) wheel ;;
     test) test_stage "${2:-3.12}" ;;
     viz-webkit) viz_webkit ;;
-    *) echo "unknown stage: $1 (lint, typecheck, otel-floor, test, viz-webkit)" >&2; exit 2 ;;
+    *) echo "unknown stage: $1 (lint, typecheck, otel-floor, wheel, test, viz-webkit)" >&2; exit 2 ;;
   esac
 }
 
@@ -98,7 +107,7 @@ fi
 # Every stage, each in a fresh process: set -e holds there (a subshell tested with || drops it)
 # and no stage's environment leaks into the next. All run; the exit names each that failed.
 failed=()
-for s in lint typecheck otel-floor test viz-webkit; do
+for s in lint typecheck otel-floor wheel test viz-webkit; do
   bash "$0" "$s" || failed+=("$s")
 done
 if [ ${#failed[@]} -gt 0 ]; then

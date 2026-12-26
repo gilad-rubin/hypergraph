@@ -16,7 +16,7 @@ team = Graph([
     writer.as_node(),
     reviewer.as_node(),
     review_gate,  # Decides if done or needs revision
-])
+], entrypoint="researcher")
 ```
 
 ## Why Graphs as Agents?
@@ -134,7 +134,8 @@ def review_gate(review_score: float, revision_count: int = 0) -> str:
     return "writer"
 
 @node(output_name="revision_count")
-def track_revisions(revision_count: int = 0) -> int:
+def track_revisions(report: str, revision_count: int = 0) -> int:
+    """Count one revision per report."""
     return revision_count + 1
 
 # Compose the team
@@ -144,7 +145,7 @@ research_team = Graph([
     reviewer.as_node(),
     track_revisions,
     review_gate,
-], name="research_team")
+], name="research_team", entrypoint="researcher")
 
 # Run the team. Flat GraphNodes keep common inputs in the parent flow, so the
 # researcher's `topic` is addressed as `topic`.

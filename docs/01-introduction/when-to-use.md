@@ -123,26 +123,25 @@ Hypergraph adds value when you have non-trivial composition, reuse, or control f
 
 ### You Need Production Maturity Today
 
-Hypergraph is in **alpha**. The core features work, but:
+Hypergraph is in **beta**. The core features work, but:
 
-- Breaking API changes are possible
+- API changes are still possible before 1.0; [the release contract](../release.md) says how much notice you get
 - Ecosystem integrations are limited
-- Durable workflow runtime patterns are possible, but still more manual than in platforms like Inngest, DBOS, or Restate
+- The [Durable Host](../05-how-to/run-durable-work.md) runs on one machine, where Inngest, DBOS and Restate run across many
 
 ### You Want A Turnkey Durable Workflow Platform
 
 Hypergraph already has:
 
-- interrupts for pause/resume
-- checkpointing and lineage
-- nested graphs and batch execution
+- a [Durable Host](../05-how-to/run-durable-work.md): work saved before it runs, crash recovery, and stop, rerun and list from any process on the machine
+- questions stored with the run and answered later
+- checkpointing, lineage, nested graphs and durable batches
 
 But if your main need is a runtime that natively owns:
 
-- external event delivery
-- approval inboxes
-- waiting webhook resumes
-- lifecycle operations for long-lived workflows
+- workers spread over several servers
+- external event delivery and webhook routing
+- a ready-made approval inbox or operations dashboard
 
 then you should evaluate whether a more orchestration-heavy platform is a better fit today.
 
@@ -159,5 +158,6 @@ See the [Comparison](comparison.md) page for how hypergraph relates to other fra
 | Multi-turn AI workflows | Yes |
 | Minimal boilerplate | Yes |
 | Simple scripts | No — just use functions |
-| Production maturity today | Maybe — evaluate alpha status |
-| A turnkey durable workflow runtime | Not yet the primary strength |
+| Production maturity today | Maybe — it is in beta |
+| Durable work on one machine | Yes — the [Durable Host](../05-how-to/run-durable-work.md) |
+| A turnkey durable platform across servers | No — evaluate DBOS, Inngest or Restate |

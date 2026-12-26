@@ -49,7 +49,7 @@ pipeline = Graph([generate], name="pipeline")
 @node(output_name="variants")
 def generate_variants(
     base_prompt: str,
-    feedback: str = "",
+    feedback: str,
     num_variants: int = 3,
 ) -> list[str]:
     """
@@ -162,13 +162,14 @@ def select_best(test_results: list[dict]) -> dict:
 # ═══════════════════════════════════════════════════════════════
 
 @node(output_name="iteration")
-def track_iteration(iteration: int = 0) -> int:
+def track_iteration(variants: list[str], iteration: int = 0) -> int:
+    """Count one iteration per set of variants."""
     return iteration + 1
 
 @route(targets=["generate_variants", END])
 def optimization_gate(
     best_variant: dict,
-    iteration: int,
+    iteration: int = 0,
     target_score: float = 0.9,
     max_iterations: int = 5,
 ) -> str:
@@ -192,14 +193,14 @@ optimization_loop = Graph([
     select_best,
     track_iteration,
     optimization_gate,
-], name="optimization")
+], name="optimization", entrypoint="generate_variants")
 
 
 # ═══════════════════════════════════════════════════════════════
 # HUMAN-IN-THE-LOOP (OUTER)
 # ═══════════════════════════════════════════════════════════════
 
-@node(output_name="feedback")
+@node(output_name="feedback", emit="reviewed")
 def get_human_feedback(best_variant: dict, test_results: list[dict]) -> str:
     """
     Display results and get human feedback.
@@ -222,7 +223,7 @@ def get_human_feedback(best_variant: dict, test_results: list[dict]) -> str:
     return feedback
 
 
-@route(targets=["optimization", END])
+@route(targets=["optimization", END], wait_for="reviewed")
 def human_gate(feedback: str) -> str:
     """Check if human wants to continue."""
     if feedback.lower() in ("done", "quit", "exit", ""):
@@ -234,7 +235,7 @@ human_loop = Graph([
     optimization_loop.as_node(),  # Inner loop as a node
     get_human_feedback,
     human_gate,
-], name="human_optimization")
+], name="human_optimization", entrypoint="optimization")
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -265,6 +266,7 @@ async def main():
 
     result = await runner.run(human_loop, {
         "base_prompt": "You are a helpful assistant that explains technical concepts.",
+        "feedback": "",  # Seed: nothing to address in the first round
         "test_cases": test_cases,
         "target_score": 0.85,
         "max_iterations": 3,

@@ -251,7 +251,10 @@ def should_continue(messages: list) -> str:
         return END
     return "stream_turn"
 
-streaming_chat = Graph([stream_turn, update_history, should_continue])
+streaming_chat = Graph(
+    [stream_turn, update_history, should_continue],
+    entrypoint="stream_turn",
+)
 ```
 
 To stop mid-stream from another coroutine or endpoint:

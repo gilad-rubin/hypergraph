@@ -1,5 +1,5 @@
 [project]
-name = "hypergraph-ai"
+name = "hypergraph-py"
 version = "0.2.0b1"
 description = "A hierarchical and modular graph workflow framework for AI & ML"
 readme = "README.md"
@@ -30,6 +30,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+# The columnar half of a TableStore: SqliteTableStore needs only this.
 batch = [
     "pyarrow>=14.0.0",
 ]
@@ -38,6 +39,7 @@ daft = [
     "daft>=0.7.14",
 ]
 
+# Notebook display. PNG export also needs a browser: pip install playwright && playwright install chromium
 viz = [
     "ipykernel>=6.31.0",
 ]
@@ -74,20 +76,7 @@ telemetry = [
 ]
 
 all = [
-    "pyarrow>=14.0.0",
-    "daft>=0.7.14",
-    "hypercache>=0.2.2",
-    "ipykernel<7",
-    "ipywidgets>=8.1.7",
-    "nbformat>=5.10.4",
-    "tqdm>=4.67.1",
-    "rich>=13.0.0",
-    "logfire>=2.0.0",
-]
-
-modal = [
-    "modal>=0.64.0",
-    "cloudpickle>=3.0.0",
+    "hypergraph-py[batch,cache,checkpoint,daft,materialization,notebook,otel,progress,telemetry,viz]",
 ]
 
 examples = [
@@ -103,14 +92,18 @@ examples = [
     "pytrec-eval>=0.5",
     "rank-bm25>=0.2.2",
 ]
-dev = []
+
+# LanceDBStore reads through lance datasets (Table.to_lance), which lancedb leaves to pylance.
 materialization = [
     "lancedb>=0.33.0",
+    "pylance>=7.0.0",
     "pyarrow>=22.0.0",
 ]
 
 [project.urls]
 Homepage = "https://github.com/gilad-rubin/hypergraph"
+Documentation = "https://gilad-rubin.gitbook.io/hypergraph"
+Changelog = "https://github.com/gilad-rubin/hypergraph/blob/master/docs/changelog.md"
 Repository = "https://github.com/gilad-rubin/hypergraph"
 Issues = "https://github.com/gilad-rubin/hypergraph/issues"
 
@@ -151,10 +144,12 @@ packages = ["src/hypergraph"]
 
 [tool.hatch.build.targets.wheel.force-include]
 
-# Exclude old/deprecated code from distribution
+# Notes for people and agents working on the repository, not for its users
 [tool.hatch.build]
 exclude = [
-    "src/hypergraph/old/",
+    "**/AGENTS.md",
+    "**/CLAUDE.md",
+    "src/hypergraph/viz/DEBUGGING.md",
 ]
 
 [tool.hatch.build.targets.sdist]
@@ -175,6 +170,7 @@ testpaths = [
     "tests",
 ]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 markers = [
     "slow: marks tests as slow (run with pytest -m slow)",
     "full_matrix: marks tests that run the full capability matrix (CI only)",

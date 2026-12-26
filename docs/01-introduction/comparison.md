@@ -184,7 +184,7 @@ def should_continue(messages: list) -> str:
         return END
     return "generate"
 
-graph = Graph(nodes=[generate, accumulate, should_continue])
+graph = Graph(nodes=[generate, accumulate, should_continue], entrypoint="generate")
 ```
 
 ### LangGraph
@@ -249,11 +249,12 @@ That is the core comparison story: one model for DAGs, loops, hierarchy, and sca
 
 ### Where Hypergraph Is Lighter Today
 
-Hypergraph already has checkpointing, lineage, and interrupts, but it is still lighter on runtime orchestration than DBOS / Inngest / Restate:
+The [Durable Host](../05-how-to/run-durable-work.md) saves work before it runs, recovers it after a crash, stores questions for a person to answer later, and lets any process on the machine follow, stop, answer or rerun a run. It is still lighter than DBOS / Inngest / Restate:
 
-- external-event resume is more app-managed
-- approval inboxes are buildable but not first-class
-- workflow lifecycle operations are less prominent than the graph API
+- one Run Home is one SQLite file on one machine; there is no multi-server backend yet
+- resuming on an external event is your code calling `client.answer()`; there is no event router
+- pending questions are queryable, but the approval screen is yours to build
+- there is no hosted control plane or dashboard
 
 ### Function Portability
 

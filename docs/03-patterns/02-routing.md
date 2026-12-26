@@ -279,7 +279,10 @@ def should_continue(conversation: list, max_turns: int = 5) -> str:
         return END
     return "retrieve"  # Loop back for another round
 
-graph = Graph([retrieve, generate, update_conversation, should_continue])
+graph = Graph(
+    [retrieve, generate, update_conversation, should_continue],
+    entrypoint="retrieve",
+)
 
 # Seed inputs break the cycle - initial values before first iteration
 runner = SyncRunner()
@@ -330,7 +333,10 @@ def finalize(draft: str) -> str:
     """Final processing of approved draft."""
     return draft.strip()
 
-graph = Graph([generate_draft, evaluate, generate_feedback, quality_gate, finalize])
+graph = Graph(
+    [generate_draft, evaluate, generate_feedback, quality_gate, finalize],
+    entrypoint="generate_draft",
+)
 
 runner = SyncRunner()
 result = runner.run(graph, {
