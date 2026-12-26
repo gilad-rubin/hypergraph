@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from hypergraph.checkpointers.types import StepStatus, WorkflowStatus
 from hypergraph.runners._shared._inspect import current_inspection
+from hypergraph.runners._shared.input_normalization import child_graph_and_inputs
 from hypergraph.runners._shared.outputs import collect_as_lists
 from hypergraph.runners._shared.state_restore import (
     graphnode_child_workflow_id,
@@ -51,7 +52,7 @@ class SyncGraphNodeExecutor:
             Dict mapping output names to their values
         """
         # Translate renamed input keys back to original inner graph names
-        inner_inputs = node.map_inputs_to_params(inputs)
+        child_graph, inner_inputs = child_graph_and_inputs(node, inputs, ctx.definition_inputs)
         child_workflow_id = graphnode_child_workflow_id(ctx.workflow_id, node.name, state)
         map_config = node.map_config
 
@@ -197,7 +198,7 @@ class SyncGraphNodeExecutor:
                     map_kwargs["_inspection_path"] = (*inspection_path, node.name)
             if getattr(node, "_complete_on_stop", False):
                 map_kwargs["_complete_on_stop"] = True
-            results = runner.map(node.graph, inner_inputs, **map_kwargs)
+            results = runner.map(child_graph, inner_inputs, **map_kwargs)
             if ctx.on_inner_log:
                 for result in results:
                     if result.log is not None:
@@ -226,7 +227,7 @@ class SyncGraphNodeExecutor:
         if getattr(node, "_complete_on_stop", False):
             run_kwargs["_complete_on_stop"] = True
 
-        result = runner.run(node.graph, inner_inputs, **run_kwargs)
+        result = runner.run(child_graph, inner_inputs, **run_kwargs)
         if ctx.on_inner_log and result.log is not None:
             ctx.on_inner_log(result.log)
         return node.map_outputs_from_original(result.values)

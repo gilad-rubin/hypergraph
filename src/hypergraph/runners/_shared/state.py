@@ -118,6 +118,10 @@ class ExecutionContext:
     durable host's active-Run cap. A nested graph inherits the enclosing
     graph's budgets and composes its own on top, so a node covered by a
     budget stays covered when it moves inside ``as_node()``.
+
+    ``definition_inputs`` names the inputs of the GraphNode being executed that
+    this graph's definition supplied (a bind at any level, a signature default)
+    rather than a caller or an upstream node.
     """
 
     event_processors: list[EventProcessor] | None = None
@@ -137,6 +141,7 @@ class ExecutionContext:
     superstep: int = 0
     persist_boundaries: bool = False
     provider_limits: tuple[ProcessLocalLimiter, ...] = ()
+    definition_inputs: frozenset[str] = frozenset()
 
 
 @dataclass

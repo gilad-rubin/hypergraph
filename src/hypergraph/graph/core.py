@@ -1160,6 +1160,20 @@ class Graph:
         new_graph._bound = {**self._bound, **canonical}
         return new_graph
 
+    def _with_enclosing_values(self, values: dict[str, Any]) -> Graph:
+        """Return this graph holding values an enclosing graph's definition supplies to it."""
+        if not values:
+            return self
+        held = self._shallow_copy()
+        held._bound.update(values)
+        spec = self.inputs
+        held.inputs = InputSpec(
+            required=tuple(name for name in spec.required if name not in values),
+            optional=(*spec.optional, *(name for name in spec.required if name in values)),
+            bound={**spec.bound, **values},
+        )
+        return held
+
     def unbind(self, *keys: str) -> Graph:
         """Remove specific bindings. Returns new Graph."""
         new_graph = self._shallow_copy()
