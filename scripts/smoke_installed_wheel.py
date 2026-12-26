@@ -156,6 +156,16 @@ def smoke(wheel: Path, extra: str) -> str | None:
             result = subprocess.run(command, cwd=directory, env=environment, capture_output=True, text=True, timeout=900)
             if result.returncode:
                 return f"{' '.join(command[:3])} exited with {result.returncode}\n{result.stdout}{result.stderr}"
+        if extra == "daft":
+            import collections
+
+            runs = {}
+            for label, flags in (("plain", ["-I"]), ("faulthandler", ["-I", "-X", "faulthandler"])):
+                with ThreadPoolExecutor(4) as pool:
+                    results = list(pool.map(lambda _: subprocess.run([str(python), *flags, str(script)], cwd=directory, env=environment, capture_output=True, text=True, timeout=120), range(60)))  # noqa: B023
+                runs[label] = collections.Counter((r.returncode, "checks passed" in r.stdout) for r in results)
+                bad = next((r for r in results if r.returncode), None)
+                print(label, runs[label], (bad.stdout + bad.stderr)[:3000] if bad else "", flush=True)
     return None
 
 
