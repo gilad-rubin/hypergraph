@@ -268,17 +268,12 @@ class Provenance:
         return producer if isinstance(producer, tuple) else (producer,)
 
     @staticmethod
-    def node_params(node: Any) -> Mapping[str, inspect.Parameter]:
-        func = node_func(node)
-        if func is not None:
-            return inspect.signature(func).parameters
-        params: dict[str, inspect.Parameter] = {}
-        for name in getattr(node, "inputs", ()):
-            default = inspect.Parameter.empty
-            if hasattr(node, "has_default_for") and node.has_default_for(name):
-                default = node.get_default_for(name)
-            params[name] = inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=default)
-        return params
+    def node_params(node: Any) -> Mapping[str, bool]:
+        """A node's input addresses, each with whether it has a default to fall back on."""
+        if hasattr(node, "inputs"):
+            return {address: node.has_default_for(address) for address in node.inputs}
+        parameters = inspect.signature(node_func(node)).parameters
+        return {name: parameter.default is not inspect.Parameter.empty for name, parameter in parameters.items()}
 
     def node_columns(self, node: Any, spec: TableSpec | None = None) -> list[Any]:
         return [column for column in self.derived_columns(spec) if any(producer is node for producer in self.column_producers(column))]
@@ -327,8 +322,9 @@ class Provenance:
 
         The two halves answer different questions and must not be conflated.
         VALUES are what can be hashed and re-bound, so they come from the graphs
-        at or ABOVE the node (a root binding wins on a shared name, mirroring
-        ``Provenance.bind_child_components``). NAMES are what the node must
+        at or ABOVE the node (the nearest graph wins on a shared name: with one
+        owner per address, the outer value of that name is another input's,
+        see ``Provenance.bind_child_components``). NAMES are what the node must
         never receive as a run value, and that set is strictly larger: a
         ``GraphNode`` still advertises in ``inputs`` a name its own subgraph
         binds. The child-table schema no longer builds a column for such a name
@@ -345,7 +341,7 @@ class Provenance:
             def walk(graph: Any, inherited: Mapping[str, Any], inherited_names: frozenset[str]) -> None:
                 if graph is None or not hasattr(graph, "iter_nodes"):
                     return
-                visible = {**dict(getattr(graph, "_bound", None) or {}), **inherited}
+                visible = {**inherited, **(getattr(graph, "_bound", None) or {})}
                 names = inherited_names | frozenset(visible) | graph_bound_names(graph)
                 for inner in graph.iter_nodes():
                     by_node[id(inner)] = (visible, names)
@@ -384,7 +380,7 @@ class Provenance:
         visible, bound = self._bindings(node)
         components = {name: value for name, value in visible.items() if name in params}
         inputs: dict[str, Any] = {}
-        for name, parameter in params.items():
+        for name, has_default in params.items():
             # A name bound below the node has no value here to hash, but it is
             # recipe all the same — ``compute_node_recipe_hash`` already folds
             # it in — so it is neither an input nor a missing required one.
@@ -392,15 +388,15 @@ class Provenance:
                 continue
             if name in values:
                 inputs[name] = values[name]
-            elif parameter.default is inspect.Parameter.empty:
+            elif not has_default:
                 return None
         recorded = recorded_values(inputs, self.record_columns(spec))
-        return compute_column_provenance(node, recorded, _component_config_hashes(components), frozenset(components))
+        return compute_column_provenance(node, recorded, _component_config_hashes(components))
 
     def node_recipe(self, node: Any) -> str:
         params = self.node_params(node)
         components = {name: value for name, value in self.visible_bound(node).items() if name in params}
-        return compute_recipe_fingerprint(node, _component_config_hashes(components), frozenset(components))
+        return compute_recipe_fingerprint(node, _component_config_hashes(components))
 
     def column_recipe(self, column: Any) -> str:
         """Recipe identity of a derived COLUMN: its producer's recipe — or, for a
@@ -419,27 +415,11 @@ class Provenance:
         child. Without these the root row fingerprint never moves for a child
         recipe change and ``sync()`` reports SKIPPED while the child rows read
         as drifted — identity saying one thing and execution doing another.
-
-        Names this table binds are shadowed, the same rule
-        ``recipe_component_hashes`` applies: a root binding flattens down onto
-        the child graph at run time, so the child value it overrides is not
-        recipe and must not report a drift the run would never honor.
         """
         target = spec or self.spec
         cached = self._mounted_payloads_cache.get(target.name)
         if cached is None:
-            payloads: list[str] = []
-
-            def descend(parent: TableSpec, shadowed: frozenset[str]) -> None:
-                # Descend rather than flatten: a grain mounted under another
-                # grain is shadowed by that grain's bindings too, so the shadow
-                # set has to grow on the way down.
-                for child in parent.children:
-                    payloads.extend(f"{child.name}/{part}" for part in graph_bound_payloads(child.child_graph, shadowed))
-                    descend(child, shadowed | frozenset(getattr(child.child_graph, "_bound", None) or {}))
-
-            descend(target, frozenset(self.components))
-            cached = payloads
+            cached = [f"{child.name}/{part}" for child in iter_child_specs(target) for part in graph_bound_payloads(child.child_graph)]
             self._mounted_payloads_cache[target.name] = cached
         return cached
 
@@ -485,7 +465,7 @@ class Provenance:
         # A GraphNode's recipe also covers what its inner graphs bind: those
         # values never appear in its own signature, so without this the journal
         # cannot resolve a subgraph stamp back to the prompt text behind it.
-        for payload in sorted(nested_bound_payloads(node, frozenset(self.visible_bound(node)))):
+        for payload in sorted(nested_bound_payloads(node)):
             entries.append(RecipeEntry(compute_payload_hash(payload), KIND_BOUND_VALUE, payload))
         return tuple(entries)
 
@@ -510,10 +490,7 @@ class Provenance:
         graph = self._column_graphs.get(id(node))
         if graph is None:
             label = getattr(node_func(node), "__name__", None) or getattr(node, "name", "column")
-            graph = Graph([node], name=f"{self.spec.name}__{label}")
-            binds = {name: value for name, value in self.visible_bound(node).items() if name in set(graph.inputs.all)}
-            if binds:
-                graph = graph.bind(**binds)
+            graph = self._rebind(Graph([node], name=f"{self.spec.name}__{label}"), self.visible_bound(node))
             self._column_graphs[id(node)] = graph
         return graph
 
@@ -530,15 +507,16 @@ class Provenance:
     # decided from the same recipe knowledge, so they are cut here (cached, and
     # re-bound to the table's components) rather than in the write plan.
 
-    def _bind_components(self, graph: Any) -> Any:
-        bindings = {name: value for name, value in self.components.items() if name in set(graph.inputs.all)}
-        return graph.bind(**bindings) if bindings else graph
+    @staticmethod
+    def _rebind(graph: Any, values: Mapping[str, Any]) -> Any:
+        """``graph`` with the ``values`` it reads, except where it or a graph nested in it binds its own."""
+        open_names = set(graph.inputs.all) - set(graph.inputs.bound)
+        bindings = {name: value for name, value in values.items() if name in open_names}
+        return graph.bind(bindings) if bindings else graph
 
     def bind_child_components(self, child_graph: Any) -> Any:
         """Bind the table's components into a child graph that accepts them."""
-        if not self.components:
-            return child_graph
-        return self._bind_components(child_graph)
+        return self._rebind(child_graph, self.components)
 
     def node_names_downstream(self, roots: set[str], graph: Any | None = None) -> set[str]:
         """``roots`` plus every node reachable from them."""
@@ -574,11 +552,12 @@ class Provenance:
                 "How to fix: keep each answer_name on an interrupt node in the graph passed to as_table()."
             )
 
-        graph = self._bind_components(
+        graph = self._rebind(
             Graph(
                 [node for name, node in self.graph.nodes.items() if name in selected],
                 name=f"{self.spec.name}__answer",
-            )
+            ),
+            self.components,
         )
         self._answer_graphs[key] = graph
         return graph
@@ -609,11 +588,12 @@ class Provenance:
         if cached is not None:
             return cached
         selected = self.node_names_downstream({gate.name}, source)
-        graph = self._bind_components(
+        graph = self._rebind(
             Graph(
                 [node for name, node in source.nodes.items() if name in selected],
                 name=f"{table_name}__{gate.name}",
-            )
+            ),
+            {**self.components, **source._bound},
         )
         self._routed_graphs[cache_key] = graph
         return graph

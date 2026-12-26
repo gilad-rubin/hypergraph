@@ -202,9 +202,10 @@ def _input_types(graph: Any) -> dict[str, Any]:
         func = node_func(node_obj)
         if func is None:
             continue
-        for name, hint in typing.get_type_hints(func).items():
-            if name != "return":
-                input_types.setdefault(name, hint)
+        hints = typing.get_type_hints(func)
+        for name, address in node_obj.map_inputs_to_params({address: address for address in node_obj.inputs}).items():
+            if name in hints:
+                input_types.setdefault(address, hints[name])
     for name, hint in _consumer_types(graph):
         if declares_record(hint) and not declares_record(input_types.get(name)):
             input_types[name] = hint

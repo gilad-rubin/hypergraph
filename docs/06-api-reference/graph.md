@@ -357,7 +357,7 @@ print(g.inputs.required)  # ('x',)
 
 **Raises:**
 - `ValueError` - If binding a name not recognized as a graph input in the current scope, or if the same key is provided in both the positional dict and as a kwarg.
-- `GraphConfigError` - If graph construction detects an invalid binding for the configured graph scope.
+- `GraphConfigError` - If a nested graph in the current scope already binds the same address, even to the same value, or if graph construction detects another invalid binding for the configured graph scope.
 
 #### Addressing GraphNode inputs
 
@@ -390,7 +390,7 @@ outer.bind(inner={"x": 5})
 Graph([inner.bind(x=5).as_node(namespaced=True)], name="outer")
 ```
 
-All three produce the same `outer.inputs.bound == {"inner.x": 5}`.
+All three produce the same `outer.inputs.bound == {"inner.x": 5}`. Use one of them: one graph owns a binding, so binding `inner.x` on `outer` after form 3 raises `GraphConfigError`. To move a value from the inner graph to the outer one, call `inner.unbind("x")` before composing.
 
 For multi-level namespaced nesting, addresses chain (`"middle.inner.x"`) and nested-dicts nest (`{"middle": {"inner": {"x": 5}}}`).
 

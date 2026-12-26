@@ -440,6 +440,8 @@ runner.run(configured, {})
 
 Binding directly on the inner graph (`Graph([inner.bind(x=5).as_node(namespaced=True)], name="outer")`) before composing is also valid and produces the same `outer.inputs.bound == {"inner.x": 5}`.
 
+One graph owns a binding. Once `inner` binds `x`, `outer.bind({"inner.x": ...})` raises `GraphConfigError`, even for the same value. To move the value up, drop it where it is bound: `Graph([inner.unbind("x").as_node(namespaced=True)], name="outer").bind({"inner.x": 5})`. A value passed to `runner.run()` still overrides a binding at any depth, with a warning.
+
 Use the resolved-address form for single-key addressing; reach for the nested-dict form when you're grouping several inputs of the same namespaced `GraphNode`.
 
 ### When you get the address wrong

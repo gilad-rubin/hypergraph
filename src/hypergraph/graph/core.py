@@ -1122,8 +1122,15 @@ class Graph:
         ``with_entrypoint()`` / ``select()`` so that value becomes a true
         graph input.
 
+        One graph owns a binding. To lift a value a nested graph binds, unbind
+        it there before nesting, then bind it here:
+
+            Graph([inner.unbind("x").as_node()]).bind(x=v)
+
         Raises:
             ValueError: If a key is not a valid graph input in the current scope.
+            GraphConfigError: If a nested graph in the current scope already
+                binds the same address, even to the same value.
         """
         from hypergraph.graph.addressing import flatten_subgraph_addressing, format_did_you_mean
 
@@ -1158,6 +1165,7 @@ class Graph:
 
         new_graph = self._shallow_copy()
         new_graph._bound = {**self._bound, **canonical}
+        _ = new_graph.inputs
         return new_graph
 
     def _with_enclosing_values(self, values: dict[str, Any]) -> Graph:
