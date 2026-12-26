@@ -91,7 +91,7 @@ class RowBuilder:
             column_type = str
             for spec_column in self._spec.columns:
                 if spec_column.name == column and spec_column.role == "derived" and spec_column.produced_by:
-                    column_type = return_type(spec_column.produced_by)
+                    column_type = return_type(self._provenance.column_producers(spec_column)[0])
                     break
             self._commit.evolve_schema(
                 self._spec.name,
@@ -308,10 +308,12 @@ class RowBuilder:
                     provenances[column.name] = provenance
         return provenances
 
-    def child_provenances(self, child_spec: TableSpec, values: dict[str, Any]) -> dict[str, str | None]:
+    def child_provenances(self, child_spec: TableSpec, values: dict[str, Any], executed: set[str]) -> dict[str, str | None]:
+        """Every derived column's stamp; a column several branches produce takes the one of the branch that ran."""
         provenances: dict[str, str | None] = {}
         for node in self._provenance.nodes_in_dependency_order(child_spec):
             provenance = self._provenance.node_provenance(node, values, child_spec)
             for column in self._provenance.node_columns(node, child_spec):
-                provenances[column.name] = provenance
+                if column.name not in provenances or node.name in executed:
+                    provenances[column.name] = provenance
         return provenances

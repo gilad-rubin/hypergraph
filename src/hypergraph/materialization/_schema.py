@@ -14,8 +14,8 @@ import dataclasses
 import inspect
 import types
 import typing
-from collections.abc import Collection, Iterator
-from dataclasses import dataclass, field
+from collections.abc import Collection, Iterator, Mapping
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from pydantic import BaseModel, RootModel
@@ -95,6 +95,7 @@ class TableSpec:
     map_input: str | None = None
     #: Child grains only: the item fields a new row shares with the row it continues (``map_over(lineage=...)``).
     lineage: tuple[str, ...] = ()
+    boundary_input_names: Mapping[str, str] = field(default_factory=dict)
 
 
 def record_columns(spec: TableSpec) -> dict[str, Any]:
@@ -457,30 +458,7 @@ def analyze_table(
         child_specs.append(spec)
     child_map_inputs = {cs.map_input for cs in child_specs if cs.map_input}
 
-    nodes_dict = graph.nodes if isinstance(graph.nodes, dict) else {}
-    output_columns: dict[str, ColumnSpec] = {}
-    for _name, n in nodes_dict.items():
-        for out_name in n.data_outputs if hasattr(n, "data_outputs") else ():
-            if out_name not in child_map_inputs:
-                _validate_column_name(out_name, "derived")
-                role = "answer" if getattr(n, "is_interrupt", False) else "derived"
-                python_type = n.get_output_type(out_name) if role == "answer" else _output_type(n, out_name)
-                column = _column(out_name, role=role, produced_by=n, python_type=python_type or str)
-                existing = output_columns.get(out_name)
-                if existing is None:
-                    output_columns[out_name] = column
-                    root_columns.append(column)
-                else:
-                    producers = existing.produced_by if isinstance(existing.produced_by, tuple) else (existing.produced_by,)
-                    merged = ColumnSpec(
-                        name=existing.name,
-                        role=existing.role,
-                        produced_by=(*producers, n),
-                        content_key=existing.content_key,
-                        arrow_type=existing.arrow_type,
-                    )
-                    output_columns[out_name] = merged
-                    root_columns[root_columns.index(existing)] = merged
+    root_columns.extend(_output_columns(graph, skip=child_map_inputs, holds_answers=True))
 
     derived_cols = [c for c in root_columns if c.role in ("derived", "answer")]
     prov_cols = [_column(f"{PROVENANCE_PREFIX}{c.name}", role="internal") for c in derived_cols]
@@ -508,6 +486,58 @@ def analyze_table(
     return TableSpec(name=table_name, identity=identity, columns=final_columns, children=child_specs)
 
 
+def _output_columns(graph: Any, *, skip: Collection[str] = (), holds_answers: bool = False) -> list[ColumnSpec]:
+    """One column per output name, with every exclusive branch that produces the name as its producer."""
+    columns: dict[str, ColumnSpec] = {}
+    for producer in graph.nodes.values() if isinstance(graph.nodes, dict) else ():
+        for out_name in producer.data_outputs if hasattr(producer, "data_outputs") else ():
+            if out_name in skip:
+                continue
+            _validate_column_name(out_name, "derived")
+            existing = columns.get(out_name)
+            if existing is not None:
+                producers = existing.produced_by if isinstance(existing.produced_by, tuple) else (existing.produced_by,)
+                columns[out_name] = replace(existing, produced_by=(*producers, producer))
+                continue
+            is_answer = holds_answers and getattr(producer, "is_interrupt", False)
+            python_type = producer.get_output_type(out_name) if is_answer else _output_type(producer, out_name)
+            columns[out_name] = _column(out_name, role="answer" if is_answer else "derived", produced_by=producer, python_type=python_type or str)
+    return list(columns.values())
+
+
+def _boundary_input_names(map_node: Any, components: Mapping[str, Any]) -> dict[str, str]:
+    """The child inputs a mapped node gives another name, each with the name the table's graph knows it by."""
+    names: dict[str, str] = {}
+    for name in map_node.graph.inputs.all:
+        address = map_node.map_input_name_from_original(name)
+        renamed = map_node._projection.input_local_by_original.get(name, name) != name
+        if address != name and (renamed or address in components):
+            names[name] = address
+    return names
+
+
+def child_components(components: Mapping[str, Any], boundary_input_names: Mapping[str, str]) -> dict[str, Any]:
+    """The table's bound values under the names a mapped child graph gives its own inputs."""
+    visible = {name: value for name, value in components.items() if name not in boundary_input_names}
+    visible.update({name: components[address] for name, address in boundary_input_names.items() if address in components})
+    return visible
+
+
+def child_item_values(item: Mapping[str, Any], spec: TableSpec) -> dict[str, Any]:
+    """A mapped item's fields under the child graph's own input names.
+
+    An item that already holds every renamed input by its own name, as one rebuilt from a stored row does, is unchanged.
+    """
+    sources = {column.name for column in spec.columns if column.role == "source"}
+    renamed = {name: address for name, address in spec.boundary_input_names.items() if name in sources}
+    if all(name in item for name in renamed):
+        return dict(item)
+    addresses = set(renamed.values()) - {spec.identity}
+    values = {name: value for name, value in item.items() if name not in addresses}
+    values.update({name: item[address] for name, address in renamed.items() if address in item})
+    return values
+
+
 def _analyze_map_over(map_node: Any, components: dict[str, Any]) -> TableSpec | None:
     config = map_node._map_config if hasattr(map_node, "_map_config") else {}
     identity = config.get("identity", "item_id")
@@ -516,10 +546,11 @@ def _analyze_map_over(map_node: Any, components: dict[str, Any]) -> TableSpec | 
     map_input = raw_map_over[0] if isinstance(raw_map_over, list) and raw_map_over else config.get("map_over")
 
     child_columns = [_column(identity, role="identity"), _column(PARENT_LINK_COLUMN, role="parent_link")]
+    boundary_input_names = _boundary_input_names(map_node, components) if inner_graph else {}
 
     if inner_graph:
         input_types = _input_types(inner_graph)
-        component_names = set(components.keys())
+        component_names = set(child_components(components, boundary_input_names))
         inner_all = input_names(inner_graph.inputs.required) | input_names(inner_graph.inputs.optional)
         # A name the child graph binds (at any depth) is recipe, so nothing can
         # ever write a value into a column for it. ``optional`` stays in the set:
@@ -529,12 +560,8 @@ def _analyze_map_over(map_node: Any, components: dict[str, Any]) -> TableSpec | 
         for inp_name in sorted(inner_all):
             if inp_name != identity and inp_name not in component_names and inp_name not in bound:
                 child_columns.append(_column(inp_name, role="source", content_key=True, python_type=input_types.get(inp_name, str)))
-        nodes_dict = inner_graph.nodes if isinstance(inner_graph.nodes, dict) else {}
-        for _name, n in nodes_dict.items():
-            for out_name in n.data_outputs if hasattr(n, "data_outputs") else []:
-                _validate_column_name(out_name, "derived")
-                child_columns.append(_column(out_name, role="derived", produced_by=n, python_type=_output_type(n, out_name)))
-        derived_child_cols = [c for c in child_columns if c.role == "derived"]
+        derived_child_cols = _output_columns(inner_graph)
+        child_columns.extend(derived_child_cols)
         child_columns.extend(_column(f"{PROVENANCE_PREFIX}{c.name}", role="internal") for c in derived_child_cols)
         # Child rows stamp their own child-graph recipe (scoped, like the
         # child fingerprint), so the column exists exactly when a recipe does.
@@ -542,8 +569,10 @@ def _analyze_map_over(map_node: Any, components: dict[str, Any]) -> TableSpec | 
 
     child_columns.extend(_internal_columns())
 
-    lineage = tuple(config.get("lineage") or ())
-    held = set(item_schema_fields(config.get("schema"))) | {column.name for column in child_columns if column.role == "source"}
+    sources = {column.name for column in child_columns if column.role == "source"}
+    child_names = {address: name for name, address in boundary_input_names.items() if name in sources}
+    lineage = tuple(name if name in sources else child_names.get(name, name) for name in config.get("lineage") or ())
+    held = set(item_schema_fields(config.get("schema"))) | sources
     if unknown := [name for name in lineage if name not in held]:
         raise GraphConfigError(
             "map_over(lineage=...) names fields the child rows do not hold.\n\n"
@@ -558,4 +587,5 @@ def _analyze_map_over(map_node: Any, components: dict[str, Any]) -> TableSpec | 
         child_graph=inner_graph,
         map_input=map_input,
         lineage=lineage,
+        boundary_input_names=boundary_input_names,
     )

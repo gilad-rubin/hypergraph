@@ -408,6 +408,32 @@ it just cannot be edited under that name any more. A child input with a plain
 default is different — it is fed from the mapped item, so it stays a normal
 source column.
 
+When the mapped node renames an input, the table and the mapped items use the
+new name. The child column keeps the child graph's own name:
+
+```python
+@node(output_name="pages")
+def split_pages(text: str) -> list[dict]:
+    return [{"page_id": f"p-{i}", "page_text": part} for i, part in enumerate(text.split("|"))]
+
+@node(output_name="title")
+def write_title(text: str, style: str) -> str:
+    return f"{style}: {text[:20]}"
+
+@node(output_name="summary")
+def summarize(body: str, style: str) -> str:
+    return f"{style}: {body[:20]}"
+
+pages = Graph([summarize], name="page").as_node().rename_inputs(body="page_text", style="page_style")
+reports = Graph([split_pages, write_title, pages.map_over("pages", identity="page_id")]).bind(
+    style="formal",
+    page_style="short",
+)
+```
+
+Each page runs with `page_style`. Changing it re-derives the pages; changing
+`style` leaves them as they are.
+
 ## Re-derive one column
 
 ```python

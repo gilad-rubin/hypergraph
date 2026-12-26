@@ -58,6 +58,7 @@ from hypergraph.materialization._schema import (
     PROVENANCE_PREFIX,
     RECIPE_COLUMN,
     TableSpec,
+    child_item_values,
     input_names,
     is_internal_column,
     refuse_computed_columns,
@@ -495,7 +496,7 @@ class WritePlanner:
         fresh: bool = False,
     ) -> Generator[RunGraph, Any, None]:
         write_gen = child_gens.for_table(child_spec.name)
-        child_item = normalize_to_dict(raw_item)
+        child_item = child_item_values(normalize_to_dict(raw_item), child_spec)
         child_identity = child_item.get(child_spec.identity, "")
         child_inputs = {
             column.name: child_item[column.name]
@@ -565,7 +566,8 @@ class WritePlanner:
 
         if row is None:
             try:
-                child_outputs = _run_values((yield RunGraph(bound_graph, child_inputs)))
+                result = yield RunGraph(bound_graph, child_inputs)
+                child_outputs = _run_values(result)
             except Exception as error:
                 if self._on_error == "raise":
                     raise
@@ -581,7 +583,7 @@ class WritePlanner:
                 status=RowStatus.COMPLETE,
                 error=None,
                 outputs=child_outputs,
-                provenances=self._rows.child_provenances(child_spec, {**child_item, **child_outputs}),
+                provenances=self._rows.child_provenances(child_spec, {**child_item, **child_outputs}, self._executed_nodes(result)),
                 annotations=self._child_annotations(existing, child_spec),
             )
         self._commit.write_derived_child(child_spec.name, row, errored=False)
@@ -601,7 +603,7 @@ class WritePlanner:
         # older generations, except the rows this batch kept) removes every
         # stale row and no tie can survive.
         child_gens.for_table(child_spec.name)
-        bound_graph = self._provenance.bind_child_components(child_spec.child_graph)
+        bound_graph = self._provenance.bind_child_components(child_spec)
         operations = tuple(self._insert_child_item(parent_id, item, child_spec, bound_graph, child_gens, fresh) for item in child_items)
         if operations:
             yield RunOperations(operations, self._page_max_concurrency)

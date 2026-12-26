@@ -42,6 +42,7 @@ from hypergraph.materialization._schema import (
     PROVENANCE_PREFIX,
     RECIPE_COLUMN,
     TableSpec,
+    child_components,
     graph_bound_names,
     input_names,
     is_internal_column,
@@ -311,6 +312,10 @@ class Provenance:
                 break
         return tuple(ordered)
 
+    def table_components(self, spec: TableSpec) -> dict[str, Any]:
+        """The bound values one table's graph reads, under the names that graph gives its inputs."""
+        return child_components(self.components, spec.boundary_input_names)
+
     def _bindings(self, node: Any) -> tuple[Mapping[str, Any], frozenset[str]]:
         """``(values visible at or above this node, every name it must not be handed)``.
 
@@ -347,10 +352,10 @@ class Provenance:
                     by_node[id(inner)] = (visible, names)
                     walk(getattr(inner, "graph", None), visible, names)
 
-            root_names = frozenset(self.components)
-            walk(self.graph, self.components, root_names)
+            walk(self.graph, self.components, frozenset(self.components))
             for child in iter_child_specs(self.spec):
-                walk(child.child_graph, self.components, root_names)
+                visible = self.table_components(child)
+                walk(child.child_graph, visible, frozenset(visible))
             self._bound_by_node = by_node
         return self._bound_by_node.get(id(node), (self.components, frozenset(self.components)))
 
@@ -429,7 +434,7 @@ class Provenance:
     def child_fingerprint(self, child_inputs: Mapping[str, Any], child_spec: TableSpec) -> str:
         return compute_child_fingerprint(
             child_spec.child_graph,
-            dict(self.components),
+            self.table_components(child_spec),
             self._hashed_inputs(child_inputs, child_spec),
             self.mounted_payloads(child_spec),
         )
@@ -443,7 +448,7 @@ class Provenance:
     def current_child_recipe_fingerprint(self, child_spec: TableSpec) -> str:
         child_graph = child_spec.child_graph
         valid_inputs = set(child_graph.inputs.all) if child_graph is not None and hasattr(child_graph.inputs, "all") else set()
-        return compute_table_recipe_fingerprint(child_graph, dict(self.components), valid_inputs, self.mounted_payloads(child_spec))
+        return compute_table_recipe_fingerprint(child_graph, self.table_components(child_spec), valid_inputs, self.mounted_payloads(child_spec))
 
     def row_missing_stamp(self, row: Mapping[str, Any], recipe_column: str) -> bool:
         stamp = row.get(recipe_column)
@@ -514,9 +519,9 @@ class Provenance:
         bindings = {name: value for name, value in values.items() if name in open_names}
         return graph.bind(bindings) if bindings else graph
 
-    def bind_child_components(self, child_graph: Any) -> Any:
+    def bind_child_components(self, child_spec: TableSpec) -> Any:
         """Bind the table's components into a child graph that accepts them."""
-        return self._rebind(child_graph, self.components)
+        return self._rebind(child_spec.child_graph, self.table_components(child_spec))
 
     def node_names_downstream(self, roots: set[str], graph: Any | None = None) -> set[str]:
         """``roots`` plus every node reachable from them."""
@@ -581,9 +586,9 @@ class Provenance:
             frontier = predecessors
         return None
 
-    def routed_graph(self, gate: Any, source: Any, table_name: str) -> Any:
+    def routed_graph(self, gate: Any, source: Any, spec: TableSpec) -> Any:
         """The slice a gate decides: the gate and everything it can reach."""
-        cache_key = (table_name, gate.name)
+        cache_key = (spec.name, gate.name)
         cached = self._routed_graphs.get(cache_key)
         if cached is not None:
             return cached
@@ -591,9 +596,9 @@ class Provenance:
         graph = self._rebind(
             Graph(
                 [node for name, node in source.nodes.items() if name in selected],
-                name=f"{table_name}__{gate.name}",
+                name=f"{spec.name}__{gate.name}",
             ),
-            {**self.components, **source._bound},
+            {**self.table_components(spec), **source._bound},
         )
         self._routed_graphs[cache_key] = graph
         return graph
@@ -788,7 +793,7 @@ class Provenance:
         gate = self.routing_gate(request.node, state.graph)
         if gate is None:
             return state, request
-        graph = self.routed_graph(gate, state.graph, state.spec.name)
+        graph = self.routed_graph(gate, state.graph, state.spec)
         remaining = {node.name for node in state.nodes[state.node_index :]}
         return state, RunRoutedGraph(
             request=request,
@@ -806,14 +811,16 @@ class Provenance:
     ) -> ReconcileState:
         """Settle the node the routed run was reached for, and arm the rest.
 
-        The node that triggered the gate is settled with its OWN provenance,
-        unlike every other node in the scope (see ``_settle_routed``). That
-        asymmetry is today's stored behaviour and is preserved deliberately.
+        The node that triggered the gate settles by the same rule as the rest
+        of the scope: a branch that did not run leaves a shared column's stamp
+        to the branch that did.
         """
+        node_ran = request.node.name in executed
+        provenance = request.provenance if node_ran else self._unexecuted_provenance(state, request.node, request.provenance)
         settled = self.apply_reconcile_result(
             state,
-            request.request,
-            run_outputs if request.node.name in executed else {},
+            replace(request.request, provenance=provenance),
+            run_outputs if node_ran else {},
         )
         return replace(
             settled,
@@ -821,6 +828,14 @@ class Provenance:
             routed_outputs=_freeze(run_outputs),
             routed_executed=frozenset(executed),
         )
+
+    def _unexecuted_provenance(self, state: ReconcileState, node: Any, provenance: str) -> str:
+        """The stamp a node that did not run settles with: the one already recorded for a column it shares."""
+        recorded = dict(state.provenances)
+        for column in self.node_columns(node, state.spec):
+            if len(self.column_producers(column)) > 1 and column.name in recorded:
+                return recorded[column.name]
+        return provenance
 
     def _settle_routed(self, state: ReconcileState, node: Any, provenance: str) -> ReconcileState:
         """Settle one node the last routed run already covered.
@@ -832,14 +847,7 @@ class Provenance:
         """
         executed = node.name in state.routed_executed
         if not executed:
-            provenances = dict(state.provenances)
-            shared = [
-                provenances[column.name]
-                for column in self.node_columns(node, state.spec)
-                if len(self.column_producers(column)) > 1 and column.name in provenances
-            ]
-            if shared:
-                provenance = shared[0]
+            provenance = self._unexecuted_provenance(state, node, provenance)
         current = replace(state, routed_scope=state.routed_scope - {node.name})
         return self._advance_column(current, node, provenance, _thaw(current.routed_outputs) if executed else {})
 

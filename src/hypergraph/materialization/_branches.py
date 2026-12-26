@@ -32,6 +32,7 @@ from hypergraph.materialization._schema import (
     ColumnSpec,
     TableSpec,
     analyze_table,
+    child_item_values,
 )
 from hypergraph.materialization._types import RowReceipt, RowStatus, TableReceipt, TableStatus, WriteOutcome
 from hypergraph.materialization._write_actions import RunGraph, WriteOperation
@@ -101,10 +102,11 @@ class _Layout:
         raise KeyError(key)
 
 
-def _node_lineage(provenance: Provenance, node: Any, known: Mapping[str, str], output: str) -> str:
+def _node_lineage(provenance: Provenance, spec: TableSpec, node: Any, known: Mapping[str, str], output: str) -> str:
     inputs = []
+    components = provenance.table_components(spec)
     for name in getattr(node, "inputs", ()):
-        if name in provenance.components:
+        if name in components:
             continue
         inputs.append((name, known.get(name, _digest("external", name))))
     return _digest("column", output, provenance.node_recipe(node), sorted(inputs))
@@ -116,7 +118,7 @@ def _column_lineages(provenance: Provenance, spec: TableSpec, seeds: dict[str, s
     for node in provenance.nodes_in_dependency_order(spec):
         for column in provenance.node_columns(node, spec):
             producers = provenance.column_producers(column)
-            producer_lineages = [_node_lineage(provenance, producer, lineages, column.name) for producer in producers]
+            producer_lineages = [_node_lineage(provenance, spec, producer, lineages, column.name) for producer in producers]
             lineages[column.name] = _digest("producers", sorted(producer_lineages))
             recipes[column.name] = provenance.column_recipe(column)
     return lineages, recipes
@@ -169,7 +171,7 @@ def _build_layout(graph: Graph, identity: str, root_name: str) -> _Layout:
                 f"Child table: {child_spec.name!r}\n\n"
                 "How to fix: produce the mapped item list from one named graph node before map_over()."
             )
-        boundary_lineage = _node_lineage(provenance, boundary, root_lineages, child_spec.map_input)
+        boundary_lineage = _node_lineage(provenance, spec, boundary, root_lineages, child_spec.map_input)
         grain_lineage = _digest("child-grain", root_grain.lineage, boundary_lineage, child_spec.identity)
         child_seed = {
             child_spec.identity: _digest("child-identity", grain_lineage, child_spec.identity),
@@ -658,7 +660,7 @@ class MaterializationBranch:
                         self._layout.provenance.node_inputs(grain.boundary_node, values),
                     )
                     raw_items = _run_values(result).get(boundary_input)
-                    items = [normalize_to_dict(item) for item in raw_items] if isinstance(raw_items, list) else []
+                    items = [child_item_values(normalize_to_dict(item), grain.spec) for item in raw_items] if isinstance(raw_items, list) else []
                     changes[f"{PROVENANCE_PREFIX}{plan.boundary_physical}"] = self._layout.provenance.boundary_provenance_value(
                         provenance,
                         items,
