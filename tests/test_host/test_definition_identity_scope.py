@@ -24,14 +24,18 @@ What this file falsifies:
 8. (#452) The other end of that backlog: a stored submission the served
    Definition REFUSES to start is retired as a `start_refused` dead letter
    instead of sitting claimed forever with no runs row.
-9. (#452) And the door that let it in: `submit()` now compares `values` to
+9. The same refusal when an earlier attempt already left a run: a refused
+   RESUME ends the run as failed, and `client.rerun()` revives it.
+10. (#452) And the door that let it in: `submit()` now compares `values` to
    the served Definition's boundary inputs, the check `submit_batch()` has
    always applied per item.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from typing import Any
 
 import pytest
@@ -40,6 +44,7 @@ from hypergraph import (
     AsyncRunner,
     DefinitionId,
     Graph,
+    RetryPolicy,
     RunHomeReadModel,
     RunQuery,
     RunRef,
@@ -49,7 +54,7 @@ from hypergraph import (
     serve,
 )
 from hypergraph.checkpointers.types import WorkflowStatus
-from hypergraph.exceptions import GraphChangedError
+from hypergraph.exceptions import CheckpointCoercionError, CompactedRetentionError, GraphChangedError, MissingInputError
 from hypergraph.host import WaitingCondition, definition_struct_hash
 from hypergraph.host.views import DEAD_LETTER_START_REFUSED
 from tests.test_host._batch_interrupt import until, worker
@@ -628,6 +633,203 @@ class TestADefinitionThatRefusesToStartIsADeadLetter:
         assert view.status is WorkflowStatus.COMPLETED
         assert calls == ["wf-transient", "wf-transient"], "one attempt lost, the submission kept"
         assert ledger == ["cheap", "costly"]
+
+
+# === 9. The same refusal, met by a resume ===
+
+
+def _restartable(ledger: list[str], runner: Any, *, attempts: int = 3, waiting: list[int] | None = None) -> Graph:
+    """`cheap` commits; `costly` then finishes, or never does once it is in `waiting`."""
+
+    @node(output_name="cheap", retry=RetryPolicy(max_attempts=attempts, retry_on=(TimeoutError,)))
+    def cheap(x: int) -> int:
+        ledger.append("cheap")
+        return x + 1
+
+    def finishes(cheap: int) -> int:
+        ledger.append("costly")
+        return cheap * 10
+
+    async def never_finishes(cheap: int) -> int:
+        waiting.append(cheap)
+        await asyncio.Event().wait()
+        return cheap
+
+    costly = node(output_name="costly")(finishes if waiting is None else never_finishes).with_name("costly")
+    return Graph([cheap, costly], name="restartable").with_runner(runner)
+
+
+async def _interrupt_all(host, waiting: list[int], count: int) -> None:
+    """Stop a worker under `count` runs: each keeps its committed step and nobody holds it."""
+
+    async def all_waiting():
+        return len(waiting) == count
+
+    async with worker(host, "w-stops", drain_timeout=0.05):
+        await until(all_waiting)
+
+
+async def _interrupted(home, ledger: list[str], workflow_id: str) -> None:
+    waiting: list[int] = []
+    graph = _restartable(ledger, AsyncRunner(), waiting=waiting)
+    host = serve(graph, home=home, deployment_version="v1")
+    await host.submit(graph, {"x": 1}, workflow_id=workflow_id)
+    await _interrupt_all(host, waiting, 1)
+
+
+def _refusing_resume(error: BaseException) -> AsyncRunner:
+    class _RefusesTheResume(AsyncRunner):
+        async def run(self, graph, inputs=None, **kwargs):  # type: ignore[override]
+            raise error
+
+    return _RefusesTheResume()
+
+
+class TestARefusedResumeEndsTheRun:
+    """An earlier attempt's `runs` row says nothing about this attempt.
+
+    The Host used to read any runs row as "this attempt committed something"
+    and leave the submission claimed. On a resume the row is always there, so
+    a refusal every retry repeats renewed its lease for ever.
+    """
+
+    @pytest.mark.parametrize("runner", [AsyncRunner, SyncRunner], ids=["async", "sync"])
+    async def test_a_changed_retry_policy_fails_the_run_and_a_rerun_revives_it(self, home, runner):
+        ledger: list[str] = []
+        await _interrupted(home, ledger, "wf-policy")
+        ref = RunRef(home=home.uri, run_id="wf-policy")
+        host = serve(_restartable(ledger, runner(), attempts=5), home=home, deployment_version="v1")
+
+        async with worker(host, "w-next"):
+            refused = await host.client.follow(ref, deadline=10)
+            assert refused.status is WorkflowStatus.FAILED
+            assert ledger == ["cheap"], "the refusal ran no node"
+            assert _updates(home, "wf-policy")[-1] == (
+                "status",
+                {"status": "failed", "reason": "resume_refused", "error": "RetryPolicyChangedError"},
+            )
+            assert (await home._get_submission("wf-policy"))["state"] == "finished"
+            assert host.worker_errors == [], "handled, not crashed"
+
+            repeat = await host.client.rerun(ref)
+            revived = await host.client.follow(repeat.run_ref, deadline=10)
+
+        assert revived.status is WorkflowStatus.COMPLETED
+        assert ledger == ["cheap", "costly"], "the rerun reuses the step the first attempt committed"
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            GraphChangedError("wf-refused"),
+            CompactedRetentionError(workflow_id="wf-refused", source_run_id="wf-refused", pruned_nodes=("cheap",)),
+            CheckpointCoercionError(dict, TypeError("shape changed")),
+            MissingInputError(["x"]),
+        ],
+        ids=lambda error: type(error).__name__,
+    )
+    async def test_every_refusal_a_retry_would_repeat_ends_the_run(self, home, error):
+        ledger: list[str] = []
+        await _interrupted(home, ledger, "wf-refused")
+        host = serve(_restartable(ledger, _refusing_resume(error)), home=home, deployment_version="v1")
+
+        async with worker(host, "w-next"):
+            view = await host.client.follow(RunRef(home=home.uri, run_id="wf-refused"), deadline=10)
+
+        assert view.status is WorkflowStatus.FAILED
+        assert _updates(home, "wf-refused")[-1][1] == {"status": "failed", "reason": "resume_refused", "error": type(error).__name__}
+
+    async def test_the_refused_run_gives_its_admission_slot_back(self, home):
+        ledger: list[str] = []
+        await _interrupted(home, ledger, "wf-stuck")
+        home.max_active_runs = 1
+        graph = _restartable(ledger, AsyncRunner(), attempts=5)
+        host = serve(graph, home=home, deployment_version="v1")
+        behind = await host.submit(graph, {"x": 2}, workflow_id="wf-behind")
+
+        async with worker(host, "w-next"):
+            view = await host.client.follow(behind.run_ref, deadline=10)
+
+        assert view.status is WorkflowStatus.COMPLETED
+
+    async def test_a_refused_batch_child_settles_its_batch(self, home):
+        ledger: list[str] = []
+        waiting: list[int] = []
+        graph = _restartable(ledger, AsyncRunner(), waiting=waiting)
+        first = serve(graph, home=home, deployment_version="v1")
+        receipt = await first.submit_batch(graph, {"x": [1, 2]}, map_over="x", identity="x", workflow_id="drop-resumed")
+        await _interrupt_all(first, waiting, 2)
+
+        host = serve(_restartable(ledger, AsyncRunner(), attempts=5), home=home, deployment_version="v1")
+
+        async def settled_batch():
+            view = await host.client.get(receipt.batch_ref)
+            return view if view.settled else None
+
+        async with worker(host, "w-next"):
+            view = await until(settled_batch, timeout=10)
+
+        assert view.outcomes == {"1": "failed", "2": "failed"}
+
+    async def test_a_run_finished_elsewhere_is_released_with_the_outcome_it_has(self, home):
+        """Nothing is left to do, so nothing is left to hold: the run stays completed."""
+        ledger: list[str] = []
+        graph = _restartable(ledger, AsyncRunner())
+        host = serve(graph, home=home, deployment_version="v1")
+        await host.submit(graph, {"x": 1}, workflow_id="wf-done")
+        await AsyncRunner(checkpointer=home).run(graph, {"x": 1}, workflow_id="wf-done")
+
+        async def released():
+            return (await home._get_submission("wf-done"))["state"] == "finished"
+
+        async with worker(host, "w-next"):
+            await until(released, timeout=10)
+
+        assert (await home.get_run_async("wf-done")).status is WorkflowStatus.COMPLETED
+        assert ledger == ["cheap", "costly"]
+
+    async def test_a_blip_on_a_resume_stays_claimed_and_is_logged(self, home, caplog):
+        """The control: nothing proves a busy store will be busy next time."""
+        ledger: list[str] = []
+        await _interrupted(home, ledger, "wf-blip")
+        host = serve(_restartable(ledger, _refusing_resume(OSError("database is locked"))), home=home, deployment_version="v1")
+
+        async def raised():
+            return host.worker_errors or None
+
+        async with worker(host, "w-blip"):
+            await until(raised)
+            assert (await home._get_submission("wf-blip"))["state"] == "claimed"
+
+        (record,) = [record for record in caplog.records if record.levelno == logging.ERROR]
+        assert "wf-blip" in record.getMessage()
+        assert isinstance(record.exc_info[1], OSError)
+
+        healthy = serve(_restartable(ledger, AsyncRunner()), home=home, deployment_version="v1")
+        async with worker(healthy, "w-healthy"):
+            view = await healthy.client.follow(RunRef(home=home.uri, run_id="wf-blip"), deadline=10)
+        assert view.status is WorkflowStatus.COMPLETED
+        assert ledger == ["cheap", "costly"]
+
+    async def test_a_resume_that_started_and_then_raised_stays_claimed(self, home):
+        """The other control: the error's type alone never ends a run."""
+
+        class _RaisesAfterStarting(AsyncRunner):
+            async def run(self, graph, inputs=None, **kwargs):  # type: ignore[override]
+                await super().run(graph, inputs, **kwargs)
+                raise ValueError("raised once the attempt had started")
+
+        ledger: list[str] = []
+        await _interrupted(home, ledger, "wf-started")
+        host = serve(_restartable(ledger, _RaisesAfterStarting()), home=home, deployment_version="v1")
+
+        async def raised():
+            return host.worker_errors or None
+
+        async with worker(host, "w-next"):
+            await until(raised)
+            assert (await home._get_submission("wf-started"))["state"] == "claimed"
+
+        assert not any(payload.get("reason") == "resume_refused" for _kind, payload in _updates(home, "wf-started"))
 
 
 class TestSubmitChecksBoundaryInputsAtAcceptTime:

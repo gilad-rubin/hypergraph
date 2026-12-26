@@ -35,6 +35,9 @@ class Embedder:
 
 
 class Converter:
+    def cache_key(self) -> str:
+        return "two-utterances"
+
     def convert(self, source: str) -> list[Utterance]:
         return [
             Utterance(utterance_id="u0", text=f"{source} one", speaker="Alice", start=0.0, end=1.0),

@@ -15,7 +15,10 @@ payload is the same inside a nested graph as it is at the root.
 
 from __future__ import annotations
 
+import dataclasses
+import functools
 import warnings
+from typing import Any
 
 import pytest
 
@@ -274,7 +277,107 @@ def test_inner_bound_object_without_a_stable_payload_stays_excluded(tmp_path):
 
     first, second = OpaqueClient(), OpaqueClient()
     assert repr(first) != repr(second)
-    assert build(first).recipe_fingerprint() == build(second).recipe_fingerprint()
+    with pytest.warns(UserWarning, match="'client' \\(OpaqueClient\\) does not report its settings"):
+        assert build(first).recipe_fingerprint() == build(second).recipe_fingerprint()
+
+
+class Tagger:
+    def __init__(self, model: str) -> None:
+        self.model = model
+
+    def __call__(self, text: str) -> str:
+        return f"{self.model}:{text}"
+
+
+class KeyedTagger(Tagger):
+    def cache_key(self) -> dict[str, str]:
+        return {"model": self.model}
+
+
+class ConfiguredTagger(Tagger):
+    def _config(self) -> dict[str, str]:
+        return {"model": self.model}
+
+
+@dataclasses.dataclass
+class TaggerSettings:
+    model: str
+
+
+@node(output_name="page_tag")
+def apply_tagger(page_text: str, tagger: Any) -> str:
+    return tagger(page_text)
+
+
+def _tagger_on_the_root(tagger: Any, path) -> HyperTable:
+    return Graph([apply_tagger]).bind(tagger=tagger).as_table(identity="doc_id", store=LanceDBStore(str(path)))
+
+
+def _tagger_in_a_nested_graph(tagger: Any, path) -> HyperTable:
+    inner = Graph([apply_tagger], name="tagging").bind(tagger=tagger)
+    return Graph([inner.as_node()]).as_table(identity="doc_id", store=LanceDBStore(str(path)))
+
+
+def _tagger_in_a_child_table(tagger: Any, path) -> HyperTable:
+    inner = Graph([apply_tagger], name="tagging").bind(tagger=tagger)
+    return Graph([split, inner.as_node().map_over("pages", identity="page_id")]).as_table(identity="doc_id", store=LanceDBStore(str(path)))
+
+
+TAGGER_PLACEMENTS = pytest.mark.parametrize("build", [_tagger_on_the_root, _tagger_in_a_nested_graph, _tagger_in_a_child_table])
+
+
+@TAGGER_PLACEMENTS
+@pytest.mark.parametrize(
+    "tagger",
+    [Tagger("a"), TaggerSettings("a"), [Tagger("a")], {"first": KeyedTagger("a")}],
+    ids=["object", "dataclass", "list", "dict"],
+)
+def test_a_bound_value_the_recipe_cannot_see_is_named_when_the_table_is_built(tmp_path, build, tagger):
+    kind = type(tagger).__name__
+    with pytest.warns(UserWarning, match=f"'tagger' \\({kind}\\) does not report its settings") as caught:
+        build(tagger, tmp_path)
+
+    (warning,) = caught
+    assert "define cache_key()" in str(warning.message)
+    assert warning.filename == __file__
+
+
+@TAGGER_PLACEMENTS
+@pytest.mark.parametrize(
+    "tagger",
+    [
+        KeyedTagger("a"),
+        ConfiguredTagger("a"),
+        "a",
+        3,
+        None,
+        ["a", 3],
+        {"first": "a"},
+        str.upper,
+        lambda text: text,
+        functools.partial(max, "a"),
+        Tagger,
+    ],
+    ids=["cache_key", "config", "str", "int", "none", "list", "dict", "method", "lambda", "partial", "class"],
+)
+def test_a_bound_value_with_an_identity_or_a_function_builds_without_a_warning(tmp_path, build, tagger):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        build(tagger, tmp_path)
+
+
+@TAGGER_PLACEMENTS
+def test_a_changed_cache_key_is_a_changed_recipe(tmp_path, build):
+    item = {"doc_id": "d1", "text": "alpha"} if build is _tagger_in_a_child_table else {"doc_id": "d1", "page_text": "alpha"}
+    build(KeyedTagger("a"), tmp_path).insert(**item)
+
+    same = build(KeyedTagger("a"), tmp_path)
+    assert same.sync([item]).receipts[0].outcome.value == "skipped"
+
+    changed = build(KeyedTagger("b"), tmp_path)
+    assert changed.sync([item]).receipts[0].outcome.value != "skipped"
+    rows = changed.child(changed.child_table_names[0]).rows(parent="d1") if changed.child_table_names else [changed.get("d1")]
+    assert [row["page_tag"] for row in rows] == ["b:alpha"]
 
 
 def test_recipe_journal_records_inner_bound_values(tmp_path):

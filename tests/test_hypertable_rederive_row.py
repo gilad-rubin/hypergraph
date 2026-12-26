@@ -18,7 +18,8 @@ from hypergraph.materialization import RowStatus, SqliteTableStore, WriteOutcome
 from hypergraph.materialization._lancedb_store import LanceDBStore
 from hypergraph.runners import AsyncRunner, SyncRunner
 
-CALLS = {"split": 0, "enrich": 0, "label": 0}
+CALLS = {"split": 0, "label": 0}
+ENRICHED: list[str] = []
 
 
 @node(output_name="pages")
@@ -29,8 +30,8 @@ def split_pages(text: str) -> list[dict]:
 
 @node(output_name="summary")
 def enrich(page_text: str) -> str:
-    CALLS["enrich"] += 1
-    return f"{page_text.upper()}#{CALLS['enrich']}"
+    ENRICHED.append(page_text)
+    return f"{page_text.upper()}#{ENRICHED.count(page_text)}"
 
 
 @node(output_name="label")
@@ -51,7 +52,8 @@ def store(request, tmp_path):
 
 @pytest.fixture(autouse=True)
 def _reset():
-    CALLS.update(split=0, enrich=0, label=0)
+    CALLS.update(split=0, label=0)
+    ENRICHED.clear()
 
 
 def _table(store, runner=None):
@@ -68,15 +70,16 @@ async def test_every_step_of_the_row_and_its_children_runs_again(store, runner):
     table = _table(store, runner())
     await _call(table.insert(doc_id="d1", text="alpha|beta", tag="a"))
     await _call(table.insert(doc_id="d2", text="gamma", tag="b"))
-    CALLS.update(split=0, enrich=0, label=0)
+    CALLS.update(split=0, label=0)
 
     receipt = await _call(table.rederive_row("d1"))
 
     assert (receipt.id, receipt.outcome, receipt.status) == ("d1", WriteOutcome.UPDATED, RowStatus.COMPLETE)
-    assert CALLS == {"split": 1, "enrich": 2, "label": 1}
+    assert CALLS == {"split": 1, "label": 1}
+    assert sorted(ENRICHED) == ["alpha", "alpha", "beta", "beta", "gamma"]
     # The new answers replaced the stored ones; the other row was not touched.
-    assert {row["page_id"]: row["summary"] for row in table.child("page").rows(parent="d1")} == {"p0": "ALPHA#1", "p1": "BETA#2"}
-    assert [row["summary"] for row in table.child("page").rows(parent="d2")] == ["GAMMA#3"]
+    assert {row["page_id"]: row["summary"] for row in table.child("page").rows(parent="d1")} == {"p0": "ALPHA#2", "p1": "BETA#2"}
+    assert [row["summary"] for row in table.child("page").rows(parent="d2")] == ["GAMMA#1"]
     assert len(store.read_rows("page")) == 3
 
 
@@ -126,7 +129,7 @@ async def test_a_stored_answer_is_an_input_of_the_rederive(store):
     table = Graph([write_draft, approve, publish]).as_table(identity="doc_id", store=store, runner=AsyncRunner())
     assert (await table.insert(doc_id="d1", text="hello")).status is RowStatus.WAITING
     assert (await table.update("d1", decision="ok")).status is RowStatus.COMPLETE
-    CALLS.update(split=0, enrich=0, label=0)
+    CALLS.update(split=0, label=0)
 
     receipt = await table.rederive_row("d1")
 
