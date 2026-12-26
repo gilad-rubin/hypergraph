@@ -35,7 +35,7 @@ if ! command -v uv >/dev/null; then
 fi
 
 # The environments, keyed on the lock, pyproject, .python-version and ci.sh. .venv is a worker's own `uv run pytest`;
-# .venv-ci/* are the ones scripts/ci.sh syncs into, per stage. Not --all-extras: `examples` pulls pytrec-eval, which
+# .venv-ci/* are the ones scripts/ci.sh syncs into, per stage. Not --all-groups: `examples` pulls pytrec-eval, which
 # needs a C compiler and no test imports.
 lock=$(cat "$R/uv.lock" "$R/pyproject.toml" "$R/.python-version" "$R/scripts/ci.sh" | sha256sum | cut -c1-16)
 if [ "$(cat "$R/.venv-ci/.orb-lock" 2>/dev/null)" != "$lock" ]; then

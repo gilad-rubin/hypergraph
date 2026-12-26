@@ -22,8 +22,8 @@ Install the SQLite driver with `pip install "hypergraph-py[checkpoint]"`.
 {% hint style="warning" %}
 **One SQLite Run Home file serves one machine.** Several processes on that
 machine may share it ([several workers](#several-workers-may-share-one-run-home));
-several servers may not, and neither may a network drive. A multi-server
-Postgres Run Home is on the [roadmap](../07-design/roadmap.md).
+several servers may not, and neither may a network drive. This is by design: a
+multi-server Postgres Run Home was dropped on 2026-12-26 to keep the Host lean.
 {% endhint %}
 
 ## Owning a Host Process
@@ -2230,10 +2230,10 @@ path a queued run takes.
 ## Crash Recovery and the Recovery Brake
 
 When a worker dies mid-run (SIGKILL, power loss), the next worker's startup
-scan re-adopts the orphaned submission and **resumes** the run: committed
-steps are skipped from their checkpoints, only unfinished work re-executes.
-A run that settled before the crash — including `STOPPED` — is finished and
-never resumed.
+scan re-adopts the orphaned submission and **resumes** the run from its saved
+steps. [What Runs Again After a Crash](#what-runs-again-after-a-crash) says
+which steps that repeats. A run that settled before the crash — including
+`STOPPED` — is finished and never resumed.
 
 Nested runs are resumed under their own ids when the id is derived: a nested
 graph's `parent/node`, a map item's `parent/i`. A nested run that is never
@@ -2272,6 +2272,31 @@ brake counts **progressless re-adoptions**:
   `BatchView.outcomes` does.
 
 `client.rerun(ref)` revives braked work under a fresh workflow id.
+
+### What Runs Again After a Crash
+
+A superstep is the set of steps that are ready together. Their results are
+saved when the whole superstep ends, before the next one starts, so that save
+is the crash boundary:
+
+| Where the step was when the worker died | On resume |
+|---|---|
+| In a superstep that was saved | Its result is reused and it does not run again, except as below |
+| In the interrupted superstep, still running | Runs again |
+| In the interrupted superstep, already finished beside a slower step | Runs again: its result was not saved yet. This is by design; its boundary reads [`SETTLED_UNRECORDED`](checkpointers.md#pending-node-boundaries-internal) |
+
+**Known gap: a step a gate chose can run again even though it was saved.**
+Resume restores the gate's last decision as if it had not been acted on, so the
+step that `@ifelse` or `@route` last chose runs once more on each resume, after
+a crash and also after [an answered pause](#answering-a-pause). If its new
+result differs from the saved one, the saved steps that read it run again too.
+
+So a step that acts outside the graph (an email, a payment, a paid model call)
+happens at least once, not exactly once. Make repeating it harmless: send an
+idempotency key the other system honours, and take the key from the run's
+inputs, such as `claim_id`. A key made inside the step is new on every try and
+protects nothing. Putting the effect in a superstep of its own, after the steps
+it would otherwise run beside, keeps a slower sibling's crash from repeating it.
 
 ## Errors
 

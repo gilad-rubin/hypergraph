@@ -97,9 +97,6 @@ Core features are working and stable. API may still change before 1.0.
 - `DaftRunner` support for columnar materialization
 - Lineage visualization (storage-aware view of the table DAG)
 
-### Durable Host Across Servers
-- A Postgres Run Home that several servers can share. Until it ships, one Run Home is one SQLite file on one machine.
-
 ## Future Considerations
 
 ### Distributed Execution
@@ -118,6 +115,7 @@ Things we're explicitly not building:
 - **Model serving** — Use dedicated serving infrastructure
 - **Storage engine** — HyperTable delegates storage to pluggable `TableStore` backends (LanceDB, SQLite, or your own). Hypergraph itself is not a database.
 - **UI framework** — We're a library, not a platform
+- **A Durable Host across servers** — One Run Home is one SQLite file on one machine. A Postgres Run Home that several servers share was planned and dropped on 2026-12-26, to keep the Host lean. For durable work across servers, evaluate DBOS, Inngest or Restate.
 
 ## Contributing
 
