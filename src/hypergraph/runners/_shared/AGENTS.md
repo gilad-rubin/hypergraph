@@ -188,6 +188,14 @@ GraphNode or InterruptNode output name in `state.values`; normal persisted
 outputs can have the same shape. Use explicit runtime resume metadata, and
 carry new `GraphState` fields through `copy()` and checkpoint initialization.
 
+An answer is an event: one answer is one new version of its value, equal to the
+last or not. `apply_node_result` records it through `record_answer`; every other
+output goes through `update_value`, which advances only on a change and is what
+lets a cycle settle. A resume's answers wait in `pending_answers` until their
+question takes them, and a GraphNode's child run reports which outputs were
+answered (`graphnode_answers`), so a function branch that produces the same name
+stays quiet.
+
 ## Aggregate Status
 
 Shared status helpers in this package define public runner semantics. When

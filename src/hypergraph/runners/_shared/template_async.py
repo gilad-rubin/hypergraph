@@ -75,6 +75,7 @@ from hypergraph.runners._shared.run_teardown import AsyncRunTeardown, Inspection
 from hypergraph.runners._shared.scheduling import compute_execution_scope
 from hypergraph.runners._shared.state import CheckpointErrorSink, GraphState, PauseExecution
 from hypergraph.runners._shared.state_restore import (
+    answered_outputs,
     generate_workflow_id,
     initialize_state,
     validate_workflow_id,
@@ -742,6 +743,7 @@ class AsyncRunnerTemplate(BaseRunner, ABC):
                 log=collector.build(graph.name, run_id, total_duration_ms),
                 checkpoint_errors=checkpoint_save_errors,  # sync:skip: no background saves, so no errors to surface
                 inspection=inspection,
+                answered=answered_outputs(graph, state),
             )
         except PauseExecution as pause:
             partial_state = pause.partial_state

@@ -77,6 +77,7 @@ from hypergraph.runners._shared.run_teardown import InspectionSettlement, RunTea
 from hypergraph.runners._shared.scheduling import compute_execution_scope
 from hypergraph.runners._shared.state import GraphState, PauseExecution
 from hypergraph.runners._shared.state_restore import (
+    answered_outputs,
     generate_workflow_id,
     initialize_state,
     validate_workflow_id,
@@ -673,6 +674,7 @@ class SyncRunnerTemplate(BaseRunner, ABC):
                 workflow_id=workflow_id,
                 log=collector.build(graph.name, run_id, total_duration_ms),
                 inspection=inspection,
+                answered=answered_outputs(graph, state),
             )
         except PauseExecution as pause:
             partial_state = pause.partial_state
