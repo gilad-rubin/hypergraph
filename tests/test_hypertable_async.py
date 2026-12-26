@@ -90,9 +90,8 @@ async def test_cancelled_write_settles_before_cancellation_surfaces(tmp_path) ->
     """A worker thread cannot be interrupted, so cancelling an async write
     must wait for the in-flight store step to settle — the caller must never
     observe cancellation while the store is still mutating."""
-    import time
-
     started = threading.Event()
+    proceed = threading.Event()
     finished = threading.Event()
 
     class SlowStore(LanceDBStore):
@@ -100,16 +99,21 @@ async def test_cancelled_write_settles_before_cancellation_surfaces(tmp_path) ->
 
         def write_rows(self, *args, **kwargs):
             started.set()
-            time.sleep(0.3)
+            proceed.wait(15)
             result = super().write_rows(*args, **kwargs)
             finished.set()
             return result
 
     table = Graph([clean, count_words]).as_table(identity="doc_id", store=SlowStore(str(tmp_path / "s")), runner=AsyncRunner())
     task = asyncio.create_task(table.insert(doc_id="d1", text="Hello World"))
-    assert await asyncio.to_thread(started.wait, 5)
+    assert await asyncio.to_thread(started.wait, 15)
 
     task.cancel()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not task.done(), "cancellation surfaced while the store thread was parked"
+
+    proceed.set()
     with pytest.raises(asyncio.CancelledError):
         await task
 

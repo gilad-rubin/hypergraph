@@ -68,6 +68,28 @@ class ChunkCollector:
         pass
 
 
+HANDSHAKE_TIMEOUT = 15.0
+
+
+class StopHandshake:
+    """Keeps a node in flight until ``runner.stop()`` has been delivered.
+
+    Once stopped, later holds return at once, so a second run is not held."""
+
+    def __init__(self):
+        self._node_held = asyncio.Event()
+        self._stop_sent = asyncio.Event()
+
+    async def hold_node(self) -> None:
+        self._node_held.set()
+        await asyncio.wait_for(self._stop_sent.wait(), timeout=HANDSHAKE_TIMEOUT)
+
+    async def stop(self, runner: AsyncRunner, workflow_id: str, info: Any = None) -> None:
+        await asyncio.wait_for(self._node_held.wait(), timeout=HANDSHAKE_TIMEOUT)
+        runner.stop(workflow_id, info=info)
+        self._stop_sent.set()
+
+
 class EventCollector:
     """Collect every dispatched event for lifecycle rejection assertions."""
 
@@ -315,6 +337,8 @@ class TestStopMidStream:
         """Simulate LLM streaming: node checks stop_requested per chunk."""
         chunks_produced = []
 
+        handshake = StopHandshake()
+
         @node(output_name="response")
         async def stream_llm(ctx: NodeContext) -> str:
             response = ""
@@ -324,18 +348,13 @@ class TestStopMidStream:
                 chunk = f"chunk-{i} "
                 response += chunk
                 chunks_produced.append(chunk)
-                await asyncio.sleep(0.001)  # yield control
+                await handshake.hold_node()
             return response
 
         runner = AsyncRunner()
         graph = Graph([stream_llm])
 
-        # Start run in background, stop after a brief delay
-        async def stop_after_delay():
-            await asyncio.sleep(0.02)
-            runner.stop("test-wf", info={"kind": "user_stop"})
-
-        stop_task = asyncio.create_task(stop_after_delay())
+        stop_task = asyncio.create_task(handshake.stop(runner, "test-wf", info={"kind": "user_stop"}))
         result = await runner.run(graph, workflow_id="test-wf")
         await stop_task
 
@@ -345,21 +364,19 @@ class TestStopMidStream:
 
     @pytest.mark.asyncio
     async def test_stop_result_properties(self):
+        handshake = StopHandshake()
+
         @node(output_name="result")
         async def slow_node(ctx: NodeContext) -> str:
             for _ in range(100):
                 if ctx.stop_requested:
                     break
-                await asyncio.sleep(0.001)
+                await handshake.hold_node()
             return "partial"
 
         runner = AsyncRunner()
 
-        async def stop_soon():
-            await asyncio.sleep(0.02)
-            runner.stop("wf-1")
-
-        task = asyncio.create_task(stop_soon())
+        task = asyncio.create_task(handshake.stop(runner, "wf-1"))
         result = await runner.run(Graph([slow_node]), workflow_id="wf-1")
         await task
 
@@ -439,21 +456,19 @@ class TestStreaming:
 class TestStopWithoutCheckpointer:
     @pytest.mark.asyncio
     async def test_stop_works_without_checkpointer(self):
+        handshake = StopHandshake()
+
         @node(output_name="result")
         async def my_node(ctx: NodeContext) -> str:
             for _ in range(100):
                 if ctx.stop_requested:
                     return "stopped"
-                await asyncio.sleep(0.001)
+                await handshake.hold_node()
             return "done"
 
         runner = AsyncRunner()  # no checkpointer
 
-        async def stop_soon():
-            await asyncio.sleep(0.02)
-            runner.stop("wf")
-
-        task = asyncio.create_task(stop_soon())
+        task = asyncio.create_task(handshake.stop(runner, "wf"))
         result = await runner.run(Graph([my_node]), workflow_id="wf")
         await task
 
@@ -477,20 +492,16 @@ class TestStopConvergesToPaused:
         """
         from hypergraph.checkpointers import SqliteCheckpointer
 
-        # Sync event: set when generate actually starts iterating.
-        # Avoids timing-based stop that can fire before the signal is
-        # registered (checkpointer.create_run runs before signal setup).
-        generation_started = asyncio.Event()
+        handshake = StopHandshake()
 
         @node(output_name="response")
         async def generate(ctx: NodeContext) -> str:
-            generation_started.set()
             result = ""
             for i in range(100):
                 if ctx.stop_requested:
                     break
                 result += f"token-{i} "
-                await asyncio.sleep(0.001)
+                await handshake.hold_node()
             return result
 
         @node(output_name="final")
@@ -509,12 +520,7 @@ class TestStopConvergesToPaused:
         try:
             runner = AsyncRunner(checkpointer=cp)
 
-            async def stop_soon():
-                await generation_started.wait()
-                await asyncio.sleep(0.02)  # let a few tokens generate
-                runner.stop("chat-1")
-
-            task = asyncio.create_task(stop_soon())
+            task = asyncio.create_task(handshake.stop(runner, "chat-1"))
             result = await runner.run(outer, workflow_id="chat-1")
             await task
 
@@ -534,12 +540,14 @@ class TestStopConvergesToPaused:
 class TestStoppedStatus:
     @pytest.mark.asyncio
     async def test_stop_without_interrupt_gives_stopped(self):
+        handshake = StopHandshake()
+
         @node(output_name="a")
         async def step_a(ctx: NodeContext) -> int:
             for _ in range(100):
                 if ctx.stop_requested:
                     return 0
-                await asyncio.sleep(0.001)
+                await handshake.hold_node()
             return 42
 
         @node(output_name="b")
@@ -548,11 +556,7 @@ class TestStoppedStatus:
 
         runner = AsyncRunner()
 
-        async def stop_soon():
-            await asyncio.sleep(0.02)
-            runner.stop("wf")
-
-        task = asyncio.create_task(stop_soon())
+        task = asyncio.create_task(handshake.stop(runner, "wf"))
         result = await runner.run(
             Graph([step_a, step_b]),
             workflow_id="wf",
@@ -566,27 +570,21 @@ class TestStoppedStatus:
     async def test_async_stopped_run_persists_stopped_status(self, tmp_path):
         from hypergraph.checkpointers import SqliteCheckpointer, WorkflowStatus
 
-        node_started = asyncio.Event()
+        handshake = StopHandshake()
 
         @node(output_name="a")
         async def step_a(ctx: NodeContext) -> int:
-            node_started.set()
             for _ in range(100):
                 if ctx.stop_requested:
                     return 0
-                await asyncio.sleep(0.001)
+                await handshake.hold_node()
             return 42
 
         cp = SqliteCheckpointer(str(tmp_path / "async-stopped.db"))
         try:
             runner = AsyncRunner(checkpointer=cp)
 
-            async def stop_soon():
-                await node_started.wait()
-                await asyncio.sleep(0.01)
-                runner.stop("wf-async-stopped")
-
-            task = asyncio.create_task(stop_soon())
+            task = asyncio.create_task(handshake.stop(runner, "wf-async-stopped"))
             result = await runner.run(Graph([step_a]), workflow_id="wf-async-stopped")
             await task
 
@@ -685,7 +683,7 @@ class TestResumeAfterStop:
             nonlocal call_count
             call_count += 1
             node_started.set()
-            assert release_node.wait(timeout=2.0)
+            assert release_node.wait(timeout=HANDSHAKE_TIMEOUT)
             return x * 2
 
         workflow_id = "sync-stopped-explicit-signal"
@@ -695,14 +693,14 @@ class TestResumeAfterStop:
             runner = SyncRunner(checkpointer=checkpointer)
 
             def stop_after_start():
-                assert node_started.wait(timeout=2.0)
+                assert node_started.wait(timeout=HANDSHAKE_TIMEOUT)
                 runner.stop(workflow_id)
                 release_node.set()
 
             stop_thread = threading.Thread(target=stop_after_start)
             stop_thread.start()
             stopped = runner.run(graph, {"x": 1}, workflow_id=workflow_id)
-            stop_thread.join(timeout=2.0)
+            stop_thread.join(timeout=HANDSHAKE_TIMEOUT)
             assert not stop_thread.is_alive()
 
             assert stopped.status == RunStatus.STOPPED
@@ -797,19 +795,18 @@ class TestResumeAfterStop:
         from hypergraph.checkpointers import SqliteCheckpointer
 
         call_count = 0
-        node_started = asyncio.Event()
+        handshake = StopHandshake()
 
         @node(output_name="response")
         async def generate(ctx: NodeContext) -> str:
             nonlocal call_count
             call_count += 1
-            node_started.set()
             result = ""
             for i in range(100):
                 if ctx.stop_requested:
                     break
                 result += f"t{i} "
-                await asyncio.sleep(0.005)
+                await handshake.hold_node()
             return result
 
         graph = Graph([generate], name="gen")
@@ -818,12 +815,7 @@ class TestResumeAfterStop:
             runner = AsyncRunner(checkpointer=cp)
 
             # Turn 1: stop mid-stream
-            async def stop_after_start():
-                await node_started.wait()
-                await asyncio.sleep(0.02)
-                runner.stop("wf-1")
-
-            task = asyncio.create_task(stop_after_start())
+            task = asyncio.create_task(handshake.stop(runner, "wf-1"))
             r1 = await runner.run(graph, workflow_id="wf-1")
             await task
 
@@ -876,6 +868,8 @@ class TestSteering:
     async def test_hard_steer_stop_and_redirect(self):
         """Stop one generation, start a fresh one with different input."""
 
+        handshake = StopHandshake()
+
         @node(output_name="response")
         async def generate(prompt: str, ctx: NodeContext) -> str:
             result = ""
@@ -883,18 +877,14 @@ class TestSteering:
                 if ctx.stop_requested:
                     break
                 result += f"{prompt}-{i} "
-                await asyncio.sleep(0.001)
+                await handshake.hold_node()
             return result
 
         graph = Graph([generate], name="gen")
         runner = AsyncRunner()
 
         # Turn 1: start generating, then stop
-        async def stop_soon():
-            await asyncio.sleep(0.02)
-            runner.stop("wf-1")
-
-        task = asyncio.create_task(stop_soon())
+        task = asyncio.create_task(handshake.stop(runner, "wf-1"))
         r1 = await runner.run(graph, workflow_id="wf-1", prompt="topic-A")
         await task
 
@@ -917,30 +907,28 @@ class TestSteering:
 class TestWorkflowAlreadyRunning:
     @pytest.mark.asyncio
     async def test_second_run_same_workflow_raises(self):
+        node_started = asyncio.Event()
+        release_node = asyncio.Event()
+
         @node(output_name="result")
         async def slow(ctx: NodeContext) -> str:
-            await asyncio.sleep(10)
+            node_started.set()
+            await asyncio.wait_for(release_node.wait(), timeout=HANDSHAKE_TIMEOUT)
             return "done"
 
         runner = AsyncRunner()
 
         async def attempt_second_run():
-            await asyncio.sleep(0.02)
-            with pytest.raises(WorkflowAlreadyRunningError):
-                await runner.run(Graph([slow]), workflow_id="wf-1")
+            await asyncio.wait_for(node_started.wait(), timeout=HANDSHAKE_TIMEOUT)
+            try:
+                with pytest.raises(WorkflowAlreadyRunningError):
+                    await runner.run(Graph([slow]), workflow_id="wf-1")
+            finally:
+                release_node.set()
 
         task = asyncio.create_task(attempt_second_run())
-
-        # First run will be stopped so we don't wait 10s
-        async def stop_first():
-            await asyncio.sleep(0.05)
-            runner.stop("wf-1")
-
-        stop_task = asyncio.create_task(stop_first())
-
         await runner.run(Graph([slow]), workflow_id="wf-1")
         await task
-        await stop_task
 
     @pytest.mark.asyncio
     async def test_stop_nonexistent_workflow_is_noop(self):
@@ -956,22 +944,20 @@ class TestWorkflowAlreadyRunning:
 class TestStopRequestedEvent:
     @pytest.mark.asyncio
     async def test_stop_emits_event_with_info(self):
+        handshake = StopHandshake()
+
         @node(output_name="result")
         async def my_node(ctx: NodeContext) -> str:
             for _ in range(100):
                 if ctx.stop_requested:
                     return "stopped"
-                await asyncio.sleep(0.001)
+                await handshake.hold_node()
             return "done"
 
         collector = ChunkCollector()
         runner = AsyncRunner()
 
-        async def stop_soon():
-            await asyncio.sleep(0.02)
-            runner.stop("wf", info={"kind": "user_stop"})
-
-        task = asyncio.create_task(stop_soon())
+        task = asyncio.create_task(handshake.stop(runner, "wf", info={"kind": "user_stop"}))
         await runner.run(
             Graph([my_node]),
             workflow_id="wf",
@@ -993,27 +979,21 @@ class TestStepRecordPartial:
     async def test_partial_flag_set_on_stopped_node(self, tmp_path):
         from hypergraph.checkpointers import SqliteCheckpointer
 
-        node_started = asyncio.Event()
+        handshake = StopHandshake()
 
         @node(output_name="result")
         async def my_node(ctx: NodeContext) -> str:
-            node_started.set()
             for _ in range(1000):
                 if ctx.stop_requested:
                     return "partial"
-                await asyncio.sleep(0.005)
+                await handshake.hold_node()
             return "full"
 
         cp = SqliteCheckpointer(str(tmp_path / "test.db"))
         try:
             runner = AsyncRunner(checkpointer=cp)
 
-            async def stop_after_start():
-                await node_started.wait()
-                await asyncio.sleep(0.02)
-                runner.stop("wf")
-
-            task = asyncio.create_task(stop_after_start())
+            task = asyncio.create_task(handshake.stop(runner, "wf"))
             await runner.run(Graph([my_node]), workflow_id="wf")
             await task
 
@@ -1035,13 +1015,15 @@ class TestNestedStopPropagation:
     async def test_stop_reaches_nested_graph(self):
         nested_stopped = {}
 
+        handshake = StopHandshake()
+
         @node(output_name="inner_result")
         async def inner_node(ctx: NodeContext) -> str:
             for _ in range(100):
                 if ctx.stop_requested:
                     nested_stopped["yes"] = True
                     return "stopped"
-                await asyncio.sleep(0.001)
+                await handshake.hold_node()
             return "done"
 
         inner_graph = Graph([inner_node], name="inner").as_node()
@@ -1049,11 +1031,7 @@ class TestNestedStopPropagation:
 
         runner = AsyncRunner()
 
-        async def stop_soon():
-            await asyncio.sleep(0.02)
-            runner.stop("wf")
-
-        task = asyncio.create_task(stop_soon())
+        task = asyncio.create_task(handshake.stop(runner, "wf"))
         result = await runner.run(outer_graph, workflow_id="wf")
         await task
 
@@ -1069,6 +1047,8 @@ class TestNestedStopPropagation:
 class TestBatchStop:
     @pytest.mark.asyncio
     async def test_batch_processing_checks_stop_per_item(self):
+        handshake = StopHandshake()
+
         @node(output_name="results")
         async def process_batch(items: list, ctx: NodeContext) -> list:
             results = []
@@ -1076,16 +1056,12 @@ class TestBatchStop:
                 if ctx.stop_requested:
                     break
                 results.append(item * 2)
-                await asyncio.sleep(0.001)
+                await handshake.hold_node()
             return results
 
         runner = AsyncRunner()
 
-        async def stop_soon():
-            await asyncio.sleep(0.02)
-            runner.stop("wf")
-
-        task = asyncio.create_task(stop_soon())
+        task = asyncio.create_task(handshake.stop(runner, "wf"))
         result = await runner.run(
             Graph([process_batch]),
             workflow_id="wf",
@@ -1144,7 +1120,8 @@ class TestMockNodeContext:
 
 class TestSyncRunnerStop:
     def test_sync_stop_from_thread(self):
-        import time as _time
+        node_started = threading.Event()
+        stop_sent = threading.Event()
 
         @node(output_name="result")
         def slow_node(ctx: NodeContext) -> str:
@@ -1153,23 +1130,24 @@ class TestSyncRunnerStop:
                 if ctx.stop_requested:
                     break
                 result += f"t{i} "
-                _time.sleep(0.0001)  # slow down so stop signal arrives
+                node_started.set()
+                assert stop_sent.wait(timeout=HANDSHAKE_TIMEOUT)
             return result
 
         runner = SyncRunner()
 
         def stop_from_thread():
-            import time
-
-            time.sleep(0.02)
+            assert node_started.wait(timeout=HANDSHAKE_TIMEOUT)
             runner.stop("wf")
+            stop_sent.set()
 
         t = threading.Thread(target=stop_from_thread)
         t.start()
 
         result = runner.run(Graph([slow_node]), workflow_id="wf")
-        t.join()
+        t.join(timeout=HANDSHAKE_TIMEOUT)
 
+        assert not t.is_alive()
         assert result.stopped is True
         assert len(result["result"]) > 0
 
@@ -1201,11 +1179,10 @@ class TestSyncRunnerStop:
         assert result.status == RunStatus.STOPPED
 
     def test_sync_stopped_run_persists_stopped_status(self, tmp_path):
-        import time as _time
-
         from hypergraph.checkpointers import SqliteCheckpointer, WorkflowStatus
 
         node_started = threading.Event()
+        stop_sent = threading.Event()
 
         @node(output_name="result")
         def slow_node(ctx: NodeContext) -> str:
@@ -1213,7 +1190,7 @@ class TestSyncRunnerStop:
             for _ in range(1000):
                 if ctx.stop_requested:
                     return "stopped"
-                _time.sleep(0.0001)
+                assert stop_sent.wait(timeout=HANDSHAKE_TIMEOUT)
             return "done"
 
         cp = SqliteCheckpointer(str(tmp_path / "sync-stopped.db"))
@@ -1221,18 +1198,17 @@ class TestSyncRunnerStop:
             runner = SyncRunner(checkpointer=cp)
 
             def stop_from_thread():
-                import time
-
-                node_started.wait(timeout=1.0)
-                time.sleep(0.01)
+                assert node_started.wait(timeout=HANDSHAKE_TIMEOUT)
                 runner.stop("wf-sync-stopped")
+                stop_sent.set()
 
             t = threading.Thread(target=stop_from_thread)
             t.start()
 
             result = runner.run(Graph([slow_node]), workflow_id="wf-sync-stopped")
-            t.join()
+            t.join(timeout=HANDSHAKE_TIMEOUT)
 
+            assert not t.is_alive()
             assert result.status == RunStatus.STOPPED
             stored = cp.get_run("wf-sync-stopped")
             assert stored is not None
@@ -1253,13 +1229,15 @@ class TestCompleteOnStop:
     async def test_complete_on_stop_runs_remaining_nodes(self):
         execution_order = []
 
+        handshake = StopHandshake()
+
         @node(output_name="partial")
         async def step_a(ctx: NodeContext) -> str:
             execution_order.append("a")
             for _ in range(100):
                 if ctx.stop_requested:
                     return "partial-a"
-                await asyncio.sleep(0.001)
+                await handshake.hold_node()
             return "full-a"
 
         @node(output_name="final")
@@ -1274,11 +1252,7 @@ class TestCompleteOnStop:
 
         runner = AsyncRunner()
 
-        async def stop_soon():
-            await asyncio.sleep(0.02)
-            runner.stop("wf")
-
-        task = asyncio.create_task(stop_soon())
+        task = asyncio.create_task(handshake.stop(runner, "wf"))
         result = await runner.run(Graph([inner]), workflow_id="wf")
         await task
 
@@ -1291,13 +1265,15 @@ class TestCompleteOnStop:
     async def test_without_complete_on_stop_skips_remaining(self):
         execution_order = []
 
+        handshake = StopHandshake()
+
         @node(output_name="partial")
         async def step_a(ctx: NodeContext) -> str:
             execution_order.append("a")
             for _ in range(100):
                 if ctx.stop_requested:
                     return "partial-a"
-                await asyncio.sleep(0.001)
+                await handshake.hold_node()
             return "full-a"
 
         @node(output_name="final")
@@ -1312,11 +1288,7 @@ class TestCompleteOnStop:
 
         runner = AsyncRunner()
 
-        async def stop_soon():
-            await asyncio.sleep(0.02)
-            runner.stop("wf")
-
-        task = asyncio.create_task(stop_soon())
+        task = asyncio.create_task(handshake.stop(runner, "wf"))
         await runner.run(Graph([inner]), workflow_id="wf")
         await task
 
