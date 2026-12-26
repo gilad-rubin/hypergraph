@@ -137,6 +137,14 @@ CHECKS = {
 }
 CHECKS["all"] = "".join(CHECKS.values())
 
+CLOSING = """
+import os, sys
+print("checks passed", flush=True)
+if "daft" in sys.modules:
+    print("left without interpreter shutdown, where Daft can crash: Eventual-Inc/Daft#7754", flush=True)
+    os._exit(0)
+"""
+
 NOT_CHECKED = {"examples"}
 
 
@@ -145,7 +153,7 @@ def smoke(wheel: Path, extra: str) -> str | None:
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
         python = Path(directory, "venv", "bin", "python")
         script = Path(directory, "smoke.py")
-        script.write_text(f"{PIPELINE}{CHECKS[extra]}\nprint('checks passed', flush=True)\n")
+        script.write_text(f"{PIPELINE}{CHECKS[extra]}{CLOSING}")
         requirement = f"hypergraph-py{f'[{extra}]' if extra else ''} @ {wheel.as_uri()}"
         environment = {key: value for key, value in os.environ.items() if key not in {"PYTHONPATH", "VIRTUAL_ENV"}}
         for command in (
@@ -156,16 +164,6 @@ def smoke(wheel: Path, extra: str) -> str | None:
             result = subprocess.run(command, cwd=directory, env=environment, capture_output=True, text=True, timeout=900)
             if result.returncode:
                 return f"{' '.join(command[:3])} exited with {result.returncode}\n{result.stdout}{result.stderr}"
-        if extra == "daft":
-            import collections
-
-            runs = {}
-            for label, flags in (("plain", ["-I"]), ("faulthandler", ["-I", "-X", "faulthandler"])):
-                with ThreadPoolExecutor(4) as pool:
-                    results = list(pool.map(lambda _: subprocess.run([str(python), *flags, str(script)], cwd=directory, env=environment, capture_output=True, text=True, timeout=120), range(60)))  # noqa: B023
-                runs[label] = collections.Counter((r.returncode, "checks passed" in r.stdout) for r in results)
-                bad = next((r for r in results if r.returncode), None)
-                print(label, runs[label], (bad.stdout + bad.stderr)[:3000] if bad else "", flush=True)
     return None
 
 

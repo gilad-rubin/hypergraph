@@ -375,6 +375,7 @@ upstream, so this integration keeps those as Daft-owned setup concerns.
 ## Current Limitations
 
 - **DAGs only** - Cycles and gates are not supported; use `SyncRunner` or `AsyncRunner` for those. Interrupts require `AsyncRunner`.
+- **A finished script can still exit with a crash code** - Rarely (once in 120 runs of a two-row map on Linux), Daft's worker threads crash the process with a segmentation fault while Python shuts down, after your results are complete ([Daft issue 7754](https://github.com/Eventual-Inc/Daft/issues/7754)). If a scheduler or CI job judges your script by its exit code, save your results, flush your output, and end the script with `os._exit(0)`, which skips that shutdown (and any `atexit` handlers).
 - **No checkpointing** - `DaftRunner` does not support `workflow_id`, resume, or fork semantics.
 - **No event processors** - Event processors are accepted but ignored with a warning.
 - **No runner delegation** - `with_runner()` on nested GraphNodes is rejected. DaftRunner translates the entire graph to Daft UDFs.
