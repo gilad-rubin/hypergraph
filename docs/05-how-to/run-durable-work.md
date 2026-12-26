@@ -15,7 +15,7 @@ pip install "hypergraph-py[checkpoint]"
 The `checkpoint` extra brings the SQLite driver. The import name is `hypergraph`.
 
 {% hint style="warning" %}
-**One SQLite Run Home file serves one machine.** Several processes on that machine may share the file. Do not put it on a network drive or share it between servers. A Postgres Run Home for several servers is on the [roadmap](../07-design/roadmap.md); it does not exist yet.
+**One SQLite Run Home file serves one machine.** Several processes on that machine may share the file. Do not put it on a network drive or share it between servers. This is by design: a Postgres Run Home for several servers was dropped on 2026-12-26 to keep the Host lean.
 {% endhint %}
 
 ## Define the graph

@@ -145,7 +145,10 @@ deploys happen with runs in flight. The missing layer is a durable home for
 ## Consequences
 
 - The notebook→production path is construction-time only: the same graphs
-  and verbs run against a local (SQLite) or shared (Postgres) Run Home.
+  and verbs run against a SQLite Run Home on one machine. *(Amended
+  2026-12-26; the original read: "against a local (SQLite) or shared
+  (Postgres) Run Home". The multi-machine Postgres Run Home was dropped to
+  keep the Host lean.)*
 - The host is fully usable without superposition; sp joins later by
   reference.
 - PRD 0010 (durable pause slots) no longer gates the local Host wedge (A1);

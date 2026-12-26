@@ -898,6 +898,12 @@ was recreated, so they are not links.
 
 ### Changed
 
+- **Durable Host: one machine, by design.** The planned multi-server Postgres Run Home is dropped, to keep the Host lean.
+  One Run Home stays one SQLite file on one machine.
+
+- **The package no longer publishes an `examples` extra.** It only served this repository's notebooks and examples, and is
+  now a dependency group there: `uv sync --group examples`.
+
 - **Breaking: a graph can no longer bind what a nested graph already binds.** The outer value won with a warning, so the
   inner one was silently out of use. `outer.bind(x=...)` now raises `GraphConfigError` when a nested graph in scope binds
   that address, even to the same value. To move the value up, unbind it where it is bound:

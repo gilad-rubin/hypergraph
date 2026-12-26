@@ -944,7 +944,7 @@ def test_inspect_docs_pin_array_storage_compatibility_truth() -> None:
         assert "internal storage layout" not in serialization_docs
 
     normalized_debug = " ".join(debug.split())
-    assert "optional `examples` dependency range" in normalized_debug
+    assert "repository's `examples` dependency group" in normalized_debug
     assert "`numpy>=1.21.0`" in normalized_debug
     assert "`pandas>=1.3.0`" in normalized_debug
     assert '"numpy>=1.21.0"' in pyproject

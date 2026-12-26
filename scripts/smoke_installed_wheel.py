@@ -145,8 +145,6 @@ if "daft" in sys.modules:
     os._exit(0)
 """
 
-NOT_CHECKED = {"examples"}
-
 
 def smoke(wheel: Path, extra: str) -> str | None:
     """Return what went wrong, or None."""
@@ -182,7 +180,7 @@ def main() -> int:
         return 2
     wheel = Path(sys.argv[1]).resolve()
 
-    extras = declared_extras(wheel) - NOT_CHECKED
+    extras = declared_extras(wheel)
     if extras != CHECKS.keys() - {""}:
         print(f"extras without a check, or checks without an extra: {sorted(extras ^ (CHECKS.keys() - {''}))}", file=sys.stderr)
         return 1

@@ -252,8 +252,8 @@ calls the model — fields are read from the instance `__dict__`, so an
 overridden `__getattr__`, property, validator or `model_dump` does not run.
 
 Within the documented rank and size limits, exact NumPy arrays stay
-structured. The package's optional `examples` dependency range currently
-permits `numpy>=1.21.0` and `pandas>=1.3.0`.
+structured. The package itself requires neither library; the repository's
+`examples` dependency group permits `numpy>=1.21.0` and `pandas>=1.3.0`.
 
 An exact pandas `DataFrame` is read through pandas' public API (`shape`,
 `columns`, `iloc`), and only for the displayed corner, so storage layout never

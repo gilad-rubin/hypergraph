@@ -251,7 +251,7 @@ That is the core comparison story: one model for DAGs, loops, hierarchy, and sca
 
 The [Durable Host](../05-how-to/run-durable-work.md) saves work before it runs, recovers it after a crash, stores questions for a person to answer later, and lets any process on the machine follow, stop, answer or rerun a run. It is still lighter than DBOS / Inngest / Restate:
 
-- one Run Home is one SQLite file on one machine; there is no multi-server backend yet
+- one Run Home is one SQLite file on one machine; several servers cannot share it, by design
 - resuming on an external event is your code calling `client.answer()`; there is no event router
 - pending questions are queryable, but the approval screen is yours to build
 - there is no hosted control plane or dashboard

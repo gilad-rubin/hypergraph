@@ -9,10 +9,6 @@ resolution-markers = [
     "python_full_version < '3.11'",
 ]
 
-[options]
-exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for backwards compatibility when using relative exclude-newer values.
-exclude-newer-span = "P7D"
-
 [[package]]
 name = "accelerate"
 version = "1.12.0"
@@ -1519,20 +1515,6 @@ checkpoint = [
 daft = [
     { name = "daft" },
 ]
-examples = [
-    { name = "colbert-ai" },
-    { name = "daft" },
-    { name = "diskcache" },
-    { name = "hypercache" },
-    { name = "ipykernel" },
-    { name = "model2vec" },
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
-    { name = "numpy", version = "2.4.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
-    { name = "pandas" },
-    { name = "pylate" },
-    { name = "pytrec-eval" },
-    { name = "rank-bm25" },
-]
 materialization = [
     { name = "lancedb" },
     { name = "pyarrow" },
@@ -1587,44 +1569,47 @@ dev = [
     { name = "rich" },
     { name = "ruff" },
 ]
+examples = [
+    { name = "colbert-ai" },
+    { name = "daft" },
+    { name = "diskcache" },
+    { name = "hypercache" },
+    { name = "ipykernel" },
+    { name = "model2vec" },
+    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
+    { name = "numpy", version = "2.4.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+    { name = "pandas" },
+    { name = "pylate" },
+    { name = "pytrec-eval" },
+    { name = "rank-bm25" },
+]
 
 [package.metadata]
 requires-dist = [
     { name = "aiosqlite", marker = "extra == 'checkpoint'", specifier = ">=0.20.0" },
-    { name = "colbert-ai", marker = "extra == 'examples'", specifier = ">=0.2.22" },
     { name = "daft", marker = "extra == 'daft'", specifier = ">=0.7.14" },
-    { name = "daft", marker = "extra == 'examples'", specifier = ">=0.7.14" },
     { name = "diskcache", marker = "extra == 'cache'", specifier = ">=5.6.3" },
-    { name = "diskcache", marker = "extra == 'examples'", specifier = ">=5.6.3" },
     { name = "hypercache", marker = "extra == 'cache'", specifier = ">=0.2.2" },
-    { name = "hypercache", marker = "extra == 'examples'", specifier = ">=0.2.2" },
     { name = "hypergraph-py", extras = ["batch", "cache", "checkpoint", "daft", "materialization", "notebook", "otel", "progress", "telemetry", "viz"], marker = "extra == 'all'" },
-    { name = "ipykernel", marker = "extra == 'examples'", specifier = ">=6.31.0" },
     { name = "ipykernel", marker = "extra == 'notebook'", specifier = "<7" },
     { name = "ipykernel", marker = "extra == 'viz'", specifier = ">=6.31.0" },
     { name = "ipywidgets", marker = "extra == 'notebook'", specifier = ">=8.1.7" },
     { name = "lancedb", marker = "extra == 'materialization'", specifier = ">=0.33.0" },
     { name = "logfire", marker = "extra == 'telemetry'", specifier = ">=2.0.0" },
-    { name = "model2vec", marker = "extra == 'examples'", specifier = ">=0.7.0" },
     { name = "nbformat", marker = "extra == 'notebook'", specifier = ">=5.10.4" },
     { name = "networkx", specifier = ">=3.2" },
     { name = "notebook", marker = "extra == 'notebook'", specifier = ">=7.5.0" },
-    { name = "numpy", marker = "extra == 'examples'", specifier = ">=1.21.0" },
     { name = "opentelemetry-api", marker = "extra == 'otel'", specifier = ">=1.24.0" },
     { name = "opentelemetry-sdk", marker = "extra == 'otel'", specifier = ">=1.24.0" },
-    { name = "pandas", marker = "extra == 'examples'", specifier = ">=1.3.0" },
     { name = "pyarrow", marker = "extra == 'batch'", specifier = ">=14.0.0" },
     { name = "pyarrow", marker = "extra == 'materialization'", specifier = ">=22.0.0" },
     { name = "pydantic", specifier = ">=2.12.3" },
     { name = "pylance", marker = "extra == 'materialization'", specifier = ">=7.0.0" },
-    { name = "pylate", marker = "extra == 'examples'", specifier = ">=1.0.0" },
-    { name = "pytrec-eval", marker = "extra == 'examples'", specifier = ">=0.5" },
-    { name = "rank-bm25", marker = "extra == 'examples'", specifier = ">=0.2.2" },
     { name = "rich", marker = "extra == 'progress'", specifier = ">=13.0.0" },
     { name = "rich", marker = "extra == 'telemetry'", specifier = ">=13.0.0" },
     { name = "tqdm", marker = "extra == 'telemetry'", specifier = ">=4.67.1" },
 ]
-provides-extras = ["batch", "daft", "viz", "notebook", "cache", "checkpoint", "otel", "progress", "telemetry", "all", "examples", "materialization"]
+provides-extras = ["batch", "daft", "viz", "notebook", "cache", "checkpoint", "otel", "progress", "telemetry", "all", "materialization"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -1652,6 +1637,19 @@ dev = [
     { name = "python-dotenv", specifier = ">=1.2.1" },
     { name = "rich", specifier = ">=13.0.0" },
     { name = "ruff", specifier = ">=0.8.0" },
+]
+examples = [
+    { name = "colbert-ai", specifier = ">=0.2.22" },
+    { name = "daft", specifier = ">=0.7.14" },
+    { name = "diskcache", specifier = ">=5.6.3" },
+    { name = "hypercache", specifier = ">=0.2.2" },
+    { name = "ipykernel", specifier = ">=6.31.0" },
+    { name = "model2vec", specifier = ">=0.7.0" },
+    { name = "numpy", specifier = ">=1.21.0" },
+    { name = "pandas", specifier = ">=1.3.0" },
+    { name = "pylate", specifier = ">=1.0.0" },
+    { name = "pytrec-eval", specifier = ">=0.5" },
+    { name = "rank-bm25", specifier = ">=0.2.2" },
 ]
 
 [[package]]

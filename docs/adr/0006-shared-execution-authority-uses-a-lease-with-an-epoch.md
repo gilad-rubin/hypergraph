@@ -12,6 +12,9 @@ stands, and the local tier now implements more of it than the boundary
 allowed — see "Tier boundary" for what changed and what still does not hold
 here.
 
+**The Postgres (shared) tier is dropped (2026-12-26).** The Durable Host is
+single-machine SQLite by design, to keep it lean.
+
 ## Context
 
 Two processes must never both write one workflow's history. Remote death is
@@ -56,7 +59,8 @@ performed before it.
   settlement was not witnessed surfaces `OUTCOME_UNKNOWN` and is never spent
   again automatically; it requires an explicit operator decision. The
   declaration and reservation contract is specified in PRD 0014.
-- **Tier boundary.** *(Superseded 2026-08-05; the original read: "SQLite
+- **Tier boundary.** *(Superseded 2026-08-05, and the Postgres tier it names
+  dropped 2026-12-26; the original read: "SQLite
   (local Run Home) does NOT advertise leases: one OS-level exclusive worker
   lock per Home; epoch fields may exist as private schema placeholders. The
   lease-with-epoch contract is the Postgres (shared) tier, accepted only via
@@ -74,15 +78,15 @@ performed before it.
   notebook from executing work only it could configure. Deferring the lease
   bought nothing once the local tier had a real second executor.
 
-  **What still does NOT hold at this tier**, and is still the Postgres
-  tier's work: the fence is at the SUBMISSION's transitions, not on every
+  **What does NOT hold**, and is not planned now that the Postgres tier is
+  dropped (2026-12-26): the fence is at the SUBMISSION's transitions, not on every
   journal write. Step saves, attempt operations and status transitions are
   not epoch-checked, so a presumed-dead worker still executing can commit
   steps to a Run another worker has adopted. That is the documented
   at-least-once boundary — an adopted Run resumes from checkpoint state and
   a duplicated step is wasted work, never a second settlement — but it is
-  not "every mutation is fenced in-transaction", and the eight-point
-  kill-test matrix remains the gate for claiming that.
+  not "every mutation is fenced in-transaction", and nothing here may claim
+  that without passing the eight-point kill-test matrix.
 
 ## Consequences
 
