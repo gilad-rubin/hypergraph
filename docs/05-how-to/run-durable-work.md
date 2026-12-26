@@ -69,6 +69,12 @@ receipt = await host.submit(post, {"topic": "durable work"}, workflow_id="post-4
 
 `deployment_version` names the code this process runs. Change it when older unfinished work must not run on the new code.
 
+The first `serving()` opens the file, and creates or upgrades it when needed, without blocking the event loop. To do that at startup, before you have a graph to serve, await `open()`. It starts no worker:
+
+```python
+client = await runtime.open()
+```
+
 `submit()` returns once the request is saved, not once it has run. Submitting the same `workflow_id` with the same inputs while the run is unfinished returns the same receipt with `duplicate=True`, so a retried web request is safe.
 
 ## Follow
@@ -108,6 +114,33 @@ print(again.workflow_id)  # post-42-retry-1
 
 A rerun repeats a finished run with the same inputs under a new id. It reuses the steps that already completed, which is what you want after a failure. Pass `fresh=True` to execute every step again. For different inputs, submit new work.
 
+## See what the work cost
+
+```python
+from hypergraph import RunHomeReadModel
+
+read = RunHomeReadModel(client)
+timings = await read.node_timings(run_ids=[receipt.workflow_id, again.workflow_id])
+for step in timings.nodes:
+    print(step.node_name, step.executions, step.total_seconds)
+```
+
+`run_ids` names the runs to add up. Leave it out for the newest 200 runs, or narrow with `definition=` or `batch=`. See [What did the work cost?](../06-api-reference/host.md#what-did-the-work-cost).
+
+## Limit how much runs at once
+
+```python
+runtime = HostRuntime(
+    "./data/runs.db",
+    deployment_version="2026.12.1",
+    worker_id="web-1",
+    max_active_runs=8,
+    max_admission_units=64,
+)
+```
+
+`max_active_runs` caps how many runs execute at once. `max_admission_units` caps their total cost, for work of uneven size: `submit_batch(..., admission_cost="page_count")` takes each item's cost from one of its fields, and any other run costs 1. Work over a limit waits its turn. Both limits are stored in the file: leaving one out keeps the stored value, and `None` removes it. See [Host Work Admission](../06-api-reference/host.md#host-work-admission).
+
 ## Shut down
 
 ```python
@@ -118,16 +151,16 @@ await runtime.close()
 
 ## Give every live worker its own name
 
-`worker_id` tells the Run Home whose work is whose. Two rules:
+`worker_id` tells the Run Home whose work is whose. A worker holds its name for as long as it lives:
 
-- **Two live processes never share a name.** A worker takes back all unfinished work under its own name when it starts. If the old process is still alive, both run the same step, and its side effects happen twice.
-- **A restarted worker keeps its name.** It then resumes its unfinished work at once. Under a new name it waits for the old claim to expire (90 seconds by default).
+- **A restarted worker keeps its name.** The name is free as soon as the old process is gone, even after a crash, so the new one takes it back and resumes its unfinished work at once. Under a new name it waits for the old claim to expire (90 seconds by default).
+- **A second live worker does not get the name.** It runs as `<worker_id>@<random>` and logs a warning. It leaves the first worker's runs alone and takes other work.
 
-During a rolling deploy the old and new processes overlap, so stop the old one before the new one starts under the same name, or give the new one a different name.
+So a rolling deploy, where the old and new processes overlap, does not run a step twice. The new process keeps its `web-1@…` name until it restarts. Give each live worker its own `worker_id` to avoid the warning and to let every one of them resume at once after a crash.
 
 ## Deploy a changed retry policy
 
-A run remembers the `retry` and `timeout` settings of its nodes. If a deploy changes them, a run that already started cannot continue under the new settings: resuming it raises [`RetryPolicyChangedError`](../06-api-reference/errors.md#retrypolicychangederror-hg_retry_policy_changed) before any of its steps run. Work that has not started yet is not affected, and neither is a run that already finished.
+A run remembers the `retry` and `timeout` settings of its nodes. If a deploy changes them, a run that already started cannot continue under the new settings. The worker refuses to resume it ([`RetryPolicyChangedError`](../06-api-reference/errors.md#retrypolicychangederror-hg_retry_policy_changed)) before any of its steps run, and settles it as failed. Work that has not started yet is not affected, and neither is a run that already finished.
 
 Before you deploy such a change:
 
@@ -136,7 +169,13 @@ Before you deploy such a change:
 
 Keep `deployment_version` the same for such a change. It is part of what a run is matched on: work accepted under one version waits, unclaimed, until a worker serves that version again or [accepts it explicitly](../06-api-reference/host.md#definition-identity-and-accepts).
 
-If a run was already caught by the change, deploy the old settings again to let it finish, or submit the work again under a new `workflow_id`. A new submission starts from the first step, so check which side effects the old run already had.
+If a run was already caught by the change, `follow()` returns it as failed, the last entry in its history carries `reason: "resume_refused"` and `error: "RetryPolicyChangedError"`, and the worker logs a warning with the traceback. It no longer holds an admission slot. Rerun it to finish the work under the new settings:
+
+```python
+revived = await client.rerun(receipt.run_ref)
+```
+
+The rerun reuses the steps that completed. The step that was running when the old process stopped runs again, so check which side effects it already had.
 
 ## Related
 

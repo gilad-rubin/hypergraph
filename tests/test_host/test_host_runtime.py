@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import enum
+import sqlite3
 import warnings
 from typing import Any
 
@@ -15,6 +16,8 @@ import pytest
 from hypergraph import AsyncRunner, BatchRef, Graph, HostRuntime, RunHome, RunHomeClient, RunRef, WaitingCondition, node, serve
 from hypergraph.checkpointers.types import WorkflowStatus
 from hypergraph.host.host import Host
+from tests._migration_gate import MigrationGate
+from tests.test_checkpointer.test_fk_enforcement import _create_v4_database
 
 
 @dataclasses.dataclass
@@ -330,6 +333,168 @@ class TestHostRuntimeLifecycle:
             await survivor.serving(_increment_graph("increment"))
         assert isinstance(raised.value.__cause__, asyncio.CancelledError)
         await survivor.close()
+
+
+_FIRST_USES = {
+    "open": lambda runtime: runtime.open(),
+    "serving": lambda runtime: runtime.serving(_increment_graph("increment")),
+    "serving_builder": lambda runtime: runtime.serving_builder("x.increment", lambda args: _increment_graph(args["name"])),
+    "registering": lambda runtime: runtime.registering(_increment_graph("increment")),
+    "registering_builder": lambda runtime: runtime.registering_builder("x.increment", lambda args: _increment_graph(args["name"])),
+}
+
+
+class TestOpeningOffTheLoop:
+    @pytest.mark.parametrize("caps", [{}, {"max_active_runs": 2}], ids=["no-cap", "cap"])
+    @pytest.mark.parametrize("location", ["runs.db", ":memory:"])
+    @pytest.mark.parametrize("first_use", _FIRST_USES.values(), ids=_FIRST_USES.keys())
+    async def test_the_loop_runs_while_a_first_use_migrates_the_home(self, tmp_path, monkeypatch, first_use, location, caps):
+        gate = MigrationGate(monkeypatch)
+        runtime = HostRuntime(location if location == ":memory:" else tmp_path / location, **caps)
+        opening = asyncio.create_task(first_use(runtime))
+        try:
+            await gate.reached()
+            assert not opening.done()
+            gate.release()
+            await opening
+            assert runtime.client.home_uri == runtime.uri
+        finally:
+            gate.release()
+            await runtime.close()
+
+    async def test_open_migrates_an_older_home_and_starts_no_worker(self, tmp_path):
+        path = tmp_path / "runs.db"
+        _create_v4_database(str(path))
+        runtime = HostRuntime(path)
+        try:
+            client = await runtime.open()
+
+            stored = sqlite3.connect(path)
+            try:
+                assert stored.execute("SELECT version FROM _schema_version").fetchone()[0] > 4
+            finally:
+                stored.close()
+            assert runtime._worker is None
+            assert await client.get(RunRef(home=runtime.uri, run_id="nobody")) is None
+            assert runtime.client is client
+            assert await runtime.open() is client
+            assert (await runtime.serving(_increment_graph("increment"))).client is client
+        finally:
+            await runtime.close()
+
+    async def test_concurrent_first_uses_open_one_home(self, tmp_path, monkeypatch):
+        opened = []
+        original_open = RunHome.open
+
+        def observe_open(path, **kwargs):
+            opened.append(path)
+            return original_open(path, **kwargs)
+
+        monkeypatch.setattr(RunHome, "open", observe_open)
+        runtime = HostRuntime(tmp_path / "runs.db")
+        try:
+            clients_and_hosts = await asyncio.gather(*(first_use(runtime) for first_use in _FIRST_USES.values()), runtime.open())
+            client, *hosts, again = clients_and_hosts
+            assert opened == [tmp_path / "runs.db"]
+            assert client is again
+            assert all(host.client is client for host in hosts)
+        finally:
+            await runtime.close()
+
+    async def test_a_cold_client_read_cannot_open_a_second_home_meanwhile(self, tmp_path, monkeypatch):
+        gate = MigrationGate(monkeypatch)
+        runtime = HostRuntime(tmp_path / "runs.db", max_active_runs=2)
+        opening = asyncio.create_task(runtime.open())
+        try:
+            await gate.reached()
+            with pytest.raises(RuntimeError, match="is opening"):
+                _ = runtime.client
+            gate.release()
+            assert await opening is runtime.client
+        finally:
+            gate.release()
+            await runtime.close()
+
+    async def test_a_client_already_in_hand_stays_readable_while_open_migrates(self, tmp_path, monkeypatch):
+        gate = MigrationGate(monkeypatch)
+        runtime = HostRuntime(tmp_path / "runs.db")
+        client = runtime.client
+        opening = asyncio.create_task(runtime.open())
+        try:
+            await gate.reached()
+            assert runtime.client is client
+            gate.release()
+            assert await opening is client
+        finally:
+            gate.release()
+            await runtime.close()
+
+    @pytest.mark.parametrize("caps", [{}, {"max_active_runs": 2}], ids=["no-cap", "cap"])
+    @pytest.mark.parametrize("location", ["runs.db", ":memory:"])
+    async def test_a_cancelled_open_settles_and_close_leaves_nothing_open(self, tmp_path, monkeypatch, location, caps):
+        gate = MigrationGate(monkeypatch)
+        runtime = HostRuntime(location if location == ":memory:" else tmp_path / location, **caps)
+        opening = asyncio.create_task(runtime.open())
+        try:
+            await gate.reached()
+            opening.cancel()
+            closing = asyncio.create_task(runtime.close())
+            await asyncio.sleep(0.05)
+            assert not opening.done() and not closing.done(), "the migration thread is still running"
+
+            gate.release()
+            with pytest.raises(asyncio.CancelledError):
+                await opening
+            await closing
+            assert (runtime._home, runtime._host, runtime._worker) == (None, None, None)
+
+            assert await runtime.open() is runtime.client
+        finally:
+            gate.release()
+            await runtime.close()
+
+    @pytest.mark.parametrize("caps", [{}, {"max_active_runs": 2}], ids=["no-cap", "cap"])
+    @pytest.mark.parametrize("location", ["runs.db", ":memory:"])
+    async def test_a_failed_open_is_raised_and_can_be_retried(self, tmp_path, monkeypatch, location, caps):
+        runtime = HostRuntime(location if location == ":memory:" else tmp_path / location, **caps)
+
+        def refuse(conn):
+            raise sqlite3.OperationalError("database is locked")
+
+        graph = _increment_graph("increment")
+        try:
+            with monkeypatch.context() as patched:
+                patched.setattr("hypergraph.checkpointers.sqlite.ensure_schema", refuse)
+                with pytest.raises(sqlite3.OperationalError, match="locked"):
+                    await runtime.open()
+                with pytest.raises(sqlite3.OperationalError, match="locked"):
+                    await runtime.serving(graph)
+                assert runtime._worker is None
+
+            host = await runtime.serving(graph)
+            receipt = await host.submit(graph, {"x": 1}, workflow_id="after-retry")
+            view = await asyncio.wait_for(_terminal(runtime.client, receipt.run_ref), timeout=10)
+            assert view.status == WorkflowStatus.COMPLETED
+        finally:
+            await runtime.close()
+
+    @pytest.mark.parametrize(("location", "kept"), [("runs.db", True), (":memory:", False)])
+    async def test_a_closed_runtime_opens_again(self, tmp_path, location, kept):
+        runtime = HostRuntime(location if location == ":memory:" else tmp_path / location, max_active_runs=2)
+        graph = _increment_graph("increment")
+        try:
+            first = await runtime.open()
+            host = await runtime.serving(graph)
+            receipt = await host.submit(graph, {"x": 1}, workflow_id="before-close")
+            await asyncio.wait_for(_terminal(runtime.client, receipt.run_ref), timeout=10)
+            await runtime.close()
+
+            again = await runtime.open()
+            assert again is not first
+            assert runtime._worker is None
+            assert (await again.get(receipt.run_ref) is not None) is kept
+        finally:
+            await runtime.close()
 
 
 class TestIncrementalHostDefinitions:
@@ -708,6 +873,69 @@ class TestDeclaredActiveRunCap:
             assert runtime._worker_id == "worker-api"
             assert await _stored_cap(path) == 2
         finally:
+            await runtime.close()
+
+
+async def _stored_units(path) -> int | None:
+    """The weighted budget as a SECOND process would read it out of the store."""
+    opened = RunHome.open(path)
+    try:
+        return opened.max_admission_units
+    finally:
+        await opened.close()
+
+
+class TestDeclaredAdmissionUnits:
+    async def test_passing_a_budget_stores_it_omitting_it_adopts_and_none_clears(self, tmp_path):
+        path = tmp_path / "runs.db"
+        for declared, stored in [({"max_admission_units": 6}, 6), ({}, 6), ({"max_active_runs": 3}, 6), ({"max_admission_units": None}, None)]:
+            runtime = HostRuntime(path, **declared)
+            try:
+                await runtime.open()
+                assert await _stored_units(path) == stored
+            finally:
+                await runtime.close()
+        assert await _stored_cap(path) == 3, "the two limits are stored apart"
+
+    @pytest.mark.parametrize("bad", [0, -1, True, False, 2.0, "2"])
+    def test_a_budget_that_is_not_a_positive_int_or_none_is_refused_at_construction(self, tmp_path, bad):
+        with pytest.raises(ValueError, match="max_admission_units must be an int >= 1"):
+            HostRuntime(tmp_path / "runs.db", max_admission_units=bad)
+        assert not (tmp_path / "runs.db").exists()
+
+    async def test_the_worker_claims_by_cost_up_to_the_declared_budget(self, tmp_path):
+        """Three Runs of cost 2 fill a budget of 6; two would run without any budget's help."""
+        started = {x: asyncio.Event() for x in (1, 2, 3, 4)}
+        release = {x: asyncio.Event() for x in (1, 2, 3, 4)}
+
+        @node(output_name="out")
+        async def convert(x: int, pages: int) -> int:
+            started[x].set()
+            await release[x].wait()
+            return pages
+
+        graph = Graph([convert], name="weighted")
+        runtime = HostRuntime(tmp_path / "runs.db", max_admission_units=6)
+        try:
+            host = await runtime.serving(graph)
+            await host.submit_batch(
+                graph,
+                [{"x": x, "pages": 2} for x in (1, 2, 3, 4)],
+                identity="x",
+                admission_cost="pages",
+                workflow_id="batch",
+            )
+            for x in (1, 2, 3):
+                await asyncio.wait_for(started[x].wait(), timeout=10)
+            held = await runtime.client.get(RunRef(home=runtime.uri, run_id="batch:4"))
+            assert held.status is None and held.waiting is WaitingCondition.ADMISSION_LIMITED
+            assert not started[4].is_set()
+
+            release[1].set()
+            await asyncio.wait_for(started[4].wait(), timeout=10)
+        finally:
+            for event in release.values():
+                event.set()
             await runtime.close()
 
 

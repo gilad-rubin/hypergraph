@@ -462,6 +462,15 @@ def _validate_max_active_runs(value: int | None) -> None:
         )
 
 
+def _validate_max_admission_units(value: int | None) -> None:
+    """Reject a weighted admission budget that is not a positive int or ``None``.
+
+    Shared with ``HostRuntime`` for the reason ``_validate_max_active_runs`` gives.
+    """
+    if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
+        raise ValueError(f"max_admission_units must be an int >= 1, or None for unlimited; got {value!r}.")
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -677,21 +686,29 @@ _STEP_TIMING_COLS = "run_id, superstep, node_name, node_type, status, duration_m
 _MAX_RUN_NESTING_DEPTH = 32
 
 
-def _timing_run_rows_query(*, definition: str | None, batch_id: str | None, limit: int) -> tuple[str, list[Any]]:
+def _timing_run_rows_query(*, definition: str | None, batch_id: str | None, limit: int, run_ids: Sequence[str] | None) -> tuple[str, list[Any]]:
     """The Host Runs a timing read covers, newest acceptance first.
 
     Selection is by SUBMISSION, never by runs row: a submission that never
     executed is still an accepted Run the operator asked about, and reports
     itself honestly with no duration rather than vanishing from the answer.
+    ``run_ids`` binds as ONE JSON array: ``limit`` has to order the whole
+    selection, so it cannot be read in windows of SQLite's bind limit. It
+    also has to DRIVE the read, and SQLite would rather walk every Run of a
+    Definition or Batch: the unary ``+`` keeps those two off their indexes.
     """
     conditions = []
     params: list[Any] = []
+    unindexed = "" if run_ids is None else "+"
     if definition is not None:
-        conditions.append("s.definition_name = ?")
+        conditions.append(f"{unindexed}s.definition_name = ?")
         params.append(definition)
     if batch_id is not None:
-        conditions.append("s.batch_id = ?")
+        conditions.append(f"{unindexed}s.batch_id = ?")
         params.append(batch_id)
+    if run_ids is not None:
+        conditions.append("s.workflow_id IN (SELECT value FROM json_each(?))")
+        params.append(json.dumps(list(run_ids)))
     where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
     params.append(limit)
     return (
@@ -1058,6 +1075,8 @@ class RunHome(SqliteCheckpointer):
                 unlimited) and **omitting it adopts the stored value**. A
                 store that was never configured is unlimited. Tunable later
                 via the ``max_active_runs`` attribute.
+            max_admission_units: Weighted admission budget over the Runs'
+                ``admission_cost``. Stored and adopted by the same rule.
         """
         return cls(
             uri,
@@ -1137,8 +1156,7 @@ class RunHome(SqliteCheckpointer):
 
     @max_admission_units.setter
     def max_admission_units(self, value: int | None) -> None:
-        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
-            raise ValueError(f"max_admission_units must be an int >= 1, or None for unlimited; got {value!r}.")
+        _validate_max_admission_units(value)
         self._store_setting(_MAX_ADMISSION_UNITS_KEY, value)
 
     # === Store-authoritative time ===
@@ -3976,16 +3994,20 @@ class RunHome(SqliteCheckpointer):
 
     # === durable timing reads (issue #386) ===
 
-    def _timing_run_rows_sync(self, *, definition: str | None, batch_id: str | None, limit: int) -> list[tuple[dict[str, Any], Run | None]]:
+    def _timing_run_rows_sync(
+        self, *, definition: str | None, batch_id: str | None, limit: int, run_ids: Sequence[str] | None
+    ) -> list[tuple[dict[str, Any], Run | None]]:
         """Host Runs a timing read covers, joined with their runs row."""
-        statement, params = _timing_run_rows_query(definition=definition, batch_id=batch_id, limit=limit)
+        statement, params = _timing_run_rows_query(definition=definition, batch_id=batch_id, limit=limit, run_ids=run_ids)
         with self._sync_lock:
             rows = self._sync_db().execute(statement, params).fetchall()
         return self._join_timing_rows(rows)
 
-    async def _timing_run_rows(self, *, definition: str | None, batch_id: str | None, limit: int) -> list[tuple[dict[str, Any], Run | None]]:
+    async def _timing_run_rows(
+        self, *, definition: str | None, batch_id: str | None, limit: int, run_ids: Sequence[str] | None
+    ) -> list[tuple[dict[str, Any], Run | None]]:
         """Async mirror of ``_timing_run_rows_sync``."""
-        statement, params = _timing_run_rows_query(definition=definition, batch_id=batch_id, limit=limit)
+        statement, params = _timing_run_rows_query(definition=definition, batch_id=batch_id, limit=limit, run_ids=run_ids)
         await self._ensure_db()
         async with self._txn_lock():
             cursor = await self._db.execute(statement, params)

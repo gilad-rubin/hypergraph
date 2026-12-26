@@ -20,7 +20,7 @@ import json
 
 import pytest
 
-from hypergraph import AsyncRunner, Graph, RunHomeReadModel, node, serve
+from hypergraph import AsyncRunner, Graph, RunHome, RunHomeClient, RunHomeReadModel, node, serve
 from tests.test_host._batch_interrupt import submit_ids, worker
 from tests.test_host._ingestion_fixture import ingestion_graph
 
@@ -243,3 +243,145 @@ def test_the_timing_read_writes_nothing_to_the_run_home(home, ledger):
     read.node_timings_sync(definition=graph.name, limit=5)
 
     assert home._sync_db().total_changes == before
+
+
+@pytest.fixture(params=["async", "sync"])
+def timings_of(request):
+    """``node_timings`` through either door, awaited the same way."""
+
+    async def ask(read: RunHomeReadModel, **selection):
+        if request.param == "sync":
+            return read.node_timings_sync(**selection)
+        return await read.node_timings(**selection)
+
+    return ask
+
+
+def _named(timings) -> list[str]:
+    return [run.workflow_id for run in timings.runs]
+
+
+class TestSelectingRunsById:
+    async def test_ids_narrow_with_definition_and_batch_before_the_limit(self, home, ledger, timings_of):
+        graph = ingestion_graph()
+        other = ingestion_graph(name="other-ingest")
+        host = serve(graph, home=home, deployment_version="v1")
+        oldest = await settled_sweep(host, graph, ["work-clean", "work-two"], "sweep-old")
+        await settled_sweep(host, graph, ["work-clean"], "sweep-new")
+        await settled_sweep(serve(other, home=home, deployment_version="v1"), other, ["work-clean"], "sweep-other")
+        read = RunHomeReadModel(host.client)
+        old, new, foreign = "sweep-old:work-clean", "sweep-new:work-clean", "sweep-other:work-clean"
+
+        assert set(_named(await timings_of(read, run_ids=None))) == {old, "sweep-old:work-two", new, foreign}
+        # Newest first, whatever order the ids came in, each Run once.
+        assert _named(await timings_of(read, run_ids=[old, foreign, new, old])) == [foreign, new, old]
+        # Two newer Runs exist: a limit applied first would answer with nothing.
+        only_old = await timings_of(read, run_ids=(old,), limit=1)
+        assert _named(only_old) == [old]
+        assert {step.root_workflow_id for step in only_old.steps} == {old}
+        assert _named(await timings_of(read, run_ids=[old, foreign, new], limit=2)) == [foreign, new]
+
+        assert _named(await timings_of(read, definition=graph.name, run_ids=[old, foreign])) == [old]
+        assert _named(await timings_of(read, batch=oldest.batch_ref, run_ids=[old, new])) == [old]
+        assert _named(await timings_of(read, definition="other-ingest", batch=oldest.batch_ref, run_ids=[old])) == []
+
+    async def test_an_unknown_id_selects_nothing_and_an_unstarted_run_answers(self, home, ledger, timings_of):
+        graph = ingestion_graph()
+        host = serve(graph, home=home, deployment_version="v1")
+        await submit_ids(host, graph, ["work-never", "work-other"], "sweep-waiting")
+        read = RunHomeReadModel(host.client)
+
+        waiting = await timings_of(read, run_ids=["sweep-waiting:work-never", "nobody"])
+
+        assert _named(waiting) == ["sweep-waiting:work-never"]
+        assert (waiting.runs[0].status, waiting.runs[0].duration_ms) == (None, None)
+        assert (await timings_of(read, run_ids=["nobody"])).runs == ()
+
+    async def test_descending_from_a_named_run(self, home, ledger, timings_of):
+        graph = fan_out_graph()
+        host = serve(graph, home=home, deployment_version="v1")
+        await settled_sweep(host, graph, ["doc-1", "doc-2"], "sweep-pages")
+        read = RunHomeReadModel(host.client)
+        named = ["sweep-pages:doc-1"]
+
+        folded = await timings_of(read, run_ids=named)
+        own = await timings_of(read, run_ids=named, descend=False)
+
+        assert {timing.node_name: timing.executions for timing in folded.nodes}["derive_page"] == 3
+        assert {step.workflow_id for step in own.steps} == set(named)
+        assert "derive_page" not in {timing.node_name for timing in own.nodes}
+        # A page's own run has no submission, so naming it names no Host Run.
+        page = next(step.workflow_id for step in folded.steps if step.node_name == "derive_page")
+        assert (await timings_of(read, run_ids=[page])).runs == ()
+
+    async def test_a_selection_wider_than_sqlite_s_bind_limit_is_one_read(self, home, ledger, timings_of):
+        graph = ingestion_graph()
+        host = serve(graph, home=home, deployment_version="v1")
+        await submit_ids(host, graph, ["work-a", "work-b", "work-c"], "sweep-wide")
+        read = RunHomeReadModel(host.client)
+        # The three real ids sit far apart, where windows would each apply the limit.
+        ids = [f"nobody-{i}" for i in range(40_000)]
+        ids[0], ids[20_000], ids[39_999] = (f"sweep-wide:work-{name}" for name in "abc")
+
+        assert len((await timings_of(read, run_ids=ids)).runs) == 3
+        assert len((await timings_of(read, run_ids=ids, limit=2)).runs) == 2
+
+    async def test_an_empty_selection_reads_nothing(self, tmp_path, timings_of):
+        path = tmp_path / "never-opened.db"
+        unopened = RunHome.open(path)
+        read = RunHomeReadModel(RunHomeClient(unopened))
+        try:
+            timings = await timings_of(read, definition="ingest", run_ids=[])
+            assert (timings.definition, timings.runs, timings.nodes, timings.steps) == ("ingest", (), (), ())
+            assert not path.exists(), "the first statement would have created the file"
+            with pytest.raises(ValueError, match="limit must be a positive int"):
+                await timings_of(read, run_ids=[], limit=0)
+        finally:
+            await unopened.close()
+
+    @pytest.mark.parametrize("bad", ["sweep:work", 7, {"sweep:work"}, ["sweep:work", 7], [None], iter(["sweep:work"])])
+    async def test_a_selection_that_is_not_a_sequence_of_ids_is_refused(self, home, timings_of, bad):
+        with pytest.raises(TypeError, match=r"node_timings\(\) run_ids must"):
+            await timings_of(RunHomeReadModel(RunHomeClient(home)), run_ids=bad)
+
+    async def test_reading_named_runs_costs_the_same_whatever_the_home_holds(self, home, ledger):
+        """Every stored Run shares the Definition and the Batch, the indexes that would walk them all."""
+        graph = ingestion_graph()
+        host = serve(graph, home=home, deployment_version="v1")
+        receipt = await submit_ids(host, graph, ["work-clean"], "sweep-scale")
+        read = RunHomeReadModel(host.client)
+        db = home._sync_db()
+        columns = [row[1] for row in db.execute("PRAGMA table_info(host_submissions)") if row[1] != "workflow_id"]
+
+        def fill_to(total: int) -> None:
+            stored = db.execute("SELECT COUNT(*) FROM host_submissions").fetchone()[0]
+            db.execute(
+                "WITH RECURSIVE n(i) AS (SELECT ? UNION ALL SELECT i + 1 FROM n WHERE i < ?) "
+                f"INSERT INTO host_submissions (workflow_id, {', '.join(columns)}) "
+                f"SELECT 'copy-' || n.i, {', '.join(f's.{name}' for name in columns)} "
+                "FROM n, host_submissions s WHERE s.workflow_id = 'sweep-scale:work-clean'",
+                (stored, total - 1),
+            )
+            db.commit()
+            assert db.execute("SELECT COUNT(*) FROM host_submissions").fetchone()[0] == total
+
+        def steps_taken() -> int:
+            taken = 0
+
+            def count() -> int:
+                nonlocal taken
+                taken += 1
+                return 0
+
+            db.set_progress_handler(count, 1)
+            try:
+                timings = read.node_timings_sync(graph.name, batch=receipt.batch_ref, run_ids=["copy-7", "copy-9"])
+            finally:
+                db.set_progress_handler(None, 0)
+            assert set(_named(timings)) == {"copy-7", "copy-9"}
+            return taken
+
+        fill_to(500)
+        at_500 = steps_taken()
+        fill_to(5_000)
+        assert steps_taken() <= at_500 * 1.1

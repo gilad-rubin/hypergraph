@@ -7,6 +7,19 @@ was recreated, so they are not links.
 
 ### Added
 
+- **Durable Host: `await HostRuntime.open()` opens the Run Home off the event loop.** It returns the client and starts no
+  worker, so a server can open, and if needed migrate, a large Run Home at startup and keep answering meanwhile.
+  `serving()`, `serving_builder()`, `registering()` and `registering_builder()` now open it the same way, and concurrent
+  first calls share one opening. A first access to the synchronous `client` during that opening raises `RuntimeError`.
+
+- **Durable Host: `HostRuntime(max_admission_units=...)`.** The weighted admission budget can be declared where
+  `max_active_runs` is, by the same rules: passing it stores it, `None` clears it, omitting it keeps the stored one, and a
+  bad value is refused at construction.
+
+- **Durable Host: `RunHomeReadModel.node_timings(run_ids=...)`**, and on `node_timings_sync`. It reports the cost of
+  exactly the Runs you name, applied before `limit` and combined with `definition` and `batch`. The read costs what the
+  named Runs cost, however many the Run Home holds.
+
 - **The package on PyPI is `hypergraph-py`.** The import stays `hypergraph`. The earlier plan, the name
   `hypergraph-ai`, was never published. `[materialization]` now brings `pylance`, without which the first
   `LanceDBStore` write failed; `[all]` holds every extra a user can ask for (it missed `checkpoint`, `materialization`,
@@ -401,6 +414,34 @@ was recreated, so they are not links.
   pointing at `runner.map(..., workflow_id=...)`. (#484)
 
 ### Fixed
+
+- **Durable Host: a resume that can never succeed ends the Run.** After a deploy changed a node's retry policy, a Run
+  that had already started was refused with `RetryPolicyChangedError` and stayed claimed for ever, holding an admission
+  slot. Every refusal a retry would only repeat now settles the Run as failed with `reason: "resume_refused"` and releases
+  the slot, and `client.rerun()` revives it from its committed steps. An execution that ends with its submission still
+  claimed is now also logged at `ERROR`, beside its entry in `host.worker_errors`.
+
+- **Durable Host: two live workers under one name no longer run the same step twice.** A worker holds its `worker_id`
+  through a lock file beside the database. A second live one runs as `<worker_id>@<random>` with a warning, while a
+  restart, even after a crash, still takes the name and its unfinished work back at once.
+
+- **Durable Host: a graph with other bound values is refused under a served name.** Its Runs would silently have used the
+  first graph's values. Serving, registering or submitting it now raises `ValueError` naming the inputs. Bound objects
+  that cannot be compared keep the served one, with a warning.
+
+- **HyperTable: a bound component's `cache_key()` counts as its settings.** Only `_config()` and `__component_config__`
+  were read, so rows derived with a component's old settings read as up to date. A bound component that reports no
+  settings at all now warns in `as_table()` and `attach()`.
+
+- **A value bound on an outer graph is part of a nested graph's definition in checkpoints.** It was recorded as an input
+  of the nested run, so a live object bound there (a client, a store) could not be checkpointed. Both runners now treat it
+  as they treat the nested graph's own binds.
+
+- **HyperTable: an error opening a LanceDB table is raised.** `LanceDBStore` took any failure to open as "no such table"
+  and tried to create it, which hid the real error. It now creates a table only when none exists.
+
+- **HyperTable: `update()` and `set()` refuse a column a node computes**, on child tables too. The next derivation
+  overwrote the hand-written value without a word. The `ValueError` suggests a separate `<column>_override` column.
 
 - **A step that returns bytes is checkpointed.** `JsonSerializer`, every Run
   Home's default, had no form for `bytes`, so a step returning them failed its
@@ -817,6 +858,10 @@ was recreated, so they are not links.
   and `client.rerun()` accepts it. (#496)
 
 ### Changed
+
+- **Checkpointers: `SqliteCheckpointer.initialize()` creates and migrates the schema on a worker thread.** The first
+  awaited use of a large or locked database no longer blocks the event loop. A cancelled `initialize()` waits for that
+  thread to finish before it raises.
 
 - **HyperTable: a child step that recorded no provenance is judged by its
   inputs.** A child row derived before its graph's own bound values entered

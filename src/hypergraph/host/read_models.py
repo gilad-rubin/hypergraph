@@ -430,6 +430,7 @@ class RunHomeReadModel:
         batch: BatchRef | str | None = None,
         limit: int = 200,
         descend: bool = True,
+        run_ids: Sequence[str] | None = None,
     ) -> NodeTimingsReadModel:
         """Fold the DURABLE per-node timing facts a Run Home already holds.
 
@@ -460,6 +461,11 @@ class RunHomeReadModel:
                 across Definitions is asking about. The two answers differ
                 by the whole fan-out and neither is the other's estimate,
                 so a report says which one it read.
+            run_ids: Narrow to these Host Runs by workflow id, or None for
+                every one. It combines with ``definition`` and ``batch``
+                (a Run must match all of them) and applies before ``limit``.
+                Unknown ids and nested runs' ids select nothing. An EMPTY
+                sequence asks about no Run and reads nothing.
 
         Returns:
             :class:`NodeTimingsReadModel`: per-node aggregates ordered by
@@ -467,7 +473,7 @@ class RunHomeReadModel:
             per-Run totals, and every step record so a caller can fold the
             same facts its own way — per document, per superstep, per hour.
         """
-        return _node_timings(await self._client._timing_snapshot(definition, batch, limit, descend))
+        return _node_timings(await self._client._timing_snapshot(definition, batch, limit, descend, run_ids))
 
     def node_timings_sync(
         self,
@@ -476,9 +482,10 @@ class RunHomeReadModel:
         batch: BatchRef | str | None = None,
         limit: int = 200,
         descend: bool = True,
+        run_ids: Sequence[str] | None = None,
     ) -> NodeTimingsReadModel:
         """Sync mirror of ``node_timings``."""
-        return _node_timings(self._client._timing_snapshot_sync(definition, batch, limit, descend))
+        return _node_timings(self._client._timing_snapshot_sync(definition, batch, limit, descend, run_ids))
 
     async def retry_census(self, run_ids: Sequence[str] | None = None, *, definition: str | None = None) -> dict[str, int]:
         """How many attempts each Run's retried nodes actually spent.
