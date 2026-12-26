@@ -384,12 +384,10 @@ class LanceDBStore(TableStore):
         return (self._path / f"{table_name}.lance").exists()
 
     def _ensure_table(self, spec: TableSpec) -> None:
-        try:
-            tbl = self._db.open_table(spec.name)
-        except Exception:
-            schema = self._build_schema(spec)
-            tbl = self._db.create_table(spec.name, schema=schema)
-        self._tables[spec.name] = tbl
+        if self._table_dir_exists(spec.name):
+            self._tables[spec.name] = self._db.open_table(spec.name)
+        else:
+            self._tables[spec.name] = self._db.create_table(spec.name, schema=self._build_schema(spec))
 
     def _build_schema(self, spec: TableSpec) -> pa.Schema:
         return pa.schema([pa.field(name, arrow_type) for name, arrow_type in _physical_columns(spec)])
