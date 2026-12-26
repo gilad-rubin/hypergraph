@@ -350,7 +350,11 @@ class TestIncrementalHostDefinitions:
         finally:
             await runtime.close()
 
-    @pytest.mark.parametrize("build", [lambda: _LiveClient(), lambda: [_LiveClient()], lambda: _LiveClient().call], ids=["object", "list", "method"])
+    @pytest.mark.parametrize(
+        "build",
+        [lambda: _LiveClient(), lambda: [_LiveClient()], lambda: {_LiveClient()}, lambda: _LiveClient().call],
+        ids=["object", "list", "set", "method"],
+    )
     async def test_a_rebuild_over_a_fresh_live_part_keeps_the_served_one_and_says_so(self, tmp_path, build):
         runtime = HostRuntime(tmp_path / "runs.db")
         try:

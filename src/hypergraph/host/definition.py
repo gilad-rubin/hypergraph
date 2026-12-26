@@ -140,11 +140,11 @@ def _same_bound_value(served: Any, offered: Any) -> bool | None:
         return None
     mine, theirs = _parts(served), _parts(offered)
     if mine.keys() != theirs.keys():
-        return False
+        return None if any(type(key).__eq__ is object.__eq__ for key in (*mine, *theirs)) else False
     if not mine:
         return None if type(served).__hash__ is None else False
-    verdicts = [_same_bound_value(value, theirs[name]) for name, value in mine.items()]
-    return None if None in verdicts and False not in verdicts else False
+    verdicts = {_same_bound_value(value, theirs[name]) for name, value in mine.items()}
+    return next((verdict for verdict in (False, None) if verdict in verdicts), True)
 
 
 def _parts(value: Any) -> dict[Any, Any]:
