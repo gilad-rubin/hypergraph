@@ -178,11 +178,11 @@ async def retrieve(embedding: list[float], top_k: int = 20) -> list[dict]:
             for r in results]
 
 @node(output_name="reranked_docs")
-def rerank(docs: list[dict], query: str, top_k: int = 5) -> list[dict]:
+def rerank(docs: list[dict], query: str, top_n: int = 5) -> list[dict]:
     """Rerank documents using a cross-encoder."""
     scores = reranker.score(query, [d["content"] for d in docs])
     ranked = sorted(zip(docs, scores), key=lambda x: x[1], reverse=True)
-    return [doc for doc, _ in ranked[:top_k]]
+    return [doc for doc, _ in ranked[:top_n]]
 
 @node(output_name="answer")
 def generate(reranked_docs: list[dict], query: str) -> str:

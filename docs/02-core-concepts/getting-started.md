@@ -300,7 +300,7 @@ def consumer(value: int) -> int:
 
 Graph([producer, consumer], strict_types=True)
 
-# Error: Missing type annotation in strict_types mode
+# GraphConfigError: Missing type annotation in strict_types mode
 #   -> Node 'producer' output 'value' has no type annotation
 #
 # How to fix:

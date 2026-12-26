@@ -64,7 +64,11 @@ def should_continue(history: list) -> str:
     return "rag"
 
 rag_pipeline = Graph([embed_query, retrieve, generate], name="rag")
-conversation = Graph([rag_pipeline.as_node(), accumulate, should_continue], name="conversation")
+conversation = Graph(
+    [rag_pipeline.as_node(), accumulate, should_continue],
+    name="conversation",
+    entrypoint="rag",
+)
 
 
 # ═══════════════════════════════════════════════════════════════

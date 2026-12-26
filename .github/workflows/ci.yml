@@ -37,6 +37,17 @@ jobs:
           version: "latest"
       - run: scripts/ci.sh otel-floor
 
+  # The built wheel in clean environments, one per extra: the other jobs run the source
+  # tree beside every development dependency, which hides one an extra forgot.
+  installed-wheel:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "latest"
+      - run: scripts/ci.sh wheel
+
   test:
     runs-on: ubuntu-24.04  # ubuntu-latest moved to 26.04, where Playwright installs no browsers (2026-10-29)
     strategy:

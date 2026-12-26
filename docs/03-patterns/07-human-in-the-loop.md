@@ -359,6 +359,22 @@ in the entrypoint scope:
 def ask_user(messages: list[dict]) -> FreeText:
     return FreeText(prompt="What would you like to say?", evidence=(messages,))
 
+@node(output_name="messages", emit="asked")
+def add_user_message(messages: list[dict], user_input: str) -> list[dict]:
+    return [*messages, {"role": "user", "content": user_input}]
+
+@node(output_name="response", wait_for="asked")
+def generate(messages: list[dict]) -> str:
+    return llm.chat(messages)
+
+@node(output_name="messages", emit="remembered")
+def remember(messages: list[dict], response: str) -> list[dict]:
+    return [*messages, {"role": "assistant", "content": response}]
+
+@route(targets=["ask_user", END], wait_for="remembered")
+def should_continue(messages: list[dict]) -> str:
+    return END if len(messages) >= 20 else "ask_user"
+
 graph = Graph(
     [ask_user, add_user_message, generate, remember, should_continue],
     shared=["messages"],

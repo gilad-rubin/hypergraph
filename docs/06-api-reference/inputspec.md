@@ -447,7 +447,7 @@ def update_history(history: list[str], results: list[str]) -> list[str]:
     return history + results
 
 # Build graph (cycle -> constructor entrypoint required)
-g = Graph([embed, search, update_history], entrypoint="update_history")
+g = Graph([embed, search, update_history], entrypoint="embed")
 
 # Inspect InputSpec
 print("Required:", g.inputs.required)        # ('text', 'history')

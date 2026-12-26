@@ -1,8 +1,8 @@
 # Background handles control live work; results own settled truth
 
-**Status:** Accepted on 2026-07-13 and implemented by the change set tracked in [issue #155](https://github.com/gilad-rubin/hypergraph/issues/155). This ADR supersedes ADR 0003 only where ADR 0003 proposed `wait()`; its background-map collection and retrieval policy remains accepted.
+**Status:** Accepted on 2026-07-13 and implemented by the change set tracked in issue #155. This ADR supersedes ADR 0003 only where ADR 0003 proposed `wait()`; its background-map collection and retrieval policy remains accepted.
 
-**Amended 2026-07-18** by [issue #296](https://github.com/gilad-rubin/hypergraph/issues/296) (decision [#251](https://github.com/gilad-rubin/hypergraph/issues/251)): `MapResult.failed` now mirrors the batch aggregate (`status == FAILED`) instead of "any item failed", so a stopped batch is no longer both `stopped` and `failed`. Item-level failures on a stopped or partial batch are exposed by `any_failed` and `failures`. Where the text below says `failed` exposes failures on a stopped batch (Decision bullet on curtailed stop; first Consequences bullet), read `any_failed`/`failures`.
+**Amended 2026-07-18** by issue #296 (decision #251): `MapResult.failed` now mirrors the batch aggregate (`status == FAILED`) instead of "any item failed", so a stopped batch is no longer both `stopped` and `failed`. Item-level failures on a stopped or partial batch are exposed by `any_failed` and `failures`. Where the text below says `failed` exposes failures on a stopped batch (Decision bullet on curtailed stop; first Consequences bullet), read `any_failed`/`failures`.
 
 **Amended 2026-07-24** by Durable Host V1 ticket 01 (amendment A12): the durable counterpart to a process-local handle is now decided — an inert, serializable `RunRef` or `BatchRef` address plus the backend-neutral `RunHomeClient` (ADR 0005, PRD 0018). These addresses expose no liveness, result, status, or control methods, and "durable handle" remains a banned term. Nothing below changes: handles stay process-local live control.
 

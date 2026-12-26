@@ -8,9 +8,8 @@ from pathlib import Path, PurePosixPath
 from tarfile import open as open_tar
 from zipfile import ZipFile
 
-EXPECTED_DISTRIBUTION = "hypergraph-ai"
-EXPECTED_VERSION = "0.2.0b1"
-EXPECTED_CLASSIFIER = "Development Status :: 4 - Beta"
+import tomllib
+
 FORBIDDEN_DIRECTORIES = frozenset({"dev", "specs", "tests"})
 ASSET_DIRECTORIES = (
     Path("checkpointers/_assets"),
@@ -19,6 +18,7 @@ ASSET_DIRECTORIES = (
 )
 REQUIRED_ASSETS = frozenset(
     {
+        "hypergraph/py.typed",
         "hypergraph/checkpointers/_assets/explorer.js",
         "hypergraph/runners/_shared/assets/inspect.css",
         "hypergraph/runners/_shared/assets/inspect.js",
@@ -43,6 +43,15 @@ def _source_contract(repo_root: Path) -> tuple[set[str], set[str]]:
     return packages, assets | REQUIRED_ASSETS
 
 
+def _forbidden(members: set[str]) -> list[str]:
+    """Development folders, and Markdown inside the package (notes for agents and maintainers)."""
+    return sorted(
+        member
+        for member in members
+        if FORBIDDEN_DIRECTORIES.intersection(PurePosixPath(member).parts) or ("hypergraph" in PurePosixPath(member).parts and member.endswith(".md"))
+    )
+
+
 def _metadata(wheel: ZipFile, members: set[str]) -> tuple[str, str, set[str]]:
     metadata_files = [name for name in members if name.endswith(".dist-info/METADATA")]
     if len(metadata_files) != 1:
@@ -57,6 +66,7 @@ def _metadata(wheel: ZipFile, members: set[str]) -> tuple[str, str, set[str]]:
 
 
 def verify_wheel(wheel_path: Path, repo_root: Path) -> list[str]:
+    project = tomllib.loads((repo_root / "pyproject.toml").read_text())["project"]
     expected_packages, expected_assets = _source_contract(repo_root)
     errors: list[str] = []
 
@@ -67,14 +77,14 @@ def verify_wheel(wheel_path: Path, repo_root: Path) -> list[str]:
     expected_package_files = {f"{package}/__init__.py" for package in expected_packages}
     missing_packages = sorted(expected_package_files - members)
     missing_assets = sorted(expected_assets - members)
-    forbidden_members = sorted(member for member in members if FORBIDDEN_DIRECTORIES.intersection(PurePosixPath(member).parts))
+    forbidden_members = _forbidden(members)
 
-    if distribution != EXPECTED_DISTRIBUTION:
-        errors.append(f"distribution is {distribution!r}, expected {EXPECTED_DISTRIBUTION!r}")
-    if version != EXPECTED_VERSION:
-        errors.append(f"version is {version!r}, expected {EXPECTED_VERSION!r}")
-    if EXPECTED_CLASSIFIER not in classifiers:
-        errors.append(f"missing classifier {EXPECTED_CLASSIFIER!r}")
+    if distribution != project["name"]:
+        errors.append(f"distribution is {distribution!r}, expected {project['name']!r}")
+    if version != project["version"]:
+        errors.append(f"version is {version!r}, expected {project['version']!r}")
+    if missing_classifiers := sorted(set(project["classifiers"]) - classifiers):
+        errors.append(f"missing classifiers: {', '.join(missing_classifiers)}")
     if missing_packages:
         errors.append(f"missing packages: {', '.join(missing_packages)}")
     if missing_assets:
@@ -88,7 +98,7 @@ def verify_wheel(wheel_path: Path, repo_root: Path) -> list[str]:
     print(f"distribution: {distribution} {version}")
     print(f"subpackages: {len(expected_packages) - len(missing_packages)}/{len(expected_packages)} present")
     print(f"assets: {len(expected_assets) - len(missing_assets)}/{len(expected_assets)} present")
-    print(f"forbidden directories: {'present' if forbidden_members else 'absent'}")
+    print(f"forbidden members: {'present' if forbidden_members else 'absent'}")
 
     return errors
 
@@ -109,7 +119,7 @@ def verify_sdist(sdist_path: Path, repo_root: Path) -> list[str]:
     expected_asset_files = {f"src/{asset}" for asset in expected_assets}
     missing_packages = sorted(expected_package_files - members)
     missing_assets = sorted(expected_asset_files - members)
-    forbidden_members = sorted(member for member in members if FORBIDDEN_DIRECTORIES.intersection(PurePosixPath(member).parts))
+    forbidden_members = _forbidden(members)
 
     if "docs/changelog.md" not in members:
         errors.append("sdist is missing docs/changelog.md")
@@ -124,7 +134,7 @@ def verify_sdist(sdist_path: Path, repo_root: Path) -> list[str]:
     print(f"sdist changelog: {'present' if 'docs/changelog.md' in members else 'missing'}")
     print(f"sdist subpackages: {len(expected_package_files) - len(missing_packages)}/{len(expected_package_files)} present")
     print(f"sdist assets: {len(expected_asset_files) - len(missing_assets)}/{len(expected_asset_files)} present")
-    print(f"sdist forbidden directories: {'present' if forbidden_members else 'absent'}")
+    print(f"sdist forbidden members: {'present' if forbidden_members else 'absent'}")
     return errors
 
 

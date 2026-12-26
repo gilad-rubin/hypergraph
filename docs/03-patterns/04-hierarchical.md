@@ -148,7 +148,7 @@ evaluation = Graph([
     conversation.as_node(),  # Cyclic graph as a single node
     score_responses,
     aggregate_metrics,
-], name="evaluation")
+], name="evaluation", entrypoint=["load_test_cases", "conversation"])
 
 # Run evaluation: the cyclic conversation runs inside the DAG.
 # Flat GraphNodes keep inputs in the parent flow, so both `query` and

@@ -11,8 +11,19 @@ This page covers the local Tier 1 host: `HostRuntime`, `serve()`, `RunHome`,
 `Host`, and `RunHomeClient`. For direct execution semantics see [Runners](runners.md);
 for process-local background handles see
 [Control Work After It Starts](../05-how-to/control-background-execution.md).
+For a short path through the whole flow, start with
+[Run Durable Work](../05-how-to/run-durable-work.md).
 `client.answer()` settles a durable pause **and re-admits the run** in one
 transaction — see [Answering a Pause](#answering-a-pause).
+{% endhint %}
+
+Install the SQLite driver with `pip install "hypergraph-py[checkpoint]"`.
+
+{% hint style="warning" %}
+**One SQLite Run Home file serves one machine.** Several processes on that
+machine may share it ([several workers](#several-workers-may-share-one-run-home));
+several servers may not, and neither may a network drive. A multi-server
+Postgres Run Home is on the [roadmap](../07-design/roadmap.md).
 {% endhint %}
 
 ## Owning a Host Process
@@ -233,7 +244,7 @@ byte, so nothing already submitted moves. Configuration that changes no
 structure and no active node set is *not* identity: `with_runner()` and
 `with_provider_limit()` are excluded, and so is `bind()` — a bound value
 pre-fills an input, and which values belong in a recipe fingerprint is
-tracked separately in #368.
+a separate question.
 
 ### Computing the pinned hash
 
@@ -752,7 +763,7 @@ through: `await client.answer(item.run_ref, pause_id=…, value=…)`.
 Printing one reads as a single line — the item, where it is, and its child
 run — so triaging a Batch in a REPL or notebook needs no destructuring:
 
-```python
+```text
 >>> view.items["protocol-17"]
 BatchItem: protocol-17 | waiting: paused | drop-2026-07:protocol-17
 ```
@@ -1167,13 +1178,14 @@ instead of translating `RunView` independently:
 from hypergraph import RunHomeReadModel, RunQuery
 
 read = RunHomeReadModel(client)
-rows = await read.list_runs(RunQuery(definition="ingest"))
 
 # A framework-agnostic route is now only serialization plus a domain join.
-return [
-    {**row.to_dict(), "title": titles[row.inputs["document_id"]]}
-    for row in rows
-]
+async def list_ingest_runs(titles: dict[str, str]) -> list[dict]:
+    rows = await read.list_runs(RunQuery(definition="ingest"))
+    return [
+        {**row.to_dict(), "title": titles[row.inputs["document_id"]]}
+        for row in rows
+    ]
 ```
 
 `client` is any `RunHomeClient`; a process that owns its Host passes
@@ -1343,8 +1355,7 @@ the document is being derived, so a Run Home write failure can fail a
 document that previously could not fail for that reason. Recipe runs still
 carry **generated**
 workflow ids rather than ids derived from the row being built; addressing
-them is the remaining half of
-[issue #386](https://github.com/gilad-rubin/hypergraph/issues/386).
+them is not supported yet.
 
 **Is this enough to replace a stage-timing recorder?** For cost, yes: per
 node, per Run, per item, `duration_ms`/`cached`/`error`, durable and readable

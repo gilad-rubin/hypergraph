@@ -417,7 +417,7 @@ class DaftRunner:
 - `cache` - Optional cache backend for node-level caching.
 
 **Raises:**
-- `ImportError` - If the `daft` dependency is not installed. Install with `pip install 'hypergraph-ai[daft]'`.
+- `ImportError` - If the `daft` dependency is not installed. Install with `pip install 'hypergraph-py[daft]'`.
 
 ### run()
 
@@ -1681,18 +1681,17 @@ import it from `hypergraph`.
 **Usage:**
 
 ```python
-# With error_handling="continue", check the status to handle failures
-result = runner.run(graph, values, error_handling="continue")
+def run_and_read(values: dict):
+    # With error_handling="continue", check the status to handle failures
+    result = runner.run(graph, values, error_handling="continue")
 
-match result.status:
-    case RunStatus.COMPLETED:
+    if result.status is RunStatus.COMPLETED:
         return result["output"]
-    case RunStatus.PAUSED:
-        print(result.pause.value)  # Value from InterruptNode
-    case RunStatus.FAILED:
+    if result.status is RunStatus.PAUSED:
+        return result.pause.value  # The question from InterruptNode
+    if result.status is RunStatus.FAILED:
         raise result.error  # Re-raise manually if needed
-    case RunStatus.STOPPED:
-        return result.values
+    return result.values  # RunStatus.STOPPED
 ```
 
 With the default `error_handling="raise"`, node failures raise before returning a `RunResult`, so a single run normally returns `COMPLETED`, `PAUSED`, or `STOPPED`. `PARTIAL` is a batch aggregate status exposed by `MapResult`.

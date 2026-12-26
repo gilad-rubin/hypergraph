@@ -1336,8 +1336,8 @@ When `map_over` is configured, output types are automatically wrapped in `list[]
 
 ```python
 @node(output_name="value")
-def produce() -> int:
-    return 42
+def produce(x: int) -> int:
+    return x * 2
 
 inner = Graph([produce], name="inner")
 

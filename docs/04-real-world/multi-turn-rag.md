@@ -141,6 +141,7 @@ conversation = Graph(
         should_continue,
     ],
     name="multi_turn_rag",
+    entrypoint="rag",
 )
 
 
@@ -213,10 +214,12 @@ Initial questions get fewer documents (broad context). Follow-ups get more (spec
 The `accumulate_history` node handles state updates:
 
 ```python
-return history + [
-    {"role": "user", "content": user_input},
-    {"role": "assistant", "content": response},
-]
+@node(output_name="history")
+def accumulate_history(history: list, user_input: str, response: str) -> list:
+    return history + [
+        {"role": "user", "content": user_input},
+        {"role": "assistant", "content": response},
+    ]
 ```
 
 No mutation. No side effects. Just pure data transformation.
@@ -314,8 +317,8 @@ def compress_history(history: list) -> list:
 
 ```python
 @node(output_name=("response", "citations"))
-async def generate_with_citations(retrieved_docs: list[str], ...) -> tuple[str, list]:
-    response = await llm.chat(...)
+async def generate_with_citations(retrieved_docs: list[str], user_input: str) -> tuple[str, list]:
+    response = await llm.chat(user_input, context=retrieved_docs)
 
     # Extract which docs were actually used
     citations = [doc for doc in retrieved_docs if doc[:50] in response]

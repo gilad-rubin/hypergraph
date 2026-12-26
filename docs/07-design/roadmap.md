@@ -33,6 +33,14 @@ Core features are working and stable. API may still change before 1.0.
 - Fork and retry with lineage tracking
 - Workflow-id based forking/retrying on `run()`
 
+### Durable Host
+- `HostRuntime`, `serve()` and `RunHome`: work is saved before it runs, and a worker executes it
+- `RunHomeClient` to follow, stop, answer, rerun and list runs from any process on the machine
+- Durable pauses: a stored question, answered later by any process, or on a schedule
+- Durable batches with failure tolerance and per-item results
+- Crash recovery, worker leases, and a cap on repeated recovery
+- One SQLite file, one machine
+
 ### Materialization (HyperTable)
 - `HyperTable` — persistent incremental tables backed by Hypergraph graphs
 - Graph-inferred schema (source columns, derived columns, grain boundaries)
@@ -41,8 +49,8 @@ Core features are working and stable. API may still change before 1.0.
 - Child tables via `map_over` grain boundaries with parent links
 - `on_error="store"` for partial-success tolerance with error rows
 - Child fingerprints for resumable inserts after crashes
-- `SyncResult.errors` for programmatic error inspection
-- `TableStore` protocol with `LanceDBStore` implementation
+- `errors()`, `waiting()` and `partial()` reads, and a receipt per write
+- `TableStore` protocol with `LanceDBStore` (vector search) and `SqliteTableStore` (one file, no search)
 - Both `SyncRunner` and `AsyncRunner` support
 
 ### Control Flow
@@ -53,7 +61,7 @@ Core features are working and stable. API may still change before 1.0.
 ### Human-in-the-Loop
 - `InterruptNode` to pause execution and wait for input
 - Resume with user-provided data
-- Auto-resolve with handler functions
+- Supply an answer up front to skip the question
 
 ### Caching
 - `@node(cache=True)` opt-in caching per node
@@ -89,6 +97,9 @@ Core features are working and stable. API may still change before 1.0.
 - `DaftRunner` support for columnar materialization
 - Lineage visualization (storage-aware view of the table DAG)
 
+### Durable Host Across Servers
+- A Postgres Run Home that several servers can share. Until it ships, one Run Home is one SQLite file on one machine.
+
 ## Future Considerations
 
 ### Distributed Execution
@@ -105,7 +116,7 @@ Things we're explicitly not building:
 
 - **Infrastructure orchestration** — Use Prefect, Airflow, or Temporal for job scheduling
 - **Model serving** — Use dedicated serving infrastructure
-- **Storage engine** — HyperTable delegates storage to pluggable `TableStore` backends (LanceDB, etc.). Hypergraph itself is not a database.
+- **Storage engine** — HyperTable delegates storage to pluggable `TableStore` backends (LanceDB, SQLite, or your own). Hypergraph itself is not a database.
 - **UI framework** — We're a library, not a platform
 
 ## Contributing
