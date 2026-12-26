@@ -308,7 +308,7 @@ class SyncRunnerTemplate(BaseRunner, ABC):
             )
             # Only fire override warning at the user-initiated outer run; nested
             # GraphNode delegations propagate the same value and would re-warn.
-            if _parent_span_id is None and _parent_run_id is None:
+            if _parent_span_id is None and _parent_run_id is None and _item_index is None:
                 warn_on_bind_overrides(graph, normalized_values)
 
             # Structural validation (doesn't depend on values)
@@ -903,6 +903,7 @@ class SyncRunnerTemplate(BaseRunner, ABC):
             validate_on_missing(on_missing)
             effective_selected = resolve_runtime_selected(select, graph)
             ctx = precompute_input_validation(graph, entrypoint=entrypoint, selected=effective_selected)
+            map_over_list = [map_over] if isinstance(map_over, str) else list(map_over)
             normalized_values = normalize_inputs(
                 values,
                 input_values,
@@ -912,6 +913,7 @@ class SyncRunnerTemplate(BaseRunner, ABC):
                 call_name="runner.map()",
                 graph=graph,
                 validation_ctx=ctx,
+                map_over=map_over_list,
             )
             # Same parity as run(): only fire override warning at the user-initiated
             # outer call; nested delegations would re-warn for the propagated value.
@@ -939,7 +941,6 @@ class SyncRunnerTemplate(BaseRunner, ABC):
             raise
 
         try:
-            map_over_list = [map_over] if isinstance(map_over, str) else list(map_over)
             input_variations = list(generate_map_inputs(normalized_values, map_over_list, map_mode, clone))
         except BaseException as error:
             if inspection_transport is not None:
@@ -1336,6 +1337,7 @@ class SyncRunnerTemplate(BaseRunner, ABC):
         validate_on_missing(on_missing)
         effective_selected = resolve_runtime_selected(select, graph)
         ctx = precompute_input_validation(graph, entrypoint=entrypoint, selected=effective_selected)
+        map_over_list = [map_over] if isinstance(map_over, str) else list(map_over)
         normalized_values = normalize_inputs(
             values,
             input_values,
@@ -1345,13 +1347,13 @@ class SyncRunnerTemplate(BaseRunner, ABC):
             call_name="runner.map_iter()",
             graph=graph,
             validation_ctx=ctx,
+            map_over=map_over_list,
         )
+        warn_on_bind_overrides(graph, normalized_values)
 
         validate_runner_compatibility(graph, self.capabilities)
         validate_node_types(graph, self.supported_node_types)
         validate_delegated_runners(graph, self.capabilities)
-
-        map_over_list = [map_over] if isinstance(map_over, str) else list(map_over)
 
         # Lazy: pull one input variation at a time so peak memory stays bounded
         # by a single item, not the whole batch.

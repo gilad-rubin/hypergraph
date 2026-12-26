@@ -190,6 +190,7 @@ class DaftRunner(BaseRunner):
             entrypoint=None,
             selected=effective_selected,
         )
+        map_over_list = [map_over] if isinstance(map_over, str) else list(map_over)
         normalized = normalize_inputs(
             values,
             input_values,
@@ -199,6 +200,7 @@ class DaftRunner(BaseRunner):
             call_name="runner.map()",
             graph=graph,
             validation_ctx=ctx,
+            map_over=map_over_list,
         )
         self._warn_ignored(graph=graph, event_processors=event_processors, show_progress=show_progress)
 
@@ -206,7 +208,6 @@ class DaftRunner(BaseRunner):
         _validate_no_runner_overrides(graph)
         validate_item_inputs(ctx, normalized)
 
-        map_over_list = [map_over] if isinstance(map_over, str) else list(map_over)
         input_variations = list(
             generate_map_inputs(normalized, map_over_list, map_mode, clone),
         )
@@ -365,12 +366,10 @@ class DaftRunner(BaseRunner):
             execute_plan,
         )
 
-        bound = dict(graph.inputs.bound) if graph.inputs.bound else {}
+        all_keys = sorted({k for v in input_variations for k in v})
+        bound = {name: value for name, value in graph.inputs.bound.items() if name not in all_keys}
 
         plan = build_execution_plan(graph, bound, self._cache, clone)
-
-        # Determine input columns (all keys not provided by bound values)
-        all_keys = sorted({k for v in input_variations for k in v})
         df = build_input_dataframe(input_variations, all_keys)
 
         result_df = execute_plan(df, plan)
