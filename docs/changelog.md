@@ -17,8 +17,25 @@ was recreated, so they are not links.
   bad value is refused at construction.
 
 - **Durable Host: `RunHomeReadModel.node_timings(run_ids=...)`**, and on `node_timings_sync`. It reports the cost of
-  exactly the Runs you name, applied before `limit` and combined with `definition` and `batch`. The read costs what the
-  named Runs cost, however many the Run Home holds.
+  only the Runs you name, combined with `definition` and `batch`. `limit` (200 by default) still caps how many of them
+  are returned, so raise it when you name more. The read costs what the named Runs cost, however many the Run Home holds.
+
+- **HyperTable: `rows(columns=[...])` reads only the columns you name**, on `HyperTable`, `ChildTable` and `Table`. The
+  projection reaches the LanceDB or SQLite scan, so vectors and other large columns you leave out are never fetched. On
+  a `HyperTable`, `limit=` now counts rows, not the older generations a write may have left behind.
+
+- **HyperTable: `LanceDBStore(path, storage_options=...)` opens `s3://`, `gs://` and `az://` addresses.** A table there
+  takes one serialized writer and any number of readers. `compare_and_set` raises `NotImplementedError`, and what needs
+  sidecar manifests (named indexes and Materialization Branches) is refused. LanceDB adds its own `__manifest` catalog
+  beside the tables on the first connection.
+
+- **HyperTable: `RecipeDrift.rows` names the drifted rows**: identities on the root table, `(parent, child)` pairs on a
+  child table.
+
+- **HyperTable: a column can be declared as a Pydantic model or a dataclass**, or a `list` of them, in a source or a node
+  output. `LanceDBStore` keeps it as a native Arrow struct and `SqliteTableStore` as JSON. Reads return plain data; a
+  node that declares the type receives the typed object. A field with `exclude=True`, a recursive model or an
+  unsupported field type raises `TypeError` naming the field's path, before the store is opened.
 
 - **The package on PyPI is `hypergraph-py`.** The import stays `hypergraph`. The earlier plan, the name
   `hypergraph-ai`, was never published. `[materialization]` now brings `pylance`, without which the first
@@ -27,17 +44,19 @@ was recreated, so they are not links.
   built wheel into a clean environment for each extra and use it there, and CI runs the Python examples in the docs.
 
 - **HyperTable: the helpers a store outside this package needs are public.** `RECIPE_COLUMN`,
-  `is_internal_column`, `python_type_to_arrow`, `normalize_value`, `dedup_child_rows` and `build_lance_filter`
-  (once the private `_build_lance_filter`; it needs the `materialization` extra) import from
-  `hypergraph.materialization`.
+  `is_internal_column`, `python_type_to_arrow`, `normalize_value`, `dedup_rows`, `dedup_child_rows` and
+  `build_lance_filter` (once the private `_build_lance_filter`; it needs the `materialization` extra) import from
+  `hypergraph.materialization`. Both dedup helpers read a missing or null write generation as 0.
 
-- **HyperTable: `rederive_row(id)`, a forced re-derive of one row.** Every
+- **HyperTable: `rederive_row(identity_value, **sources)`, a forced re-derive of one row.** Every
   other write reuses what is stored where the inputs match, and
   `rederive(column)` reaches one column across the whole table. `rederive_row`
   runs one row's whole graph again from its stored sources and answers, and
   every child row's graph too, reusing nothing stored; values set on its child
-  rows are kept. A cache inside a component still answers unless the caller
-  turns it off.
+  rows are kept. Source values passed by name, as in
+  `rederive_row("d-1", text="A corrected scan")`, replace the stored ones in the
+  same call. A cache inside a component still answers unless the caller turns it
+  off.
 
 - **HyperTable: `map_over(lineage=...)`, a new child row continues the row it
   shares its lineage with.** A new parent row (a new version of a document)
@@ -858,6 +877,8 @@ was recreated, so they are not links.
   and `client.rerun()` accepts it. (#496)
 
 ### Changed
+
+- **HyperTable: a column declared `X | None` takes `X`'s type on a new table.** It was stored as text before.
 
 - **Checkpointers: `SqliteCheckpointer.initialize()` creates and migrates the schema on a worker thread.** The first
   awaited use of a large or locked database no longer blocks the event loop. A cancelled `initialize()` waits for that
