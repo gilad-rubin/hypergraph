@@ -343,10 +343,13 @@ def initialize_state_with_checkpoint(
             state.routing_decisions[node.name] = _END if routed == "END" else routed
 
     type_map = _build_output_type_map(graph)
+    answer_names = _collect_interrupt_resume_keys(graph)
     for name in list(runtime_values):
         hint = type_map.get(name)
         if hint is not None:
             runtime_values[name] = _coerce_value(runtime_values[name], hint)
+        if name in answer_names:
+            state.pending_answers[name] = state.get_version(name) + 1
         state.update_value(name, runtime_values[name])
     state.resume_values = frozenset(runtime_values) if is_interrupt_resume_payload(graph, runtime_values) else frozenset()
 
@@ -416,6 +419,67 @@ def _collect_interrupt_resume_keys_from_nodes(
             nested_keys = _collect_interrupt_resume_keys_from_nodes(node.iter_active_inner_nodes())
             allowed_outputs.update(f"{prefix}{node.map_resume_key_from_original(key)}" for key in nested_keys)
     return allowed_outputs
+
+
+def graphnode_resume_values(node: GraphNode, state: GraphState) -> dict[str, Any]:
+    """The answers a GraphNode's child run resumes with, under the child graph's own names.
+
+    An answer this resume brought always reaches its question, on any pass of an
+    outer loop. Before the node's first completion, a value given up front for one
+    of its outputs does too; on a later pass that value is the last pass's output.
+    """
+    values: dict[str, Any] = {}
+    if node.name not in state.node_executions:
+        node_input_set = set(node.inputs)
+        prefix = f"{node.name}."
+        if not node.namespaced:
+            for key, value in state.values.items():
+                suffix = key.removeprefix(prefix)
+                if suffix != key and suffix not in node_input_set:
+                    values[node.resolve_original_output_name(suffix)] = value
+        for key, value in state.values.items():
+            if key in node.outputs and key not in node_input_set:
+                values[node.resolve_original_output_name(key)] = value
+    if state.pending_answers and node.map_config is None:
+        for key in _collect_interrupt_resume_keys_from_nodes(node.iter_active_inner_nodes()):
+            address = node.map_resume_key_from_original(key)
+            if address in state.pending_answers:
+                values[key] = state.values[address]
+    return values
+
+
+def interrupt_answers(node: HyperNode, state: GraphState) -> frozenset[str]:
+    """The outputs of ``node`` that an interrupt answered, in the node itself or in the graph it wraps.
+
+    A GraphNode's child run reports its own. A restored step kept no report, so
+    every output an interrupt inside can answer counts.
+    """
+    from hypergraph.nodes.graph_node import GraphNode
+
+    if isinstance(node, GraphNode):
+        if node.map_config is not None:
+            return frozenset()
+        if node.name in state.graphnode_answers:
+            return state.graphnode_answers[node.name]
+    return frozenset(_collect_interrupt_resume_keys_from_nodes((node,)))
+
+
+def discard_pending_answers(node: HyperNode, state: GraphState) -> None:
+    """Forget the resume answers a completed node had its chance to take, so its next question is asked."""
+    if state.pending_answers:
+        for name in _collect_interrupt_resume_keys_from_nodes((node,)):
+            state.pending_answers.pop(name, None)
+
+
+def answered_outputs(graph: Graph, state: GraphState) -> frozenset[str]:
+    """The graph's outputs whose current value is an interrupt's answer."""
+    answered: set[str] = set()
+    for node in graph.iter_nodes():
+        execution = state.node_executions.get(node.name)
+        if execution is None or execution.cached:
+            continue
+        answered.update(name for name in interrupt_answers(node, state) if execution.output_versions.get(name) == state.get_version(name))
+    return frozenset(answered)
 
 
 def graphnode_child_workflow_id(

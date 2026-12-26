@@ -384,7 +384,8 @@ graph = Graph(
 
 On a resumed iteration, the supplied `user_input` passes through the interrupt
 port. When the cycle reaches `ask_user` again after consuming that value, the
-handler runs and produces the next question.
+handler runs and produces the next question. Every answer moves the cycle on,
+including one equal to the answer before it.
 
 ## Nested graphs and renaming
 

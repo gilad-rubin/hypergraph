@@ -432,7 +432,7 @@ Best practices:
 
 ### A pass that changes nothing ends the loop
 
-A node runs again when a value it reads changed. If the gate routes back and the new pass returns a value equal to the last one, nothing downstream is woken, so nothing is left to run: the run completes, even though the gate asked for another pass and never returned `END`. The iteration limit is not involved.
+A node runs again when a value it reads changed. If the gate routes back and the new pass returns a value equal to the last one, nothing downstream is woken, so nothing is left to run: the run completes, even though the gate asked for another pass and never returned `END`. The iteration limit is not involved. An answer to an [interrupt](07-human-in-the-loop.md) is the exception: it always counts as new, even when it repeats the last one.
 
 That is right for a loop that settles on a fixed point. It is wrong for a refinement loop, where it means the model returned the same draft and the run finished with a score that was never good enough. Hypergraph cannot tell the two apart, so a loop that must not stall checks its own progress. Hand on the value the pass replaced, and let the gate compare the two:
 
