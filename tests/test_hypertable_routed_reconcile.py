@@ -466,11 +466,16 @@ def store(request, tmp_path):
 
 
 @pytest.fixture(params=[(tag, skip_tag), (skip_tag, tag)], ids=["tag-first", "tag-last"])
-def pages_table(request, store):
+def branches(request) -> tuple:
+    return request.param
+
+
+@pytest.fixture
+def pages_table(branches, store):
     """A document's pages, whose one ``tagged`` column either branch of the page graph may write."""
 
     def build(tag_value: str = "v1", runner=None):
-        per_page = Graph([has_text, *request.param, make_heading], name="per_page").bind(tag_value=tag_value)
+        per_page = Graph([has_text, *branches, make_heading], name="per_page").bind(tag_value=tag_value)
         pages = per_page.as_node(name="pages").map_over("pages", identity="page_id")
         return Graph([split_pages, digest, pages]).as_table(identity="doc_id", store=store, runner=runner or SyncRunner())
 
@@ -480,10 +485,10 @@ def pages_table(request, store):
 def _tagged_by(store, table) -> dict[str, tuple[str, str]]:
     """Each page's ``tagged`` value and the node whose stamp it carries."""
     table._ensure_analyzed()
-    child_spec = table._spec.children[0]
+    spec = table._spec.children[0] if table._spec.children else table._spec
     tagged = {}
-    for row in store.read_rows("page"):
-        stamps = {table._provenance_policy.node_provenance(producer, row, child_spec): producer.name for producer in (tag, skip_tag)}
+    for row in store.read_rows(spec.name):
+        stamps = {table._provenance_policy.node_provenance(producer, row, spec): producer.name for producer in (tag, skip_tag)}
         tagged[row["page_id"]] = (row["tagged"], stamps[row["_provenance_tagged"]])
     return tagged
 
@@ -573,3 +578,55 @@ def test_a_backfilled_column_two_branches_write_keeps_its_declared_type(store) -
     table.rederive("score", missing_only=True)
 
     assert {row["item_id"]: row["score"] for row in table.rows()} == {"up": 6, "down": 5}
+
+
+@pytest.fixture
+def page_rows(branches, store):
+    """A table whose own rows are the pages, with the nodes a test adds beside the two branches."""
+
+    def build(*nodes, runner=None, **options):
+        graph = Graph([has_text, *branches, *nodes]).bind(tag_value="v1")
+        return graph.as_table(identity="page_id", store=store, runner=runner or SyncRunner(), **options)
+
+    return build
+
+
+ROOT_PAGES = [{"page_id": "p0", "page_text": "alpha"}, {"page_id": "p1", "page_text": ""}]
+TAGGED_BY_THE_BRANCH_THAT_RAN = {"p0": ("v1:alpha", "tag"), "p1": ("no text", "skip_tag")}
+
+
+def test_a_root_column_two_branches_write_is_stamped_by_the_one_that_ran(store, page_rows) -> None:
+    table = page_rows()
+    table.insert(ROOT_PAGES)
+
+    assert _tagged_by(store, table) == TAGGED_BY_THE_BRANCH_THAT_RAN
+    assert {receipt.outcome for receipt in table.sync(ROOT_PAGES).receipts} == {WriteOutcome.SKIPPED}
+    assert PAGE_CALLS == {"tag": 1, "skip_tag": 1}
+
+
+async def test_a_waiting_row_and_its_answer_keep_the_stamp_of_the_branch_that_ran(store, page_rows) -> None:
+    @interrupt(answer_name="decision")
+    def review(tagged: str) -> ReviewQuestion:
+        return ReviewQuestion(prompt=f"Publish {tagged}?")
+
+    table = page_rows(review, runner=AsyncRunner())
+    for page in ROOT_PAGES:
+        assert (await table.insert(**page)).status is RowStatus.WAITING
+    assert _tagged_by(store, table) == TAGGED_BY_THE_BRANCH_THAT_RAN
+
+    for page in ROOT_PAGES:
+        assert (await table.update(page["page_id"], decision="yes")).status is RowStatus.COMPLETE
+    assert _tagged_by(store, table) == TAGGED_BY_THE_BRANCH_THAT_RAN
+    assert PAGE_CALLS == {"tag": 1, "skip_tag": 1}
+
+
+def test_a_partial_row_keeps_the_stamp_of_the_branch_that_ran(store, page_rows) -> None:
+    @node(output_name="word_count")
+    def count_words(tagged: str) -> int:
+        raise ValueError("no counter")
+
+    table = page_rows(count_words, on_error="store")
+    for page in ROOT_PAGES:
+        assert table.insert(**page).status is RowStatus.PARTIAL
+
+    assert _tagged_by(store, table) == TAGGED_BY_THE_BRANCH_THAT_RAN
