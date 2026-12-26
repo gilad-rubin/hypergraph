@@ -33,6 +33,7 @@ What this file falsifies:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Any
@@ -637,39 +638,43 @@ class TestADefinitionThatRefusesToStartIsADeadLetter:
 # === 9. The same refusal, met by a resume ===
 
 
-class _SimulatedProcessDeath(BaseException):
-    """A worker killed mid-node: nothing settles on the way out."""
-
-
-def _restartable(ledger: list[str], runner: Any, *, attempts: int = 3, dies: bool = False) -> Graph:
-    """`cheap` commits; `costly` then kills the worker, or finishes."""
+def _restartable(ledger: list[str], runner: Any, *, attempts: int = 3, waiting: list[int] | None = None) -> Graph:
+    """`cheap` commits; `costly` then finishes, or never does once it is in `waiting`."""
 
     @node(output_name="cheap", retry=RetryPolicy(max_attempts=attempts, retry_on=(TimeoutError,)))
     def cheap(x: int) -> int:
         ledger.append("cheap")
         return x + 1
 
-    @node(output_name="costly")
-    def costly(cheap: int) -> int:
-        if dies:
-            raise _SimulatedProcessDeath
+    def finishes(cheap: int) -> int:
         ledger.append("costly")
         return cheap * 10
 
+    async def never_finishes(cheap: int) -> int:
+        waiting.append(cheap)
+        await asyncio.Event().wait()
+        return cheap
+
+    costly = node(output_name="costly")(finishes if waiting is None else never_finishes).with_name("costly")
     return Graph([cheap, costly], name="restartable").with_runner(runner)
 
 
-async def _interrupted(home, graph: Graph, *workflow_ids: str) -> None:
-    """Leave runs with one committed step that no worker holds any more."""
+async def _interrupt_all(host, waiting: list[int], count: int) -> None:
+    """Stop a worker under `count` runs: each keeps its committed step and nobody holds it."""
+
+    async def all_waiting():
+        return len(waiting) == count
+
+    async with worker(host, "w-stops", drain_timeout=0.05):
+        await until(all_waiting)
+
+
+async def _interrupted(home, ledger: list[str], workflow_id: str) -> None:
+    waiting: list[int] = []
+    graph = _restartable(ledger, AsyncRunner(), waiting=waiting)
     host = serve(graph, home=home, deployment_version="v1")
-    for workflow_id in workflow_ids:
-        await host.submit(graph, {"x": 1}, workflow_id=workflow_id)
-
-    async def all_died():
-        return len(host.worker_errors) == len(workflow_ids)
-
-    async with worker(host, "w-dies"):
-        await until(all_died)
+    await host.submit(graph, {"x": 1}, workflow_id=workflow_id)
+    await _interrupt_all(host, waiting, 1)
 
 
 def _refusing_resume(error: BaseException) -> AsyncRunner:
@@ -691,7 +696,7 @@ class TestARefusedResumeEndsTheRun:
     @pytest.mark.parametrize("runner", [AsyncRunner, SyncRunner], ids=["async", "sync"])
     async def test_a_changed_retry_policy_fails_the_run_and_a_rerun_revives_it(self, home, runner):
         ledger: list[str] = []
-        await _interrupted(home, _restartable(ledger, runner(), dies=True), "wf-policy")
+        await _interrupted(home, ledger, "wf-policy")
         ref = RunRef(home=home.uri, run_id="wf-policy")
         host = serve(_restartable(ledger, runner(), attempts=5), home=home, deployment_version="v1")
 
@@ -724,7 +729,7 @@ class TestARefusedResumeEndsTheRun:
     )
     async def test_every_refusal_a_retry_would_repeat_ends_the_run(self, home, error):
         ledger: list[str] = []
-        await _interrupted(home, _restartable(ledger, AsyncRunner(), dies=True), "wf-refused")
+        await _interrupted(home, ledger, "wf-refused")
         host = serve(_restartable(ledger, _refusing_resume(error)), home=home, deployment_version="v1")
 
         async with worker(host, "w-next"):
@@ -735,7 +740,7 @@ class TestARefusedResumeEndsTheRun:
 
     async def test_the_refused_run_gives_its_admission_slot_back(self, home):
         ledger: list[str] = []
-        await _interrupted(home, _restartable(ledger, AsyncRunner(), dies=True), "wf-stuck")
+        await _interrupted(home, ledger, "wf-stuck")
         home.max_active_runs = 1
         graph = _restartable(ledger, AsyncRunner(), attempts=5)
         host = serve(graph, home=home, deployment_version="v1")
@@ -748,15 +753,11 @@ class TestARefusedResumeEndsTheRun:
 
     async def test_a_refused_batch_child_settles_its_batch(self, home):
         ledger: list[str] = []
-        dying = _restartable(ledger, AsyncRunner(), dies=True)
-        first = serve(dying, home=home, deployment_version="v1")
-        receipt = await first.submit_batch(dying, {"x": [1, 2]}, map_over="x", identity="x", workflow_id="drop-resumed")
-
-        async def both_died():
-            return len(first.worker_errors) == 2
-
-        async with worker(first, "w-dies"):
-            await until(both_died)
+        waiting: list[int] = []
+        graph = _restartable(ledger, AsyncRunner(), waiting=waiting)
+        first = serve(graph, home=home, deployment_version="v1")
+        receipt = await first.submit_batch(graph, {"x": [1, 2]}, map_over="x", identity="x", workflow_id="drop-resumed")
+        await _interrupt_all(first, waiting, 2)
 
         host = serve(_restartable(ledger, AsyncRunner(), attempts=5), home=home, deployment_version="v1")
 
@@ -789,13 +790,12 @@ class TestARefusedResumeEndsTheRun:
     async def test_a_blip_on_a_resume_stays_claimed_and_is_logged(self, home, caplog):
         """The control: nothing proves a busy store will be busy next time."""
         ledger: list[str] = []
-        await _interrupted(home, _restartable(ledger, AsyncRunner(), dies=True), "wf-blip")
+        await _interrupted(home, ledger, "wf-blip")
         host = serve(_restartable(ledger, _refusing_resume(OSError("database is locked"))), home=home, deployment_version="v1")
 
         async def raised():
             return host.worker_errors or None
 
-        caplog.clear()
         async with worker(host, "w-blip"):
             await until(raised)
             assert (await home._get_submission("wf-blip"))["state"] == "claimed"
@@ -819,7 +819,7 @@ class TestARefusedResumeEndsTheRun:
                 raise ValueError("raised once the attempt had started")
 
         ledger: list[str] = []
-        await _interrupted(home, _restartable(ledger, AsyncRunner(), dies=True), "wf-started")
+        await _interrupted(home, ledger, "wf-started")
         host = serve(_restartable(ledger, _RaisesAfterStarting()), home=home, deployment_version="v1")
 
         async def raised():

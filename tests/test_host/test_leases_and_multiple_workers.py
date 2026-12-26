@@ -720,11 +720,14 @@ class TestTwoLiveWorkersGivenOneName:
     @pytest.mark.parametrize("uri", ["file", "memory"])
     async def test_a_worker_alone_under_its_name_uses_it_again_and_again(self, tmp_path, uri):
         """The control: a stop and a start is a restart, not a second worker."""
+        gate = asyncio.Event()
+        gate.set()
+        graph = self._gated("plain", [], gate)
         opened = RunHome.open(_home_uri(tmp_path) if uri == "file" else ":memory:")
         try:
-            host = serve(_sync_graph("plain"), home=opened, deployment_version="v1")
+            host = serve(graph, home=opened, deployment_version="v1")
             for n in range(2):
-                receipt = await host.submit(_sync_graph("plain"), {"x": n}, workflow_id=f"wf-{n}")
+                receipt = await host.submit(graph, {"x": n}, workflow_id=f"wf-{n}")
                 async with _worker(host, "only-one"):
                     await _wait_for(lambda ref=receipt.run_ref: _settled(host.client, ref))
                 assert opened._get_submission_sync(f"wf-{n}")["claimed_by"] == "only-one"
