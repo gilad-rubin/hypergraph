@@ -33,6 +33,12 @@ Parameters:
 - `name: str | None` — physical root table name. The default derives from the
   identity.
 
+A bound component tells the table its settings through `_config()`, or through
+a `cache_key()` that takes no arguments; `_config()` is used when it has both.
+Those settings are part of every fingerprint, so changing them re-derives what
+the component feeds. `as_table()` and `attach()` warn with the name of each
+bound component that has neither: its changes cannot be seen.
+
 Graphs containing interrupts require `AsyncRunner`. Using the default runner
 fails on first derivation with `IncompatibleRunnerError` and names the fix.
 
@@ -41,6 +47,34 @@ artifact, `table_name` exposes the physical root name, and `store` exposes the
 analyzed `TableStore` boundary for application-owned catalog or maintenance
 operations. Accessing `store` opens the table schema first; callers do not need
 to invoke private analysis methods.
+
+## Declared models and dataclasses
+
+A source, a node output, an answer or a mapped-item field declared as a
+Pydantic model or a dataclass, or as a `list` of them, is stored field by
+field: a struct column on `LanceDBStore`, JSON text on `SqliteTableStore`. Each
+may be `| None`.
+
+- **What a field can be:** `str`, `int`, `float`, `bool`, another model or
+  dataclass, a `list` of any of these, and any of them `| None`. Any other
+  type, a model that contains itself, a `RootModel` and a model with
+  `extra="allow"` raise `TypeError` on the table's first use, before the store
+  is opened. The message names the field by its path, such as
+  `Outline.sections[].created`.
+- **What is stored:** the declared fields and their values. An alias, a custom
+  serializer, `exclude=True` and a computed field change nothing.
+- **What reads return:** plain dicts and lists.
+- **What a node receives:** the model or dataclass its parameter declares, also
+  when the value comes from a stored row. A parameter with no such annotation
+  receives the plain data. A stored value the model no longer accepts raises
+  `ValueError`, or is stored as the row's error under `on_error="store"`.
+- **When a field changes:** the nodes that read the model run again. A model, an
+  equal dict and the stored value count as the same value.
+
+A LanceDB column keeps the fields the model had when the column was created.
+After you add a field, a write that holds it raises `ValueError` instead of
+dropping it: return the new field from a column of its own, or build the table
+under another `name=`.
 
 ## Materialization Branches
 
@@ -295,7 +329,10 @@ Derive a list without deleting identities not present in that list.
 - source changes re-derive affected downstream columns;
 - answer changes answer an interrupt and continue downstream;
 - metadata-only changes persist without derivation and report `UPDATED`
-  (the row is rewritten, so the receipt does not claim a skip).
+  (the row is rewritten, so the receipt does not claim a skip);
+- a column a node computes is refused with `ValueError`, and nothing is
+  written. To correct one, keep the correction in a source column and
+  [let one node choose](getting-started.md#let-a-person-override-a-derived-value).
 
 If a source upstream of an old answer changes, the answer's provenance no
 longer matches. The row becomes `WAITING` with a fresh question and fresh
@@ -357,22 +394,39 @@ Delete one root row and its child rows.
 ### `set(where, **fields) -> int`
 
 Bulk-update metadata. Content-key fields are rejected because changing them
-without derivation would make the row untruthful.
+without derivation would make the row untruthful. A column a node computes is
+rejected too, because the next derivation would overwrite the value.
+`ChildTable.set()` rejects both as well.
 
 ### `rederive(column, *, missing_only=False) -> TableReceipt`
 
 Derive one column across every row, or only rows whose value is missing.
 
-### `rederive_row(id) -> RowReceipt`
+### `rederive_row(identity_value, **sources) -> RowReceipt`
 
 Run one row's whole derivation again, its child rows' too, from its stored
 sources and answers. Nothing stored is reused: no step is skipped because its
 inputs match, and no child row reconciles against its own row or a lineage
 row. Use it when a step's answer should be asked again with no input change (a
-model answered badly). The row's other columns, and what `ChildTable.set()`
-wrote on its child rows, are kept. A cache inside a component still answers;
-turn it off (or refresh it) around the call to ask the model again. Reports
-`UPDATED`; a row that is not stored raises `KeyError`.
+model answered badly), or, with `sources`, to replace some of the row's sources
+and derive everything from the new values:
+
+```python
+documents.rederive_row("d-1")
+documents.rederive_row("d-1", text="A corrected scan")
+```
+
+`sources` names source columns only; an answer, metadata, a computed column or
+the identity raises `ValueError`. A source you leave out keeps its stored value,
+`None` included, and one you pass as `None` becomes `None`. The row's other
+columns, and what `ChildTable.set()` wrote on its child rows, are kept. A cache
+inside a component still answers; turn it off (or refresh it) around the call to
+ask the model again. Reports `UPDATED`; a row that is not stored raises
+`KeyError`.
+
+The root row is written once, after everything is derived. With the default
+`on_error="raise"`, a step that fails leaves the root row as it was. Child rows
+are written before it, so the ones already derived stay when a later step fails.
 
 ## Reads
 
@@ -380,11 +434,22 @@ turn it off (or refresh it) around the call to ask the model again. Reports
 
 Return one newest public row. Public reads never expose internal columns.
 
-### `rows(where=None, *, limit=None) -> list[dict]`
+### `rows(where=None, *, limit=None, columns=None) -> list[dict]`
 
 Read public rows. `where` may be a mapping for equality predicates or a list
 of `(column, operator, value)` tuples. Operators are `eq`, `ne`, `lt`, `lte`,
-`gt`, `gte`, and `in`.
+`gt`, `gte`, and `in`. `limit` counts rows, not the older generations a write
+may have left behind.
+
+`columns` names the public columns to read. The others are neither returned nor
+fetched, on a store that [can project](implementing-a-store.md#schema-evolution).
+
+- `None` returns every column, and `[]` returns one empty dict per row.
+- The identity is returned only when it is named.
+- `where` may use a column that `columns` leaves out.
+- A name the table does not have raises `KeyError` on the shipped stores.
+- A bare string raises `TypeError`, and an internal column such as `_status`
+  raises `ValueError`.
 
 ### `waiting() -> tuple[WaitingRow, ...]`
 
@@ -488,7 +553,7 @@ Address a named mapped grain. The handle supports:
 
 ```python
 child.get(parent_id, child_id)
-child.rows(where=None, parent=None, limit=None)
+child.rows(where=None, parent=None, limit=None, columns=None)
 child.waiting()
 child.errors()
 child.set(where, **fields)
@@ -497,7 +562,7 @@ child.count()
 ```
 
 Child rows expose the parent's public identity name rather than the physical
-link column. A value `set()` wrote on a child row (any column that is not one
+link column, and `columns` names it the same way. A value `set()` wrote on a child row (any column that is not one
 of the child graph's sources or outputs) stays on it when the row re-derives
 from a changed item, as `update()` keeps a root row's metadata; a column the
 row holds no value for takes the item's. A `where` predicate may reference parent columns; the handle
@@ -575,8 +640,6 @@ identity.
 
 ## Diagnostics and retrieval
 
-These existing typed surfaces are unchanged:
-
 ```python
 table.status()                       # TableStatus
 table.recipe_drift()                 # RecipeDrift
@@ -589,6 +652,35 @@ table.list_indexes()
 table.drop_index(name)
 table.search(...)
 table.visualize()
+```
+
+### `recipe_drift() -> RecipeDrift`
+
+Count the rows derived under another recipe than today's, without reading their
+content. `children` holds one report per child table.
+
+```python
+@dataclass(frozen=True)
+class RecipeDrift:
+    table: str
+    total: int
+    current: int
+    drifted: int
+    unknown: int
+    children: tuple[RecipeDrift, ...] = ()
+    rows: tuple[str | tuple[str, str], ...] = ()
+
+    @property
+    def stale_total(self) -> int: ...
+```
+
+`rows` names the drifted rows: identities on the root table, and
+`(parent identity, child identity)` pairs on a child table. A row with no
+recorded recipe counts as `unknown` and is not named. To refresh what drifted:
+
+```python
+for document_id in documents.recipe_drift().rows:
+    documents.rederive_row(document_id)
 ```
 
 ## Serving a table pause
@@ -649,6 +741,7 @@ async def answer(upload_id: str, answer_key: str, value: str):
 `Table(identity=..., store=...)` is the non-deriving companion.
 Use `append()` to store rows, plus `update()`, `delete()`, `get()`, `rows()`,
 and `count()`. It returns the same receipt vocabulary but never runs a graph.
+`rows()` takes `where`, `limit` and `columns`, as on a `HyperTable`.
 
 ```python
 from hypergraph.materialization import SqliteTableStore, Table
@@ -665,4 +758,5 @@ store.close()
 `compare_and_set(id, expected=..., **changes)` applies `changes` only when the
 stored row still holds every `expected` value, and returns whether it did. The
 store makes the comparison and the write one step, across threads and
-processes.
+processes. A `LanceDBStore` on an object store cannot, and raises
+`NotImplementedError`.
