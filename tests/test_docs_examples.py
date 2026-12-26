@@ -14,6 +14,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = ROOT / "scripts" / "verify_docs.py"
+ENVIRONMENT = dict(os.environ)
 
 _spec = importlib.util.spec_from_file_location("verify_docs", RUNNER)
 verify_docs = importlib.util.module_from_spec(_spec)
@@ -23,7 +24,7 @@ _spec.loader.exec_module(verify_docs)
 
 def _run(page: str) -> subprocess.CompletedProcess[str]:
     command = [sys.executable, str(RUNNER), page]
-    return subprocess.run(command, cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
+    return subprocess.run(command, cwd=ROOT, env=ENVIRONMENT, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=180)
 
 
 @pytest.fixture(scope="module")
