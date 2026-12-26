@@ -442,9 +442,9 @@ was recreated, so they are not links.
 - **HyperTable: two branches of a child graph can write one column.** A child graph whose gate picks between two nodes with
   the same `output_name` failed its first insert with a duplicate column. It now stores one column, as the root table does.
 
-- **HyperTable: a column several branches write keeps the stamp of the branch that ran.** An update to an unrelated input
-  used to put the other branch's provenance on it. A column added by `rederive(column, missing_only=True)` also takes the
-  type its branches declare; it was always text.
+- **HyperTable: a column several branches write keeps the stamp of the branch that ran.** An insert recorded the first
+  branch's provenance even when another one ran, and an update to an unrelated input could switch it. A column added by
+  `rederive(column, missing_only=True)` also takes the type its branches declare; it was always text.
 
 - **HyperTable: a child table reads a renamed input by its new name.** With `rename_inputs(m="pm")` on the mapped node, the
   child ignored a bound `pm`: it ran with another node's `m`, or failed with `MissingInputError`. It now runs with `pm`,

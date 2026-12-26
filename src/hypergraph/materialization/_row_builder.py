@@ -11,7 +11,7 @@ answered.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Any
 
 from hypergraph.materialization._commit import TableCommitter, dedup_child_rows
@@ -165,6 +165,7 @@ class RowBuilder:
         status: RowStatus,
         *,
         provenances: Mapping[str, str] | None = None,
+        executed: Collection[str] = (),
         error: str | None = None,
         pause: PauseInfo | None = None,
         pause_provenance: str | None = None,
@@ -192,9 +193,7 @@ class RowBuilder:
             stamps: Mapping[str, str | None]
             if provenances is None:
                 values = {**{key: value for key, value in item.items() if key != self._identity}, **outputs}
-                computed: dict[str, str | None] = {
-                    column.name: self._provenance.node_provenance(self._provenance.column_producers(column)[0], values) for column in derived_columns
-                }
+                computed = self.derived_provenances(self._spec, values, executed)
                 for child_spec in self._spec.children:
                     boundary = self._provenance.boundary_node(child_spec)
                     if boundary is None or child_spec.map_input is None:
@@ -293,7 +292,7 @@ class RowBuilder:
         self,
         values: Mapping[str, Any],
         pause: PauseInfo | None = None,
-        executed: set[str] | None = None,
+        executed: Collection[str] | None = None,
         spec: TableSpec | None = None,
     ) -> dict[str, str]:
         provenances: dict[str, str] = {}
@@ -308,12 +307,16 @@ class RowBuilder:
                     provenances[column.name] = provenance
         return provenances
 
-    def child_provenances(self, child_spec: TableSpec, values: dict[str, Any], executed: set[str]) -> dict[str, str | None]:
+    def run_provenances(self, values: Mapping[str, Any], executed: Collection[str], pause: PauseInfo | None = None) -> dict[str, str]:
+        """The stamps of the values a run left; a column several branches produce takes the one of the branch that ran."""
+        return {**self.provenances_for_values(values, pause), **self.provenances_for_values(values, pause, executed)}
+
+    def derived_provenances(self, spec: TableSpec, values: Mapping[str, Any], executed: Collection[str]) -> dict[str, str | None]:
         """Every derived column's stamp; a column several branches produce takes the one of the branch that ran."""
         provenances: dict[str, str | None] = {}
-        for node in self._provenance.nodes_in_dependency_order(child_spec):
-            provenance = self._provenance.node_provenance(node, values, child_spec)
-            for column in self._provenance.node_columns(node, child_spec):
+        for node in self._provenance.nodes_in_dependency_order(spec):
+            provenance = self._provenance.node_provenance(node, values, spec)
+            for column in self._provenance.node_columns(node, spec):
                 if column.name not in provenances or node.name in executed:
                     provenances[column.name] = provenance
         return provenances

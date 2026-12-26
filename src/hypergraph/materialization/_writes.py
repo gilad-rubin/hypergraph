@@ -151,6 +151,7 @@ class _Degradation:
     values: dict[str, Any]
     failures: dict[str, str]
     error: BaseException | None
+    executed: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -583,7 +584,7 @@ class WritePlanner:
                 status=RowStatus.COMPLETE,
                 error=None,
                 outputs=child_outputs,
-                provenances=self._rows.child_provenances(child_spec, {**child_item, **child_outputs}, self._executed_nodes(result)),
+                provenances=self._rows.derived_provenances(child_spec, {**child_item, **child_outputs}, self._executed_nodes(result)),
                 annotations=self._child_annotations(existing, child_spec),
             )
         self._commit.write_derived_child(child_spec.name, row, errored=False)
@@ -742,8 +743,8 @@ class WritePlanner:
         """Whether a node failure should keep the columns that succeeded."""
         return self._on_error == "store"
 
-    @staticmethod
-    def _run_degradation(result: Any) -> _Degradation | None:
+    @classmethod
+    def _run_degradation(cls, result: Any) -> _Degradation | None:
         """Read a degradable run's outcome; ``None`` when it did not fail."""
         if getattr(result, "status", None) is not RunStatus.FAILED:
             return None
@@ -756,6 +757,7 @@ class WritePlanner:
             values=_run_values(result),
             failures=failures,
             error=first if first is not None else getattr(result, "error", None),
+            executed=frozenset(cls._executed_nodes(result)),
         )
 
     @staticmethod
@@ -872,7 +874,7 @@ class WritePlanner:
             failure = degradation.error if degradation.error is not None else RuntimeError(error)
             self._error_parent(item, source_inputs, write_gen, failure, existing)
             return RowReceipt(str(item[self._identity]), outcome, RowStatus.ERROR, error=error)
-        stamps = dict(provenances) if provenances is not None else self._rows.provenances_for_values({**item, **outputs})
+        stamps = dict(provenances) if provenances is not None else self._rows.run_provenances({**item, **outputs}, degradation.executed)
         if kept is not None:
             for name in outputs:
                 if name not in stamps and kept.get(f"_provenance_{name}") is not None:
@@ -948,7 +950,13 @@ class WritePlanner:
         }
         outputs.update(_run_values(result))
         pause = _run_pause(result)
-        provenances = self._rows.provenances_for_values({**item, **outputs}, pause)
+        executed = self._executed_nodes(result)
+        provenances = self._rows.run_provenances({**item, **outputs}, executed, pause)
+        for column in self._provenance.derived_columns():
+            producers = self._provenance.column_producers(column)
+            recorded = existing.get(f"{PROVENANCE_PREFIX}{column.name}")
+            if len(producers) > 1 and recorded is not None and executed.isdisjoint(producer.name for producer in producers):
+                provenances[column.name] = recorded
         if pause is not None:
             return self._write_waiting_parent(
                 item,
@@ -1154,9 +1162,10 @@ class WritePlanner:
             return self._degraded_parent(item, source_inputs, write_gen, existing, outcome, degradation)
 
         outputs = _run_values(result)
+        executed = self._executed_nodes(result)
         pause = _run_pause(result)
         if pause is not None:
-            provenances = self._rows.provenances_for_values({**item, **outputs}, pause)
+            provenances = self._rows.run_provenances({**item, **outputs}, executed, pause)
             return self._write_waiting_parent(
                 item,
                 source_inputs,
@@ -1176,7 +1185,7 @@ class WritePlanner:
             # stale or legacy stamp, or a set of distinct child identities that
             # changed). Leaving it would send every later sync() back through
             # the graph.
-            row = self._rows.parent_row(item, source_inputs, outputs, write_gen, RowStatus.COMPLETE)
+            row = self._rows.parent_row(item, source_inputs, outputs, write_gen, RowStatus.COMPLETE, executed=executed)
             stamps = {key.removeprefix(PROVENANCE_PREFIX): value for key, value in row.items() if key.startswith(PROVENANCE_PREFIX)}
             rebuilt = False
             if existing is not None and self._parent_stamps_stale(existing, stamps):
@@ -1188,7 +1197,7 @@ class WritePlanner:
             return self._unchanged_parent_receipt(identity_value, before, rebuilt=rebuilt)
 
         self._rows.evolve_for_metadata(item)
-        row = self._rows.parent_row(item, source_inputs, outputs, write_gen, RowStatus.COMPLETE)
+        row = self._rows.parent_row(item, source_inputs, outputs, write_gen, RowStatus.COMPLETE, executed=executed)
         self._commit.write_rows(self._spec.name, [row])
         if existing is not None:
             self._commit.cleanup_parent(identity_value, write_gen)
