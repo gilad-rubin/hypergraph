@@ -434,6 +434,22 @@ was recreated, so they are not links.
 
 ### Fixed
 
+- **HyperTable: a `Literal` is stored as the type its values share.** A model or dataclass field declared `Literal["a", "b"]`
+  raised `TypeError`, and a column declared `Literal[1, 2]` was created as text and refused its own values. `str`, `int`,
+  `float` and `bool` values are now stored as their type, also inside `list`, `Annotated` and `| None`, and members of a
+  string enum as their text. This holds for new columns: one that already exists keeps the type it was created with. A
+  `list[int]` or `list[bool]` column, which `LanceDBStore` tried to turn into a vector and refused, now stores its values.
+
+- **HyperTable and Table: filtered reads answer from each row's newest generation.** A process that died between writing
+  a row and deleting its previous generation left both, and `rows(where=...)`, `waiting()`, `errors()`, `partial()`,
+  `set()`, the child-table reads, `set()` and `delete()`, and `search()` could answer from, or write back, the older one.
+  `Table.rows()` and `Table.count()` returned both. `limit` counts current rows only. A filtered call looks the keys it
+  matched up again, at most 1,000 at a time. On a child table that lookup names the matched parents and the matched child
+  identities, so it also fetches the other rows that pair one of those parents with one of those identities.
+
+- **HyperTable and Table: a write replaces a row that has no write generation.** Rows with a null `_write_gen` survived
+  every cleanup on both shipped stores, and a LanceDB table holding only such rows refused every write.
+
 - **Every completed step of a loop is saved, also when it read the same inputs as before.** A question with no inputs, or a
   step a gate runs again without a new input, was saved only the first time. After a resume the run then asked that
   question again and lost its answer, or went on from an old value. Such a step beside one that failed or paused was
@@ -927,6 +943,14 @@ was recreated, so they are not links.
   before.
 
 - **HyperTable: a column declared `X | None` takes `X`'s type on a new table.** It was stored as text before.
+
+- **Breaking: a HyperTable column declared as a `Literal` of several types is refused.** `Literal["a", 1]`, and a `Literal`
+  of members of a plain `Enum` or an `IntEnum`, was created as text and failed only when a value that is not text was
+  written. The table now raises `TypeError` on its first use, before the store is opened, also for an existing table. Give
+  the values one type, or declare the column `str` and return text.
+
+- **HyperTable: `ChildTable.delete()` and a branch receipt's `deleted` count rows.** A row that an interrupted write had
+  left in two generations was counted twice.
 
 - **Checkpointers: `SqliteCheckpointer.initialize()` creates and migrates the schema on a worker thread.** The first
   awaited use of a large or locked database no longer blocks the event loop. A cancelled `initialize()` waits for that

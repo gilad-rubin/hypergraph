@@ -19,6 +19,7 @@ from hypergraph.materialization._commit import (
 from hypergraph.materialization._commit import (
     dedup_rows as _dedup_rows,
 )
+from hypergraph.materialization._commit import read_newest_rows
 from hypergraph.materialization._fingerprint import compute_node_definition_hash, warn_on_unreported_settings
 from hypergraph.materialization._hypertable_viz import render_hypertable
 from hypergraph.materialization._indexes import IndexPolicy
@@ -176,23 +177,16 @@ class ChildTable:
         if parent is not None:
             child_predicates.append((PARENT_LINK_COLUMN, "eq", parent))
         if parent_predicates:
-            parents = _dedup_rows(
-                self._parent._store._read_projected(self._parent._spec.name, parent_predicates, columns=[self._parent._identity, "_write_gen"]),
-                self._parent._identity,
-            )
+            parents = self._parent._newest_rows(parent_predicates, columns=[self._parent._identity])
             parent_ids = [row[self._parent._identity] for row in parents]
             if not parent_ids:
                 return []
             child_predicates.append((PARENT_LINK_COLUMN, "in", parent_ids))
-        rows = self._parent._store._read_projected(self._spec.name, child_predicates or None, columns=columns)
-        rows = _dedup_child_rows(rows, self._spec.identity)
-        return rows[:limit] if limit is not None else rows
+        key = (PARENT_LINK_COLUMN, self._spec.identity)
+        return read_newest_rows(self._parent._store, self._spec.name, key, child_predicates, limit=limit, columns=columns)
 
     def get(self, parent_id: str, child_id: str) -> dict[str, Any] | None:
-        rows = self._matching_rows(
-            [(PARENT_LINK_COLUMN, "eq", parent_id), (self._spec.identity, "eq", child_id)],
-            limit=1,
-        )
+        rows = self._matching_rows([(PARENT_LINK_COLUMN, "eq", parent_id), (self._spec.identity, "eq", child_id)])
         return self._public_row(rows[0]) if rows else None
 
     def rows(
@@ -273,13 +267,14 @@ class ChildTable:
         rows = self._matching_rows(where)
         deleted = 0
         for row in rows:
-            deleted += self._parent._store.delete_rows(
+            generations = self._parent._store.delete_rows(
                 self._spec.name,
                 [
                     (self._spec.identity, "eq", row[self._spec.identity]),
                     (PARENT_LINK_COLUMN, "eq", row[PARENT_LINK_COLUMN]),
                 ],
             )
+            deleted += generations > 0
         return deleted
 
     def count(self) -> int:
@@ -859,30 +854,17 @@ class HyperTable:
         """Return public rows matching a store predicate; ``columns`` reads and returns only those columns."""
         check_public_columns(columns)
         self._ensure_analyzed()
-        physical = None if columns is None else list(dict.fromkeys([self._identity, "_write_gen", *columns]))
-        predicate = _where_predicate(where)
-        if limit is not None:
-            predicate.append((self._identity, "in", self._first_identities(predicate, limit)))
-        rows = _dedup_rows(self._store._read_projected(self._spec.name, predicate, columns=physical), self._identity)
+        rows = self._newest_rows(_where_predicate(where), limit=limit, columns=columns)
         return self._store._project_rows([_public_row(row, self._spec) for row in rows], columns)
 
-    def _first_identities(self, predicate: Any, limit: int) -> list[Any]:
-        """The first ``limit`` identities in scan order: a row's older generations never take another row's place."""
-        window = limit
-        while True:
-            page = self._store._read_projected(self._spec.name, predicate, limit=window, columns=[self._identity])
-            identities = list(dict.fromkeys(row[self._identity] for row in page))
-            if len(identities) >= limit or len(page) < window:
-                return identities[:limit]
-            window *= 2
+    def _newest_rows(self, where: list[tuple[str, str, Any]], *, limit: int | None = None, columns: list[str] | None = None) -> list[dict[str, Any]]:
+        """The stored root rows whose newest generation matches ``where``."""
+        return read_newest_rows(self._store, self._spec.name, (self._identity,), where, limit=limit, columns=columns)
 
     def waiting(self) -> tuple[WaitingRow, ...]:
         """Return the typed inbox of rows blocked on a human answer."""
         self._ensure_analyzed()
-        rows = _dedup_rows(
-            self._store.read_rows(self._spec.name, [("_status", "eq", RowStatus.WAITING.stored_value)]),
-            self._identity,
-        )
+        rows = self._newest_rows([("_status", "eq", RowStatus.WAITING.stored_value)])
         waiting: list[WaitingRow] = []
         for row in rows:
             pause, provenance = deserialize_question(row[QUESTION_COLUMN])
@@ -892,10 +874,7 @@ class HyperTable:
     def errors(self) -> tuple[ErroredRow, ...]:
         """Return rows whose stored derivation failed."""
         self._ensure_analyzed()
-        rows = _dedup_rows(
-            self._store.read_rows(self._spec.name, [("_status", "eq", RowStatus.ERROR.stored_value)]),
-            self._identity,
-        )
+        rows = self._newest_rows([("_status", "eq", RowStatus.ERROR.stored_value)])
         return tuple(ErroredRow(str(row[self._identity]), str(row.get("_error") or ""), _public_row(row, self._spec)) for row in rows)
 
     def partial(self) -> tuple[PartialRow, ...]:
@@ -909,10 +888,7 @@ class HyperTable:
         re-derives exactly the nulled columns and re-runs any failed boundary.
         """
         self._ensure_analyzed()
-        rows = _dedup_rows(
-            self._store.read_rows(self._spec.name, [("_status", "eq", RowStatus.PARTIAL.stored_value)]),
-            self._identity,
-        )
+        rows = self._newest_rows([("_status", "eq", RowStatus.PARTIAL.stored_value)])
         return tuple(PartialRow(str(row[self._identity]), deserialize_changes(row.get(CHANGES_COLUMN)), _public_row(row, self._spec)) for row in rows)
 
     def child(self, name: str) -> ChildTable:

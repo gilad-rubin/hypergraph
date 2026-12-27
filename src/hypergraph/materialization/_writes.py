@@ -1357,7 +1357,7 @@ class WritePlanner:
                 "How to fix: update annotation metadata only; converge content changes with update()."
             )
         refuse_computed_columns("HyperTable.set()", self._spec, fields)
-        rows = dedup_rows(self._commit.read_rows(self._spec.name, where), self._identity)
+        rows = self._commit.read_newest_roots(where)
         if not rows:
             return 0
         self._rows.evolve_for_metadata({self._identity: rows[0][self._identity], **fields})

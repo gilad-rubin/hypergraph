@@ -232,17 +232,25 @@ def _output_type(node: Any, name: str) -> Any:
 
 
 def bare_type(hint: Any) -> tuple[Any, bool]:
-    """A type hint without ``Annotated`` and ``| None``, and whether it accepts ``None``."""
-    nullable = False
-    while True:
-        origin, args = typing.get_origin(hint), typing.get_args(hint)
-        members = [member for member in args if member is not types.NoneType]
-        if origin is typing.Annotated:
-            hint = args[0]
-        elif origin in (typing.Union, types.UnionType) and len(members) == 1:
-            hint, nullable = members[0], True
-        else:
-            return hint, nullable
+    """A type hint without ``Annotated`` and ``| None``, and whether it accepts ``None``.
+
+    A ``Literal`` whose values share one scalar type reads as that type, string enum members as ``str``,
+    and a bare ``typing.List`` as ``list``.
+    """
+    origin, args = typing.get_origin(hint), typing.get_args(hint)
+    if origin is typing.Annotated:
+        return bare_type(args[0])
+    if origin in (typing.Union, types.UnionType):
+        members = [bare_type(member) for member in args if member is not types.NoneType]
+        if len({tp for tp, _ in members}) == 1:
+            return members[0][0], len(members) < len(args) or any(nullable for _, nullable in members)
+    if origin is typing.Literal:
+        value_types = {str if isinstance(value, str) else type(value) for value in args if value is not None}
+        if len(value_types) == 1 and value_types <= {str, int, float, bool, bytes}:
+            return value_types.pop(), None in args
+    if origin is list and not args:
+        return list, False
+    return hint, False
 
 
 def is_record(tp: Any) -> bool:
@@ -270,8 +278,8 @@ def _unstorable(path: str, reason: str, fix: str = "declare the field as one of 
     return TypeError(
         f"HyperTable cannot store {path}.\n\n"
         f"{reason}\n\n"
-        "A model or dataclass is stored field by field: str, int, float, bool, another model or dataclass, "
-        "a list of those, and any of them `| None`.\n\n"
+        "A model or dataclass is stored field by field: str, int, float, bool, a Literal whose values are all one of those "
+        "(string enum members count as str), another model or dataclass, a list of those, and any of them `| None`.\n\n"
         f"How to fix: {fix}."
     )
 
@@ -316,8 +324,9 @@ def _record_field_to_arrow(hint: Any, path: str, inside: tuple[Any, ...]) -> Any
 def python_type_to_arrow(tp: Any) -> Any:
     """The Arrow type a column of this Python type is stored as.
 
-    A Pydantic model or a dataclass, or a list of them, is a struct of its fields; ``X | None`` is stored as ``X``.
-    A field no column type holds raises ``TypeError`` naming its path.
+    A Pydantic model or a dataclass, or a list of them, is a struct of its fields; ``X | None`` is stored as ``X``,
+    and a ``Literal`` as the one type of its values. A ``Literal`` of several types raises ``TypeError``, and so does
+    a field no column type holds, naming its path.
     """
     import pyarrow as pa
 
@@ -343,13 +352,19 @@ def python_type_to_arrow(tp: Any) -> Any:
     origin = typing.get_origin(tp)
     args = typing.get_args(tp)
     if origin is list:
-        if args and args[0] is float:
+        item, _ = bare_type(args[0])
+        if item is float:
             return pa.list_(pa.float32())
-        if args and args[0] is str:
-            return pa.list_(pa.utf8())
-        if args and args[0] is int:
-            return pa.list_(pa.int64())
+        if item in (int, bool, bytes) or typing.get_origin(item) is typing.Literal:
+            return pa.list_(python_type_to_arrow(item))
         return pa.list_(pa.utf8())
+    if origin is typing.Literal:
+        raise TypeError(
+            f"HyperTable cannot store a column of type {inspect.formatannotation(tp)}.\n\n"
+            "A Literal column is stored as the one type its values share: str, int, float, bool or bytes, with or without None. "
+            "Members of a string enum count as str; members of any other enum have no column type.\n\n"
+            "How to fix: give every value of the Literal the same one of those types, or declare the column as str and return text."
+        )
     return pa.utf8()
 
 

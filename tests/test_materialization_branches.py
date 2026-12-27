@@ -429,3 +429,49 @@ def test_create_index_rejects_outputs_from_different_grains(store: LanceDBStore)
 
     with pytest.raises(GraphConfigError, match="different grains"):
         branch.create_index("invalid")
+
+
+def test_a_branch_sync_replaces_rows_with_an_unset_generation(store: LanceDBStore) -> None:
+    table = content_table(store)
+    table.insert(DOCUMENTS)
+    candidate = attach(table, "embed-experiment", search_recipe(embedder="embed-b"))
+    candidate.sync()
+    vector = candidate.output("vector")
+    for name, column in (("documents", "pages_text"), (vector.table, vector.column)):
+        rows = store.read_rows(name)
+        store.delete_rows(name, [("_write_gen", "gte", 0)])
+        store.write_rows(name, [{**row, "_write_gen": None, f"_provenance_{column}": "older recipe"} for row in rows])
+    stored = {name: store.count(name) for name in ("documents", vector.table)}
+
+    candidate.sync()
+
+    assert {name: store.count(name) for name in stored} == stored, "each older row was replaced, not joined"
+    assert candidate.status().is_fresh
+
+
+def test_a_branch_search_answers_from_the_newest_generation(store: LanceDBStore) -> None:
+    table = content_table(store)
+    table.insert(DOCUMENTS)
+    candidate = attach(table, "segments", search_recipe(chunker="segments"))
+    candidate.sync()
+    candidate.create_index("segments")
+    vector = candidate.output("vector")
+    row = store.read_rows(vector.table)[0]
+    store.write_rows(vector.table, [{**row, "_write_gen": 0, candidate.output("text").column: "superseded"}])
+
+    hits = table.search(list(row[vector.column]), index="segments", limit=20)
+
+    assert len(hits) == store.count(vector.table) - 1
+    assert "superseded" not in {hit["chunk_text"] for hit in hits}
+
+
+def test_a_branch_sync_counts_a_deleted_row_once(store: LanceDBStore) -> None:
+    table = content_table(store)
+    table.insert(DOCUMENTS)
+    candidate = attach(table, "segments", search_recipe(chunker="segments"))
+    candidate.sync()
+    chunks = candidate.output("vector").table
+    row = store.read_rows(chunks)[0]
+    store.write_rows(chunks, [{**row, "chunk_id": "gone", "_write_gen": generation} for generation in (1, 2)])
+
+    assert candidate.sync().deleted == 1

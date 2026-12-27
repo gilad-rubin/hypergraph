@@ -184,6 +184,46 @@ class TestChildTableIndex:
         assert [s["name"] for s in table.list_indexes()] == ["pages_idx"]
 
 
+class TestSearchAfterACrash:
+    """A write that died before its cleanup leaves the old vector beside the new one."""
+
+    @staticmethod
+    def _die_in_cleanup(store, monkeypatch, write):
+        class Crash(BaseException):
+            pass
+
+        def die(*_args):
+            raise Crash
+
+        with monkeypatch.context() as patch, pytest.raises(Crash):
+            patch.setattr(store, "delete_rows", die)
+            write()
+
+    def test_a_root_search_returns_each_row_once_from_its_newest_generation(self, store, table, monkeypatch):
+        table.create_index("main", vector="vec")
+        self._die_in_cleanup(store, monkeypatch, lambda: table.update("d1", text="beta"))
+        assert store.count("doc") == 4
+
+        nearest_alpha = table.search([1.0, 0.0, 0.0], index="main", limit=3)
+        assert sorted((hit["doc_id"], hit["text"]) for hit in nearest_alpha) == [("d1", "beta"), ("d2", "beta"), ("d3", "gamma")]
+        assert table.search([1.0, 0.0, 0.0], index="main", limit=3, where={"text": "alpha"}) == []
+        assert len(table.search([1.0, 0.0, 0.0], index="main", limit=1)) == 1
+
+    def test_a_child_search_keeps_the_same_child_id_of_another_parent(self, store, monkeypatch):
+        table = make_child_table(store)
+        table.insert([{"doc_id": "d1", "text": "alpha"}, {"doc_id": "d2", "text": "alpha"}])
+        table.create_index("pages", on="page", vector="page_vector")
+        self._die_in_cleanup(store, monkeypatch, lambda: table.update("d1", text="gamma"))
+        assert store.count("page") == 3
+
+        hits = table.search([1.0, 0.0, 0.0], index="pages", limit=2)
+        assert [(hit["doc_id"], hit["page_text"]) for hit in hits] == [("d2", "alpha"), ("d1", "gamma")]
+
+    def test_a_filter_on_an_empty_list_finds_nothing(self, table):
+        table.create_index("main", vector="vec")
+        assert table.search([1.0, 0.0, 0.0], index="main", limit=3, where=[("doc_id", "in", [])]) == []
+
+
 class TestSearchWhere:
     def test_query_time_where_stacks_on_the_index(self, table):
         # No baked rows filter on the index; a query-time where narrows this one

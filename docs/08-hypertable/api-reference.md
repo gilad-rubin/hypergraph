@@ -55,12 +55,15 @@ Pydantic model or a dataclass, or as a `list` of them, is stored field by
 field: a struct column on `LanceDBStore`, JSON text on `SqliteTableStore`. Each
 may be `| None`.
 
-- **What a field can be:** `str`, `int`, `float`, `bool`, another model or
-  dataclass, a `list` of any of these, and any of them `| None`. Any other
-  type, a field with `exclude=True`, a model that contains itself, a
-  `RootModel` and a model with `extra="allow"` raise `TypeError` on the table's
-  first use, before the store is opened. The message names the field by its
-  path, such as `Outline.sections[].created`.
+- **What a field can be:** `str`, `int`, `float`, `bool`, a `Literal` whose
+  values are all one of those, another model or dataclass, a `list` of any of
+  these, and any of them `| None`. In a `Literal`, members of a string enum
+  (`StrEnum`, or `class Mode(str, Enum)`) count as `str`. Any other type, a
+  `Literal` of several types or of other enum members, a field with
+  `exclude=True`, a model that contains itself, a `RootModel` and a model with
+  `extra="allow"` raise `TypeError` on the table's first use, before the store
+  is opened. The message names the field by its path, such as
+  `Outline.sections[].created`.
 - **What is stored:** the declared fields and their values. An alias, a custom
   serializer and a computed field change nothing.
 - **What reads return:** plain dicts and lists.
@@ -70,6 +73,13 @@ may be `| None`.
   `ValueError`, or is stored as the row's error under `on_error="store"`.
 - **When a field changes:** the nodes that read the model run again. A model, an
   equal dict and the stored value count as the same value.
+
+A column of its own declared as a `Literal` is stored as the type its values
+share, so a new `Literal[1, 2]` column holds integers. A column that already
+exists keeps the type it was created with. `None` may stand among the values.
+Members of a string enum are stored as their text and read back as plain `str`.
+A `Literal` of several types, or of members of a plain `Enum` or an `IntEnum`,
+raises `TypeError` on the table's first use.
 
 A LanceDB column keeps the fields the model had when the column was created.
 After you add a field, a write that holds it raises `ValueError` instead of
@@ -438,8 +448,9 @@ Return one newest public row. Public reads never expose internal columns.
 
 Read public rows. `where` may be a mapping for equality predicates or a list
 of `(column, operator, value)` tuples. Operators are `eq`, `ne`, `lt`, `lte`,
-`gt`, `gte`, and `in`. `limit` counts rows, not the older generations a write
-may have left behind.
+`gt`, `gte`, and `in`. A row is returned when its newest generation matches
+`where`, and `limit` counts those rows: an older generation that an interrupted
+write left behind is never returned and never takes a row's place.
 
 `columns` names the public columns to read. The others are neither returned nor
 fetched, on a store that [can project](implementing-a-store.md#schema-evolution).
