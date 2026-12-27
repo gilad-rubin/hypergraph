@@ -12,8 +12,9 @@ For multi-turn conversations with follow-up questions, see [Multi-Turn RAG](mult
 
 ## The Pipeline
 
-```
-query → embed → retrieve → generate → answer
+```mermaid
+flowchart LR
+    query(["query"]) --> embed["embed"] --> retrieve["retrieve"] --> generate["generate"] --> answer(["answer"])
 ```
 
 ## Complete Implementation

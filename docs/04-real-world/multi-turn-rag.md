@@ -10,26 +10,18 @@ Pure DAG frameworks can't do this — they can't loop back for follow-up questio
 
 ## The Architecture
 
-```
-┌────────────────────────────────────────────────────────────┐
-│                   CONVERSATION LOOP                        │
-│                                                            │
-│  user_input → RAG_PIPELINE → accumulate → should_continue  │
-│       ↑           │                            │           │
-│       │           ▼                            │           │
-│       │    ┌─────────────┐                     │           │
-│       │    │ embed       │                     │           │
-│       │    │     ↓       │                     │           │
-│       │    │ retrieve    │ (DAG)               │           │
-│       │    │     ↓       │                     │           │
-│       │    │ generate    │                     │           │
-│       │    └─────────────┘                     │           │
-│       │                                        │           │
-│       └────────────────────────────────────────┘           │
-│                                        │                   │
-│                                        ▼                   │
-│                                       END                  │
-└────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TB
+    subgraph conversation ["Conversation loop (cyclic)"]
+        user_input(["user_input"]) --> rag
+        subgraph rag ["RAG pipeline (DAG)"]
+            direction LR
+            embed["embed"] --> retrieve["retrieve"] --> generate["generate"]
+        end
+        rag --> accumulate["accumulate"] --> should_continue{{"should_continue"}}
+        should_continue --> user_input
+    end
+    should_continue --> done(["END"])
 ```
 
 ## Complete Implementation

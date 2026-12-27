@@ -68,14 +68,11 @@ print(f"Attempts: {result['attempts']}")
 
 ## How It Works
 
-```
-┌─────────────────────────────────────────┐
-│                                         │
-│   generate → evaluate → critique        │
-│       ↑                    ↓            │
-│       └──── should_continue ────→ END   │
-│                                         │
-└─────────────────────────────────────────┘
+```mermaid
+flowchart LR
+    generate["generate"] --> evaluate["evaluate"] --> critique["critique"] --> should_continue{{"should_continue"}}
+    should_continue -- keep refining --> generate
+    should_continue -- good enough --> done(["END"])
 ```
 
 1. `generate` creates a draft

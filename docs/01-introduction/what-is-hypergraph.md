@@ -7,17 +7,24 @@
 Data pipelines and agentic AI share more than you'd expect. Both are graphs of functions — the difference is whether the graph has cycles. Hypergraph gives you one framework that handles the full spectrum:
 
 
-```text
-┌─────────────────────────────────────────────────────────────────┐
-│                        THE SPECTRUM                             │
-│                                                                 │
-│  Batch Pipelines    →    Branching    →    Agentic Loops       │
-│  ────────────────────────────────────────────────────────────  │
-│  ETL, ML inference       @ifelse          @route, END          │
-│  (DAG)                   (conditional)    (cycles)             │
-│                                                                 │
-│  ─────────────── hypergraph handles all of it ────────────────  │
-└─────────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart LR
+    subgraph batch ["Batch pipelines (DAG)"]
+        direction TB
+        extract["extract"] --> transform["transform"] --> load["load"]
+    end
+    subgraph branching ["Branching (conditional)"]
+        direction TB
+        ifelse{{"@ifelse"}} --> yes["if true"]
+        ifelse --> no["if false"]
+    end
+    subgraph loops ["Agentic loops (cycles)"]
+        direction TB
+        generate["generate"] --> route{{"@route"}}
+        route --> generate
+        route --> done(["END"])
+    end
+    batch --> branching --> loops
 ```
 
 ## How It Works

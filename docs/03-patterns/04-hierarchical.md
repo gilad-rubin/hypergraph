@@ -95,14 +95,17 @@ conversation = Graph([
 ```
 
 **The structure:**
-```
-Conversation Loop (cyclic)
-├── RAG Pipeline (DAG)
-│   ├── embed
-│   ├── retrieve
-│   └── generate
-├── accumulate
-└── should_continue → loops back to RAG or exits
+```mermaid
+flowchart TB
+    subgraph conversation ["Conversation loop (cyclic)"]
+        subgraph rag ["RAG pipeline (DAG)"]
+            direction LR
+            embed["embed"] --> retrieve["retrieve"] --> generate["generate"]
+        end
+        rag --> accumulate["accumulate"] --> should_continue{{"should_continue"}}
+        should_continue --> rag
+    end
+    should_continue --> done(["END"])
 ```
 
 The RAG pipeline runs to completion on each turn. The outer loop decides whether to continue.
@@ -162,13 +165,15 @@ report = await runner.run(evaluation, {
 ```
 
 **The structure:**
-```
-Evaluation Pipeline (DAG)
-├── load_test_cases
-├── Conversation Loop (cyclic)  ← nested
-│   └── RAG Pipeline (DAG)      ← nested within nested
-├── score_responses
-└── aggregate_metrics
+```mermaid
+flowchart LR
+    subgraph evaluation ["Evaluation pipeline (DAG)"]
+        load_test_cases["load_test_cases"] --> conversation
+        subgraph conversation ["Conversation loop (cyclic)"]
+            rag[["RAG pipeline (DAG)"]]
+        end
+        conversation --> score_responses["score_responses"] --> aggregate_metrics["aggregate_metrics"]
+    end
 ```
 
 **Same graph, different context.** In inference, `conversation` handles live users. In evaluation, it's a component being tested.
@@ -179,10 +184,16 @@ Evaluation Pipeline (DAG)
 
 Context engineering and prompt optimization involve nested loops:
 
-```
-Outer loop: Human reviews results, provides feedback
-└── Inner loop: Run variants, evaluate, select best
-    └── Pipeline under test: The actual workflow being optimized
+```mermaid
+flowchart TB
+    subgraph outer ["Outer loop"]
+        subgraph inner ["Inner loop"]
+            variants["Run variants, evaluate, select best"] --> pipeline[["Pipeline under test: the actual workflow being optimized"]]
+            pipeline --> variants
+        end
+        inner --> review["Human reviews results, provides feedback"]
+        review --> inner
+    end
 ```
 
 ```python
@@ -260,16 +271,20 @@ optimization_loop = Graph([
 ```
 
 **Three levels of nesting:**
-```
-Human Optimization Loop (cyclic)
-├── Variant Testing Loop (cyclic)
-│   ├── generate_prompt_variants
-│   ├── test_variants
-│   │   └── Pipeline Under Test (DAG)  ← innermost
-│   ├── select_best
-│   └── optimization_gate
-├── get_human_feedback
-└── human_gate
+```mermaid
+flowchart TB
+    subgraph human ["Human optimization loop (cyclic)"]
+        subgraph tester ["Variant testing loop (cyclic)"]
+            generate_prompt_variants["generate_prompt_variants"] --> test_variants
+            subgraph test_variants ["test_variants"]
+                pipeline[["Pipeline under test (DAG)"]]
+            end
+            test_variants --> select_best["select_best"] --> optimization_gate{{"optimization_gate"}}
+            optimization_gate --> generate_prompt_variants
+        end
+        tester --> get_human_feedback["get_human_feedback"] --> human_gate{{"human_gate"}}
+        human_gate --> tester
+    end
 ```
 
 ---

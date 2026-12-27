@@ -10,23 +10,17 @@ Same graph. Different context. Build once, reuse everywhere.
 
 ## The Architecture
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                    EVALUATION PIPELINE (DAG)                    │
-│                                                                 │
-│  load_test_cases → conversation → score → aggregate → report   │
-│                         │                                       │
-│                         ▼                                       │
-│              ┌─────────────────────┐                           │
-│              │  CONVERSATION LOOP  │                           │
-│              │     (cyclic)        │                           │
-│              │                     │                           │
-│              │  rag → accumulate   │                           │
-│              │   ↑         ↓       │                           │
-│              │   └── continue? ────┘                           │
-│              └─────────────────────┘                           │
-│                                                                 │
-└─────────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TB
+    subgraph evaluation ["Evaluation pipeline (DAG)"]
+        load_test_cases["load_test_cases"] --> conversation
+        subgraph conversation ["Conversation loop (cyclic)"]
+            direction LR
+            rag[["rag"]] --> accumulate["accumulate"] --> should_continue{{"continue?"}}
+            should_continue --> rag
+        end
+        conversation --> score["score"] --> aggregate["aggregate"] --> report["report"]
+    end
 ```
 
 ## Complete Implementation

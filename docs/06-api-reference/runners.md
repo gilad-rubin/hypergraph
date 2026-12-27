@@ -1824,17 +1824,32 @@ Within one topo layer, runners still use supersteps as the execution batch:
 3. Update values, versions, and routing decisions
 4. Repeat until that layer reaches quiescence
 
-```text
-Layer 1: [embed]
-Layer 2: [retrieve]
-Layer 3: [generate]
+```mermaid
+flowchart LR
+    subgraph layer1 ["Layer 1"]
+        embed["embed"]
+    end
+    subgraph layer2 ["Layer 2"]
+        retrieve["retrieve"]
+    end
+    subgraph layer3 ["Layer 3"]
+        generate["generate"]
+    end
+    layer1 --> layer2 --> layer3
 ```
 
 For cycles:
 
-```text
-Layer 1: [generate, should_continue]  → local iteration until quiescent
-Layer 2: [finalize]
+```mermaid
+flowchart LR
+    subgraph layer1 ["Layer 1: local iteration until quiescent"]
+        generate["generate"] --> should_continue{{"should_continue"}}
+        should_continue --> generate
+    end
+    subgraph layer2 ["Layer 2"]
+        finalize["finalize"]
+    end
+    layer1 --> layer2
 ```
 
 ### Value Resolution Order
