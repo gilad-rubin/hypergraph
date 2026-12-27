@@ -93,6 +93,9 @@ markers.
 **Restored decisions**: a step row holds the decision its gate made, before any
 target consumed it. A target has acted on it iff it has a `COMPLETED` row after
 the gate's latest `COMPLETED` row (`PAUSED` and `FAILED` do not count).
+An `@ifelse` decision is read from its saved bool through the current graph's
+targets, never from the saved target name, so a fork onto a changed graph
+follows the branches that graph has.
 `settle_restored_decisions` first drops orphans, because consuming an upstream
 exclusion first would revive them, then consumes the acted-on targets through
 the same `_consume_decision` as `apply_node_result`. When a resume changes an

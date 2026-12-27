@@ -316,7 +316,7 @@ def initialize_state_with_checkpoint(
             sequence=step.index,
         )
         if isinstance(graph._nodes.get(step.node_name), GateNode):
-            state.routing_decisions[step.node_name] = _decode_decision(step.decision)
+            state.routing_decisions[step.node_name] = _restored_decision(graph._nodes[step.node_name], step_values, step.decision)
             acted_on[step.node_name] = set()
         for gate_name in graph.controlled_by.get(step.node_name, []):
             if _is_node_activated_by_decision(step.node_name, state.routing_decisions.get(gate_name)):
@@ -351,29 +351,27 @@ def initialize_state_with_checkpoint(
     return state
 
 
-def _decode_decision(saved: Any) -> Any:
-    """Turn a saved routing decision back into the one the gate made."""
-    from hypergraph.nodes.gate import END
+def _restored_decision(gate: HyperNode, values: dict[str, Any], recorded: Any) -> Any:
+    """Return a saved decision as this graph's gate makes it: an ``@ifelse`` may now name other targets."""
+    from hypergraph.nodes.gate import END, IfElseNode
 
-    if isinstance(saved, list):
-        return [END if target == "END" else target for target in saved]
-    return END if saved == "END" else saved
+    routing_value = f"_{gate.name}"
+    if isinstance(gate, IfElseNode) and routing_value in values:
+        return gate.when_true if bool(values[routing_value]) else gate.when_false
+    if isinstance(recorded, list):
+        return [END if target == "END" else target for target in recorded]
+    return END if recorded == "END" else recorded
 
 
 def _decisions_without_a_row(graph: Graph, values: dict[str, Any], completed_nodes: set[str]) -> dict[str, Any]:
     """Read the decisions of gates whose completed row is gone from their saved routing values."""
-    from hypergraph.nodes.gate import IfElseNode, RouteNode
+    from hypergraph.nodes.gate import GateNode
 
-    decisions: dict[str, Any] = {}
-    for node in graph._nodes.values():
-        routing_value = f"_{node.name}"
-        if node.name in completed_nodes or routing_value not in values:
-            continue
-        if isinstance(node, IfElseNode):
-            decisions[node.name] = node.when_true if bool(values[routing_value]) else node.when_false
-        elif isinstance(node, RouteNode):
-            decisions[node.name] = _decode_decision(values[routing_value])
-    return decisions
+    return {
+        node.name: _restored_decision(node, values, values[f"_{node.name}"])
+        for node in graph._nodes.values()
+        if isinstance(node, GateNode) and node.name not in completed_nodes and f"_{node.name}" in values
+    }
 
 
 def generate_workflow_id() -> str:

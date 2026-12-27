@@ -725,5 +725,54 @@ async def test_a_fork_with_a_changed_input_still_runs_the_target_that_failed(tmp
     assert result["published"] == "lr!"
 
 
+def answering_graph(when_true, when_false) -> Graph:
+    def answering_step(name: str):
+        @node(output_name="answer")
+        def answer_with(doc: str) -> str:
+            run_step(name)
+            return f"{name} {doc}"
+
+        return answer_with.with_name(name)
+
+    @ifelse(when_true=when_true, when_false=when_false)
+    def pick(doc: str) -> bool:
+        run_step("pick")
+        return False
+
+    @node(output_name="published")
+    def publish(answer: str) -> str:
+        run_step("publish")
+        return f"{answer}."
+
+    steps = [answering_step(target) for target in (when_true, when_false) if target is not END]
+    return Graph([pick, *steps, publish], name="answering")
+
+
+@pytest.mark.parametrize("engine", ["async", "sync"])
+@pytest.mark.parametrize(
+    ("saved_targets", "down", "new_targets", "ran", "published"),
+    [
+        pytest.param(("strong", "cheap"), "cheap", ("strong", "cheap_v2"), ["cheap_v2", "publish"], "cheap_v2 d.", id="renamed_after_it_failed"),
+        pytest.param(("strong", "cheap"), None, ("strong", "cheap_v2"), ["cheap_v2", "publish"], "cheap_v2 d.", id="renamed_after_it_ran"),
+        pytest.param(("strong", "cheap"), None, ("cheap", "strong"), ["strong", "publish"], "strong d.", id="swapped"),
+        pytest.param(("strong", END), None, ("strong", "cheap"), ["cheap", "publish"], "cheap d.", id="a_step_where_it_ended"),
+        pytest.param(("strong", "cheap"), None, ("strong", END), [], "cheap d.", id="an_end_where_a_step_ran"),
+        pytest.param(("strong", "cheap"), None, ("strong", "cheap"), [], "cheap d.", id="unchanged"),
+    ],
+)
+async def test_a_fork_onto_a_changed_graph_follows_its_branches(tmp_path, engine, saved_targets, down, new_targets, ran, published) -> None:
+    if down is not None:
+        DOWN.add(down)
+    assert await start(engine, answering_graph(*saved_targets), {"doc": "d"}, tmp_path) == ("failed" if down else "completed")
+    DOWN.clear()
+    RAN.clear()
+
+    result = await run_direct(engine, answering_graph(*new_targets), {}, tmp_path, "wf-fork", fork_from=WORKFLOW)
+
+    assert result.status.value == "completed"
+    assert ran == RAN
+    assert result["published"] == published
+
+
 if __name__ == "__main__":
     asyncio.run(work(sys.argv[1], sys.argv[2], sys.argv[3], Path(sys.argv[4])))
