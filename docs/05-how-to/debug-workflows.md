@@ -822,7 +822,7 @@ for s in steps:
 #   ss=5   wait_for_user         completed    (values: {user_input: "..."})
 ```
 
-Routing decisions are stored on the step record (`s.decision`), and resolved interrupt values appear in `s.values`. See [Human-in-the-Loop](../03-patterns/07-human-in-the-loop.md#inspecting-checkpoint-history) for the full pattern.
+Routing decisions are stored on the step record (`s.decision`), and resolved interrupt values appear in `s.values`. See [Human-in-the-Loop](../03-patterns/07-human-in-the-loop.md#checkpointed-answer-only-resume) for the full pattern.
 
 For branching semantics, use explicit checkpoints:
 `checkpoint = cp.checkpoint("workflow-id", superstep=...)` and pass it to
