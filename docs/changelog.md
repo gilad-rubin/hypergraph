@@ -434,6 +434,16 @@ was recreated, so they are not links.
 
 ### Fixed
 
+- **Every completed step of a loop is saved, also when it read the same inputs as before.** A question with no inputs, or a
+  step a gate runs again without a new input, was saved only the first time. After a resume the run then asked that
+  question again and lost its answer, or went on from an old value. Such a step beside one that failed or paused was
+  recorded as failed or paused itself. Each run of a step now has its own `StepRecord`.
+
+- **A resume does not run a step again because the step before it returned an equal value.** The restore counted every
+  saved value as a change. It now counts what the live run counted: a changed value, and every answer to a question, also
+  an equal one. In a checkpointed loop, a nested graph that returns an equal result every round no longer fails in the
+  third one, where it was given the id of a child run that had already completed.
+
 - **A saved step that a gate chose does not run again on resume.** Resuming a run brought back the gate's last decision as
   if nothing had acted on it, so the step `@ifelse` or `@route` last chose ran once more after a crash, a failure, an
   answered pause, a retry or a fork, and so did the steps that read a changed result. A target that completed after its

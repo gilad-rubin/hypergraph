@@ -1,8 +1,9 @@
-"""A step a gate chose, once saved, does not run again when its run is picked up.
+"""Every completed step is saved, and a saved step does not run again when its run is picked up.
 
 The crash cases run each phase in its own process against one SQLite file. The first process ends in a real death
 (``os._exit`` inside a later step) or in a pause; the second one picks the run up under the same workflow id.
 The later cases stay in one process: a step fails or asks, then the run is resumed, rerun, answered or forked.
+The last ones are loops in which a step runs again with the same inputs, or returns the value it returned before.
 """
 
 from __future__ import annotations
@@ -772,6 +773,321 @@ async def test_a_fork_onto_a_changed_graph_follows_its_branches(tmp_path, engine
     assert result.status.value == "completed"
     assert ran == RAN
     assert result["published"] == published
+
+
+def saved_rows(folder: Path, node_name: str) -> list[tuple[str, object]]:
+    """Each saved step of ``node_name``: its status and the value it saved."""
+    steps = [step for step in SqliteCheckpointer(str(folder / "runs.db")).steps(WORKFLOW) if step.node_name == node_name]
+    return [(step.status.value, next(iter(step.values.values()), None) if step.values else None) for step in steps]
+
+
+def saved_state(folder: Path) -> dict:
+    return SqliteCheckpointer(str(folder / "runs.db")).state(WORKFLOW)
+
+
+def two_questions_graph(nested: bool) -> Graph:
+    @interrupt(answer_name="topic")
+    def ask_topic() -> StringQuestion:
+        return StringQuestion(prompt="Topic?")
+
+    @interrupt(answer_name="length")
+    def ask_length(topic: str) -> StringQuestion:
+        return StringQuestion(prompt=f"How long, for {topic}?")
+
+    @node(output_name="turn")
+    def keep(length: str, turn: int = 0) -> int:
+        run_step(f"keep {length}")
+        return turn + 1
+
+    @route(targets=["ask_topic", END])
+    def another(turn: int = 0) -> str:
+        return END if turn >= 3 else "ask_topic"
+
+    first = Graph([ask_topic], name="ask_topic").as_node() if nested else ask_topic
+    return Graph([first, ask_length, keep, another], name="two_questions", entrypoint="ask_topic")
+
+
+EQUAL_ANSWERS = [("tea", "short")] * 3
+CHANGING_ANSWERS = [("tea", "short"), ("coffee", "long"), ("tea", "short")]
+
+
+@pytest.mark.parametrize("engine", ["async", "host"])
+@pytest.mark.parametrize("nested", [False, True], ids=["root", "nested"])
+@pytest.mark.parametrize("rounds", [EQUAL_ANSWERS, CHANGING_ANSWERS], ids=["equal", "changing"])
+async def test_a_question_with_no_inputs_saves_every_answer(tmp_path, engine, nested, rounds) -> None:
+    status = await start(engine, two_questions_graph(nested), {}, tmp_path)
+    for topic, length in rounds:
+        for name, answer in (("topic", topic), ("length", length)):
+            assert status == "paused"
+            status = await pick_up(engine, two_questions_graph(nested), tmp_path, {name: answer})
+            assert saved_state(tmp_path)[name] == answer
+
+    assert status == "completed"
+    assert [f"keep {length}" for _, length in rounds] == RAN
+    assert saved_rows(tmp_path, "ask_topic") == [row for topic, _ in rounds for row in (("paused", None), ("completed", topic))]
+    assert saved_rows(tmp_path, "ask_length") == [row for _, length in rounds for row in (("paused", None), ("completed", length))]
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["root", "nested"])
+@pytest.mark.parametrize("rounds", [EQUAL_ANSWERS, CHANGING_ANSWERS], ids=["equal", "changing"])
+async def test_a_question_with_no_inputs_takes_every_answer_from_a_compacted_history(tmp_path, nested, rounds) -> None:
+    graph = two_questions_graph(nested)
+    result = await run_direct("async", graph, {}, tmp_path, retention="latest")
+    for topic, length in rounds:
+        for answer in ({"topic": topic}, {"length": length}):
+            assert result.status.value == "paused"
+            result = await run_direct("async", graph, answer, tmp_path, retention="latest")
+
+    assert result.status.value == "completed"
+    assert [f"keep {length}" for _, length in rounds] == RAN
+
+
+@pytest.mark.parametrize("engine", ["async", "host"])
+@pytest.mark.parametrize("nested", [False, True], ids=["root", "nested"])
+@pytest.mark.parametrize("answers", [("again", "again"), ("first", "second")], ids=["equal", "changing"])
+async def test_a_saved_answer_is_read_after_its_reader_failed(tmp_path, engine, nested, answers) -> None:
+    @interrupt(answer_name="feedback")
+    def ask() -> StringQuestion:
+        return StringQuestion(prompt="Feedback?")
+
+    @node(output_name="turn")
+    def keep(feedback: str, turn: int = 0) -> int:
+        run_step(f"keep {turn} {feedback}")
+        return turn + 1
+
+    @route(targets=["ask", END])
+    def another(turn: int = 0) -> str:
+        return END if turn >= 2 else "ask"
+
+    question = Graph([ask], name="ask").as_node() if nested else ask
+    graph = Graph([question, keep, another], name="feedback", entrypoint="ask")
+    first, second = answers
+    DOWN.add(f"keep 1 {second}")
+
+    assert await start(engine, graph, {}, tmp_path) == "paused"
+    assert await pick_up(engine, graph, tmp_path, {"feedback": first}) == "paused"
+    if engine == "host":
+        assert await pick_up(engine, graph, tmp_path, {"feedback": second}) in ("failed", "partial")
+    else:
+        with pytest.raises(RuntimeError, match="is down"):
+            await pick_up(engine, graph, tmp_path, {"feedback": second})
+    assert saved_rows(tmp_path, "ask") == [("paused", None), ("completed", first), ("paused", None), ("completed", second)]
+    DOWN.clear()
+    RAN.clear()
+
+    assert await pick_up(engine, graph, tmp_path) == "completed"
+
+    assert [f"keep 1 {second}"] == RAN
+
+
+def polling_graph() -> Graph:
+    @node(output_name="reading")
+    def poll() -> int:
+        attempt = 1 + sum(step.startswith("poll") for step in RAN)
+        run_step(f"poll {attempt}")
+        return attempt
+
+    @route(targets=["poll", "publish"])
+    def ready(reading: int) -> str:
+        return "publish" if reading >= 3 else "poll"
+
+    @node(output_name="published")
+    def publish(reading: int) -> int:
+        run_step(f"publish {reading}")
+        return reading
+
+    return Graph([poll, ready, publish], name="polling", entrypoint="poll")
+
+
+@pytest.mark.parametrize("engine", ["async", "sync", "host"])
+@pytest.mark.parametrize(
+    ("down", "saved", "resumed"),
+    [
+        pytest.param("publish 3", [("completed", 1), ("completed", 2), ("completed", 3)], ["publish 3"], id="a_later_step_failed"),
+        pytest.param("poll 2", [("completed", 1), ("failed", None)], ["poll 3", "publish 3"], id="its_second_run_failed"),
+    ],
+)
+async def test_a_step_with_no_inputs_saves_every_run(tmp_path, engine, down, saved, resumed) -> None:
+    DOWN.add(down)
+    assert await start(engine, polling_graph(), {}, tmp_path) in ("failed", "partial")
+    assert saved_rows(tmp_path, "poll") == saved
+    DOWN.clear()
+    before = len(RAN)
+
+    assert await pick_up(engine, polling_graph(), tmp_path) == "completed"
+
+    assert RAN[before:] == resumed
+
+
+@pytest.mark.parametrize(
+    ("engine", "second", "saved", "resumed"),
+    [
+        pytest.param("async", "step", "failed", ["check"], id="async-beside_a_failure"),
+        pytest.param("sync", "step", "failed", ["check"], id="sync-beside_a_failure"),
+        pytest.param("host", "step", "failed", ["check"], id="host-beside_a_failure"),
+        pytest.param("async", "question", "paused", [], id="async-beside_a_question"),
+        pytest.param("host", "question", "paused", [], id="host-beside_a_question"),
+    ],
+)
+async def test_a_second_run_is_saved_beside_a_step_that_did_not_finish(tmp_path, engine, second, saved, resumed) -> None:
+    @node(output_name="reading")
+    def poll() -> str:
+        run_step("poll")
+        return "ok"
+
+    @node(output_name="step")
+    def advance(reading: str, step: int = 0) -> int:
+        return step + 1
+
+    @route(targets=["poll", "check"], multi_target=True)
+    def pick(step: int = 0) -> list[str]:
+        return ["poll", "check"]
+
+    @node(output_name="approved")
+    def check() -> str:
+        run_step("check")
+        return "yes"
+
+    @interrupt(answer_name="approved")
+    def ask() -> StringQuestion:
+        return StringQuestion(prompt="Approve?")
+
+    @route(targets=["poll", END])
+    def settle(approved: str) -> str:
+        return END
+
+    beside = check if second == "step" else Graph([ask], name="check").as_node()
+    graph = Graph([poll, advance, pick, beside, settle], name="beside", entrypoint="poll")
+    DOWN.add("check")
+
+    assert await start(engine, graph, {}, tmp_path) in ("failed", "partial", "paused")
+    assert saved_rows(tmp_path, "poll") == [("completed", "ok"), ("completed", "ok")]
+    assert saved_rows(tmp_path, "check") == [(saved, None)]
+    DOWN.clear()
+    RAN.clear()
+
+    assert await pick_up(engine, graph, tmp_path, {"approved": "yes"} if second == "question" else None) == "completed"
+
+    assert resumed == RAN
+
+
+def labelled_loop_graph(labels: list[str], last: str) -> Graph:
+    """Each round writes the next label; ``read`` has no gate, so only a changed label runs it again."""
+
+    @node(output_name="count")
+    def advance(count: int) -> int:
+        return count + 1
+
+    @node(output_name="label")
+    def write(count: int) -> str:
+        run_step("write")
+        return labels[count - 1]
+
+    @node(output_name="note")
+    def read(label: str) -> str:
+        run_step(f"read {label}")
+        return label.upper()
+
+    @route(targets=["advance", "publish"])
+    def again(count: int, note: str) -> str:
+        return "publish" if count >= len(labels) else "advance"
+
+    @node(output_name="published")
+    def publish(count: int) -> str:
+        run_step("publish")
+        return "done"
+
+    @interrupt(answer_name="published")
+    def ask(count: int) -> StringQuestion:
+        return StringQuestion(prompt="Publish?")
+
+    end = publish if last == "step" else ask.with_name("publish")
+    return Graph([advance, write, read, again, end], name="labels", entrypoint="advance")
+
+
+@pytest.mark.parametrize(
+    ("engine", "last", "resumed"),
+    [
+        pytest.param("async", "step", ["publish"], id="async-after_a_failure"),
+        pytest.param("sync", "step", ["publish"], id="sync-after_a_failure"),
+        pytest.param("host", "step", ["publish"], id="host-after_a_failure"),
+        pytest.param("async", "question", [], id="async-after_an_answer"),
+        pytest.param("host", "question", [], id="host-after_an_answer"),
+    ],
+)
+async def test_the_reader_of_an_equal_value_does_not_run_again(tmp_path, engine, last, resumed) -> None:
+    DOWN.add("publish")
+    graph = labelled_loop_graph(["same", "same", "same"], last)
+
+    assert await start(engine, graph, {"count": 0}, tmp_path) in ("failed", "partial", "paused")
+    assert [step for step in RAN if step != "publish"] == ["write", "read same", "write", "write"]
+    assert saved_rows(tmp_path, "write") == [("completed", "same")] * 3
+    DOWN.clear()
+    RAN.clear()
+
+    assert await pick_up(engine, graph, tmp_path, {"published": "yes"} if last == "question" else None) == "completed"
+
+    assert resumed == RAN
+
+
+@pytest.mark.parametrize("engine", ["async", "sync"])
+async def test_the_reader_of_a_changed_value_runs_after_it_failed(tmp_path, engine) -> None:
+    DOWN.add("read new")
+    graph = labelled_loop_graph(["same", "same", "new"], "step")
+
+    assert await start(engine, graph, {"count": 0}, tmp_path) in ("failed", "partial")
+    DOWN.clear()
+    RAN.clear()
+
+    assert await pick_up(engine, graph, tmp_path) == "completed"
+
+    assert [step for step in RAN if step != "publish"] == ["read new"]
+
+
+def nested_lookup_graph(pauses: bool) -> Graph:
+    """A loop whose nested graph finds the same thing every round."""
+
+    @node(output_name="found")
+    def look_up(question: str) -> str:
+        run_step(f"look_up {question}")
+        return "nothing"
+
+    @interrupt(answer_name="question")
+    def ask(turn: int) -> StringQuestion:
+        return StringQuestion(prompt=f"Question {turn}?")
+
+    @node(output_name="question")
+    def next_question(turn: int) -> str:
+        return f"q{turn}"
+
+    @node(output_name="turn")
+    def count(question: str, turn: int) -> int:
+        return turn + 1
+
+    @route(targets=["ask", END])
+    def again(turn: int, found: str) -> str:
+        return END if turn >= 4 else "ask"
+
+    question = ask if pauses else next_question.with_name("ask")
+    lookup = Graph([look_up], name="lookup").as_node()
+    return Graph([question, lookup, count, again], name="lookups", entrypoint="ask")
+
+
+@pytest.mark.parametrize("engine", ["async", "sync", "host"])
+async def test_a_nested_graph_that_returns_the_same_runs_every_round(tmp_path, engine) -> None:
+    assert await start(engine, nested_lookup_graph(pauses=False), {"turn": 0}, tmp_path) == "completed"
+
+    assert [f"look_up q{turn}" for turn in range(4)] == RAN
+
+
+@pytest.mark.parametrize("engine", ["async", "host"])
+async def test_a_nested_graph_that_returns_the_same_runs_after_every_answer(tmp_path, engine) -> None:
+    statuses = [await start(engine, nested_lookup_graph(pauses=True), {"turn": 0}, tmp_path)]
+    for turn in range(4):
+        statuses.append(await pick_up(engine, nested_lookup_graph(pauses=True), tmp_path, {"question": f"q{turn}"}))
+
+    assert statuses == ["paused"] * 4 + ["completed"]
+    assert [f"look_up q{turn}" for turn in range(4)] == RAN
 
 
 if __name__ == "__main__":

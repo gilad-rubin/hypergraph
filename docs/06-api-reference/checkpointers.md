@@ -829,8 +829,6 @@ await runner.run(graph, {slot.response_key: slot.answer}, workflow_id="refund-c-
 
 A [`RunHome`](host.md) settles through this same seam but owns the surrounding transaction, so it commits **more** in the same unit of work: the answer plus the submission's re-admission, which is what makes a hosted run continue on its own. See [Answering a Pause](host.md#answering-a-pause).
 
-In a loop, a question that takes no inputs can be asked again after a resume, and the answer you just gave to a later question can be lost.
-
 ## Backend Comparison
 
 | | `SqliteCheckpointer` | `MemoryCheckpointer` |

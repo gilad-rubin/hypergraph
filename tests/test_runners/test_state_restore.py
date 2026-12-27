@@ -6,7 +6,8 @@ import pytest
 
 from hypergraph import Graph, node
 from hypergraph.checkpointers.types import StepRecord, StepStatus
-from hypergraph.nodes.gate import END, route
+from hypergraph.nodes.base import _EMIT_SENTINEL
+from hypergraph.nodes.gate import END, ifelse, route
 from hypergraph.runners._shared.state import GraphState
 from hypergraph.runners._shared.state_restore import initialize_state_with_checkpoint
 from hypergraph.runners._shared.value_resolution import ValueSource, _state_value_satisfies_input, get_value_source
@@ -131,6 +132,93 @@ def test_a_copied_state_keeps_its_own_acted_on_targets() -> None:
     state.copy().acted_on["choose"].add("reader")
 
     assert state.acted_on == {"choose": {"writer"}}
+
+
+class _ArrayLike:
+    """Compares elementwise, so asking whether two of them differ raises, as a numpy array does."""
+
+    def __ne__(self, other: object) -> _ArrayLike:  # type: ignore[override]
+        return self
+
+    def __bool__(self) -> bool:
+        raise ValueError("The truth value of an array is ambiguous")
+
+
+ARRAY = _ArrayLike()
+
+
+@pytest.mark.parametrize(
+    ("values", "version"),
+    [
+        pytest.param(["a", "a", "a"], 1, id="equal"),
+        pytest.param(["a", "a", "b"], 2, id="changed_last"),
+        pytest.param(["a", "b", "a"], 3, id="changed_back"),
+        pytest.param([None, None], 1, id="none"),
+        pytest.param([ARRAY, ARRAY], 1, id="the_same_array"),
+        pytest.param([_ArrayLike(), _ArrayLike()], 2, id="another_array"),
+        pytest.param([_EMIT_SENTINEL, _EMIT_SENTINEL], 2, id="an_emit_always_counts"),
+    ],
+)
+def test_replay_moves_a_version_as_the_live_run_did(values, version) -> None:
+    @node(output_name="value")
+    def writer(seed: int) -> int:
+        return seed
+
+    live = GraphState()
+    steps = []
+    for index, value in enumerate(values):
+        live.update_value("value", value)
+        steps.append(
+            StepRecord(
+                run_id="run",
+                superstep=index,
+                node_name="writer",
+                index=index,
+                status=StepStatus.COMPLETED,
+                input_versions={},
+                values={"value": value},
+            )
+        )
+
+    state = initialize_state_with_checkpoint(graph=Graph([writer]), checkpoint_values={"value": values[-1]}, runtime_values={}, steps=steps)
+
+    assert state.versions["value"] == live.versions["value"] == version
+    assert state.node_executions["writer"].output_versions == {"value": version}
+
+
+def test_a_write_after_one_whose_row_is_gone_counts_as_a_change() -> None:
+    """``retention="latest"`` folded the write of "b" that ``reader`` read, so the "a" before it is no evidence that nothing changed."""
+
+    @ifelse(when_true="first", when_false="second")
+    def pick(flag: bool) -> bool:
+        return flag
+
+    @node(output_name="value")
+    def first() -> str:
+        return "a"
+
+    @node(output_name="value")
+    def second() -> str:
+        return "b"
+
+    @node(output_name="report")
+    def reader(value: str) -> str:
+        return value
+
+    def step(index: int, node_name: str, input_versions: dict, values: dict) -> StepRecord:
+        return StepRecord(
+            run_id="run", superstep=index, node_name=node_name, index=index, status=StepStatus.COMPLETED, input_versions=input_versions, values=values
+        )
+
+    state = initialize_state_with_checkpoint(
+        graph=Graph([pick, first, second, reader]),
+        checkpoint_values={"value": "a", "report": "b"},
+        runtime_values={},
+        steps=[step(1, "first", {}, {"value": "a"}), step(4, "reader", {"value": 2}, {"report": "b"}), step(6, "second", {}, {"value": "a"})],
+    )
+
+    assert state.versions["value"] == 3
+    assert state.node_executions["reader"].input_versions == {"value": 2}
 
 
 def test_compacted_replay_keeps_output_versions_on_the_state_counter() -> None:
@@ -271,7 +359,7 @@ def test_compacted_replay_gives_every_last_producer_the_state_version() -> None:
         steps=steps,
     )
 
-    assert state.versions == {"total": 3, "doubled": 3, "_decide": 2}
+    assert state.versions == {"total": 3, "doubled": 3, "_decide": 1}
 
     # Every name's LAST producer records the version the state ended up with.
     last_producers = {name: step.node_name for step in steps for name in (step.values or {}) if step.node_name != "__retained_state__"}

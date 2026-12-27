@@ -528,6 +528,7 @@ def apply_node_result(
         duration_ms=duration_ms,
         cached=cached,
         sequence=sequence,
+        child_run_id=state.graphnode_child_run_ids.get(node.name),
     )
 
     state.acted_on.pop(node.name, None)
