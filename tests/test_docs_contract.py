@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import ast
 import inspect
+import re
+from collections import Counter
+from functools import cache
 from pathlib import Path
 from typing import get_args, get_type_hints
+
+from markdown_it import MarkdownIt
 
 from hypergraph import (
     AsyncHandle,
@@ -110,6 +115,34 @@ def _parameter_names(function: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[
     if arguments.kwarg is not None:
         names.append(arguments.kwarg.arg)
     return tuple(names)
+
+
+@cache
+def _anchors_and_links(page: Path) -> tuple[set[str], list[str]]:
+    anchors, links, slugs = set(), [], Counter()
+    tokens = MarkdownIt().parse(page.read_text(encoding="utf-8"))
+    for opening, token in zip(tokens, tokens[1:], strict=False):
+        children = token.children or []
+        links += [child.attrs["href"] for child in children if child.type == "link_open"]
+        html = "".join(part.content for part in (token, *children) if part.type.startswith("html"))
+        anchors.update(re.findall(r'\bid="([^"]+)"', html))
+        if opening.type == "heading_open":
+            text = "".join(child.content for child in children if child.type in ("text", "code_inline"))
+            slug = re.sub(r"[^\w\- ]", "", text.lower()).replace(" ", "-")
+            anchors.add(f"{slug}-{slugs[slug]}" if slugs[slug] else slug)
+            slugs[slug] += 1
+    return anchors, links
+
+
+def test_relative_doc_links_target_existing_anchors() -> None:
+    broken = []
+    for page in (ROOT / "README.md", *(ROOT / "docs").rglob("*.md")):
+        for link in _anchors_and_links(page)[1]:
+            path, _, anchor = link.partition("#")
+            target = (page.parent / path).resolve() if path else page
+            if anchor and "://" not in path and target.suffix == ".md" and not (target.is_file() and anchor in _anchors_and_links(target)[0]):
+                broken.append(f"{page.relative_to(ROOT)}: {link}")
+    assert not broken, "\n".join(broken)
 
 
 def test_no_changelog_release_repeats_a_section_heading() -> None:
