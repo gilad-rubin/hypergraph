@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import pytest
+
 from hypergraph import Graph, node
 from hypergraph.checkpointers.types import StepRecord, StepStatus
 from hypergraph.nodes.gate import END, route
+from hypergraph.runners._shared.state import GraphState
 from hypergraph.runners._shared.state_restore import initialize_state_with_checkpoint
 from hypergraph.runners._shared.value_resolution import ValueSource, _state_value_satisfies_input, get_value_source
 
@@ -69,6 +72,7 @@ def test_checkpoint_replay_is_ordered_single_pass_with_exact_state() -> None:
     assert state.values == {"seed": 9, "value": 20}
     assert state.versions == {"seed": 4, "value": 2}
     assert state.routing_decisions == {"choose": ["writer", END]}
+    assert state.acted_on == {"choose": {"writer"}}
     assert "ignored_failure" not in state.node_executions
 
     latest_writer = state.node_executions["writer"]
@@ -80,6 +84,53 @@ def test_checkpoint_replay_is_ordered_single_pass_with_exact_state() -> None:
     routing_execution = state.node_executions["choose"]
     assert routing_execution.output_versions == {}
     assert routing_execution.sequence == 4
+
+
+@pytest.mark.parametrize(
+    ("writer_status", "decision"),
+    [
+        pytest.param(StepStatus.COMPLETED, [END], id="writer_ran"),
+        pytest.param(None, ["writer", END], id="writer_has_not_run_yet"),
+        pytest.param(StepStatus.FAILED, ["writer", END], id="writer_failed"),
+        pytest.param(StepStatus.PAUSED, ["writer", END], id="writer_paused"),
+    ],
+)
+def test_an_unchanged_restore_consumes_only_the_targets_that_completed(writer_status, decision) -> None:
+    @node(output_name="value")
+    def writer(seed: int) -> int:
+        return seed
+
+    @route(targets=["writer", END])
+    def choose(value: int) -> str | list[str]:
+        return "writer"
+
+    def step(superstep: int, node_name: str, status: StepStatus, **fields) -> StepRecord:
+        return StepRecord(run_id="run", superstep=superstep, node_name=node_name, index=superstep, status=status, **fields)
+
+    steps = [
+        step(0, "writer", StepStatus.COMPLETED, input_versions={"seed": 1}, values={"value": 10}),
+        step(1, "choose", StepStatus.COMPLETED, input_versions={"value": 1}, values={"_choose": ["writer", "END"]}, decision=["writer", "END"]),
+    ]
+    if writer_status is not None:
+        steps.append(step(2, "writer", writer_status, input_versions={"seed": 1}, values={"value": 20}))
+
+    state = initialize_state_with_checkpoint(
+        graph=Graph([writer, choose], entrypoint="writer"),
+        checkpoint_values={"seed": 1, "value": 20, "_choose": ["writer", "END"]},
+        runtime_values={},
+        steps=steps,
+    )
+
+    assert state.routing_decisions == {"choose": decision}
+    assert state.acted_on == {}
+
+
+def test_a_copied_state_keeps_its_own_acted_on_targets() -> None:
+    state = GraphState(acted_on={"choose": {"writer"}})
+
+    state.copy().acted_on["choose"].add("reader")
+
+    assert state.acted_on == {"choose": {"writer"}}
 
 
 def test_compacted_replay_keeps_output_versions_on_the_state_counter() -> None:

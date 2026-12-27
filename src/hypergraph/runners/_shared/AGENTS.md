@@ -90,6 +90,20 @@ orphaned decision from resurrecting after the upstream exclusion is consumed.
 END decisions are never deleted: they activate nothing and stay as terminal
 markers.
 
+**Restored decisions**: a step row holds the decision its gate made, before any
+target consumed it. A target has acted on it iff it has a `COMPLETED` row after
+the gate's latest `COMPLETED` row (`PAUSED` and `FAILED` do not count).
+An `@ifelse` decision is read from its saved bool through the current graph's
+targets, never from the saved target name, so a fork onto a changed graph
+follows the branches that graph has.
+`settle_restored_decisions` first drops orphans, because consuming an upstream
+exclusion first would revive them, then consumes the acted-on targets through
+the same `_consume_decision` as `apply_node_result`. When a resume changes an
+input other than a waiting answer, the decision stays and `GraphState.acted_on`
+marks those targets instead: they stay activated, so one that reads the changed
+input can run, but the decision alone no longer re-triggers them. A gate that
+completes again clears its entry.
+
 **Gate-first re-evaluation** (issue #220, review round 2): when a controlling
 gate is scheduled to re-execute — the same `_needs_execution` signal that
 clears the gate's own stale decision — gates below it in the control chain

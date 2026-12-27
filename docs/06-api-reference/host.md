@@ -2281,15 +2281,14 @@ is the crash boundary:
 
 | Where the step was when the worker died | On resume |
 |---|---|
-| In a superstep that was saved | Its result is reused and it does not run again, except as below |
+| In a superstep that was saved | Its result is reused and it does not run again, also when a gate chose it. A step with `wait_for` can be an exception, below |
 | In the interrupted superstep, still running | Runs again |
 | In the interrupted superstep, already finished beside a slower step | Runs again: its result was not saved yet. This is by design; its boundary reads [`SETTLED_UNRECORDED`](checkpointers.md#pending-node-boundaries-internal) |
 
-**Known gap: a step a gate chose can run again even though it was saved.**
-Resume restores the gate's last decision as if it had not been acted on, so the
-step that `@ifelse` or `@route` last chose runs once more on each resume, after
-a crash and also after [an answered pause](#answering-a-pause). If its new
-result differs from the saved one, the saved steps that read it run again too.
+**Known gap: a step with `wait_for` can run again even though it was saved.**
+Resume does not restore which value the step last waited for, so it reads as
+new. A step that no gate controls runs again. A gate with `wait_for` decides
+again, and the step it chooses runs again too.
 
 So a step that acts outside the graph (an email, a payment, a paid model call)
 happens at least once, not exactly once. Make repeating it harmless: send an
