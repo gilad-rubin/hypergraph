@@ -182,6 +182,9 @@ class GraphState:
         versions: Version number for each value (incremented on update)
         node_executions: History of node executions (for staleness detection)
         routing_decisions: Routing decisions made by gate nodes
+        acted_on: Per gate, the targets of the decision it still holds that
+            already ran on it. Only a checkpoint resumed with a changed input
+            has any: such a target runs again only if an input it reads changed.
         stopped: Whether a cooperative stop was requested during this run.
             Runtime-only: checkpoint restores start fresh (False).
         stop_info: Optional metadata passed to ``runner.stop(info=...)``.
@@ -197,6 +200,7 @@ class GraphState:
     versions: dict[str, int] = field(default_factory=dict)
     node_executions: dict[str, NodeExecution] = field(default_factory=dict)
     routing_decisions: dict[str, Any] = field(default_factory=dict)
+    acted_on: dict[str, set[str]] = field(default_factory=dict)
     resume_values: frozenset[str] = frozenset()
     stopped: bool = False
     stop_info: Any = None
@@ -275,6 +279,7 @@ class GraphState:
                 for k, v in self.node_executions.items()
             },
             routing_decisions=dict(self.routing_decisions),
+            acted_on={gate_name: set(targets) for gate_name, targets in self.acted_on.items()},
             resume_values=frozenset(self.resume_values),
             stopped=self.stopped,
             stop_info=self.stop_info,

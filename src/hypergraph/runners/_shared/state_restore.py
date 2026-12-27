@@ -274,8 +274,8 @@ def initialize_state_with_checkpoint(
         reads). The retention carrier is excluded — it is a fold marker, not an
         execution, and nothing may start attributing folded values to it.
     """
-    from hypergraph.nodes.gate import END as _END
-    from hypergraph.nodes.gate import IfElseNode, RouteNode
+    from hypergraph.nodes.gate import GateNode
+    from hypergraph.runners._shared.readiness import _is_node_activated_by_decision, settle_restored_decisions
 
     state = GraphState()
     state.values = coerce_checkpoint_values(graph, checkpoint_values)
@@ -290,6 +290,8 @@ def initialize_state_with_checkpoint(
         (step for step in steps if step.status == StepStatus.COMPLETED),
         key=lambda step: (step.superstep, step.index),
     )
+    state.routing_decisions = _decisions_without_a_row(graph, state.values, {step.node_name for step in completed_steps})
+    acted_on: dict[str, set[str]] = {}
     for step in completed_steps:
         input_versions = dict(step.input_versions or {})
         step_values = dict(step.values or {})
@@ -313,13 +315,12 @@ def initialize_state_with_checkpoint(
             cached=step.cached,
             sequence=step.index,
         )
-        if step.decision is not None:
-            decision = step.decision
-            if decision == "END":
-                decision = _END
-            elif isinstance(decision, list):
-                decision = [_END if target == "END" else target for target in decision]
-            state.routing_decisions[step.node_name] = decision
+        if isinstance(graph._nodes.get(step.node_name), GateNode):
+            state.routing_decisions[step.node_name] = _decode_decision(step.decision)
+            acted_on[step.node_name] = set()
+        for gate_name in graph.controlled_by.get(step.node_name, []):
+            if _is_node_activated_by_decision(step.node_name, state.routing_decisions.get(gate_name)):
+                acted_on.setdefault(gate_name, set()).add(step.node_name)
 
     state.versions = versions
 
@@ -331,29 +332,48 @@ def initialize_state_with_checkpoint(
         if execution is not None and output_name in execution.output_versions:
             execution.output_versions[output_name] = versions[output_name]
 
-    # Gate routing is derivable from internal gate output values.
-    for node in graph._nodes.values():
-        gate_out = f"_{node.name}"
-        if gate_out not in state.values:
-            continue
-        if isinstance(node, IfElseNode):
-            state.routing_decisions[node.name] = node.when_true if bool(state.values[gate_out]) else node.when_false
-        elif isinstance(node, RouteNode):
-            routed = state.values[gate_out]
-            state.routing_decisions[node.name] = _END if routed == "END" else routed
-
     type_map = _build_output_type_map(graph)
     answer_names = _waiting_answers(graph, steps)
+    inputs_changed = False
     for name in list(runtime_values):
         hint = type_map.get(name)
         if hint is not None:
             runtime_values[name] = _coerce_value(runtime_values[name], hint)
         if name in answer_names:
             state.pending_answers[name] = state.get_version(name) + 1
+        restored_version = state.get_version(name)
         state.update_value(name, runtime_values[name])
+        if name not in answer_names and state.get_version(name) != restored_version:
+            inputs_changed = True
+    settle_restored_decisions(graph, state, acted_on, inputs_changed=inputs_changed)
     state.resume_values = frozenset(runtime_values) if is_interrupt_resume_payload(graph, runtime_values) else frozenset()
 
     return state
+
+
+def _decode_decision(saved: Any) -> Any:
+    """Turn a saved routing decision back into the one the gate made."""
+    from hypergraph.nodes.gate import END
+
+    if isinstance(saved, list):
+        return [END if target == "END" else target for target in saved]
+    return END if saved == "END" else saved
+
+
+def _decisions_without_a_row(graph: Graph, values: dict[str, Any], completed_nodes: set[str]) -> dict[str, Any]:
+    """Read the decisions of gates whose completed row is gone from their saved routing values."""
+    from hypergraph.nodes.gate import IfElseNode, RouteNode
+
+    decisions: dict[str, Any] = {}
+    for node in graph._nodes.values():
+        routing_value = f"_{node.name}"
+        if node.name in completed_nodes or routing_value not in values:
+            continue
+        if isinstance(node, IfElseNode):
+            decisions[node.name] = node.when_true if bool(values[routing_value]) else node.when_false
+        elif isinstance(node, RouteNode):
+            decisions[node.name] = _decode_decision(values[routing_value])
+    return decisions
 
 
 def generate_workflow_id() -> str:

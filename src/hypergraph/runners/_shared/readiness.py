@@ -432,6 +432,33 @@ def _drop_orphaned_decisions(state: GraphState, cut_gates: set[str]) -> None:
             del state.routing_decisions[gate_name]
 
 
+def _consume_decision(state: GraphState, gate_name: str, target_name: str) -> None:
+    """Remove a target that ran from its gate's decision."""
+    decision = state.routing_decisions.get(gate_name)
+    if isinstance(decision, list):
+        remaining = [target for target in decision if target != target_name]
+        if remaining:
+            state.routing_decisions[gate_name] = remaining
+        else:
+            del state.routing_decisions[gate_name]
+    elif _is_node_activated_by_decision(target_name, decision):
+        del state.routing_decisions[gate_name]
+
+
+def settle_restored_decisions(graph: Graph, state: GraphState, acted_on: dict[str, set[str]], *, inputs_changed: bool) -> None:
+    """Consume the restored decisions their targets already ran on, orphans first.
+
+    A changed input keeps them, marked in ``state.acted_on``, so a chosen target that reads it can run again.
+    """
+    _drop_orphaned_decisions(state, _compute_cut_gates(graph, state, _build_controls_map(graph)))
+    if inputs_changed:
+        state.acted_on = {gate_name: targets for gate_name, targets in acted_on.items() if targets and gate_name in state.routing_decisions}
+        return
+    for gate_name, targets in acted_on.items():
+        for target_name in targets:
+            _consume_decision(state, gate_name, target_name)
+
+
 def _clear_stale_gate_decisions(graph: Graph, state: GraphState) -> None:
     """Clear routing decisions for gates that will re-execute.
 
@@ -503,19 +530,9 @@ def apply_node_result(
         sequence=sequence,
     )
 
+    state.acted_on.pop(node.name, None)
     for gate_name in graph.controlled_by.get(node.name, []):
-        decision = state.routing_decisions.get(gate_name)
-        if decision is None:
-            continue
-        if isinstance(decision, list):
-            remaining = [target for target in decision if target != node.name]
-            if remaining:
-                state.routing_decisions[gate_name] = remaining
-            else:
-                del state.routing_decisions[gate_name]
-            continue
-        if _is_node_activated_by_decision(node.name, decision):
-            del state.routing_decisions[gate_name]
+        _consume_decision(state, gate_name, node.name)
 
 
 def _is_node_ready(
@@ -664,6 +681,8 @@ def _needs_execution(node: HyperNode, graph: Graph, state: GraphState) -> bool:
 def _has_pending_activation(node: HyperNode, graph: Graph, state: GraphState) -> bool:
     """Check if a gate routing decision is actively targeting this node."""
     for gate_name in graph.controlled_by.get(node.name, []):
+        if node.name in state.acted_on.get(gate_name, ()):
+            continue
         decision = state.routing_decisions.get(gate_name)
         if decision is not None and _is_node_activated_by_decision(node.name, decision):
             return True

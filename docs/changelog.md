@@ -434,6 +434,12 @@ was recreated, so they are not links.
 
 ### Fixed
 
+- **A saved step that a gate chose does not run again on resume.** Resuming a run brought back the gate's last decision as
+  if nothing had acted on it, so the step `@ifelse` or `@route` last chose ran once more after a crash, a failure, an
+  answered pause, a retry or a fork, and so did the steps that read a changed result. A target that completed after its
+  gate now counts as done. A multi-target decision runs only the targets that had not completed, and a fork that changes
+  an input still runs the chosen step when that step reads the change.
+
 - **A loop takes an answer that repeats.** An interrupt's answer equal to the one before it was treated as no change, so
   the loop's next node did not run and the run completed early: `["again", "again", "again"]` ended after two rounds. In a
   checkpointed loop that asks one question, at the root or in a nested graph, an answer that repeats now moves the loop
