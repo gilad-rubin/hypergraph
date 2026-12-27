@@ -314,6 +314,19 @@ def test_a_filtered_call_fetches_its_matches_and_never_the_table(tmp_path, monke
     assert max(costs[0]) <= 4, "three keys match, and one of them holds two generations"
 
 
+def test_a_limited_read_that_matches_nothing_sends_no_empty_list(store, reshelved, documents, jobs, monkeypatch):
+    reads = _record_reads(store, monkeypatch)
+
+    assert jobs.rows({"state": "never"}, limit=2) == []
+    assert jobs.rows({"state": "never"}, limit=2, columns=["note"]) == []
+    assert documents.rows({"owner": "nobody"}, limit=2) == []
+    assert reshelved.rows({"shelf": "never"}, limit=2) == []
+    assert reshelved.rows({"owner": "nobody"}, limit=2) == []
+    assert reshelved.rows({"shelf": "front", "page_id": "p0"}, parent="d1", limit=2) == [], "only an older generation matches"
+    assert len(reads) >= 6
+    assert not [where for where, _count in reads for _column, op, value in where if op == "in" and not value]
+
+
 def test_a_large_match_is_looked_up_in_bounded_lists(store, jobs, monkeypatch):
     ids = [f"k{index:04d}" for index in range(2_300)]
     store.write_rows("job", [{"job_id": job, "state": "bulk", "note": "old", "_write_gen": 5} for job in ids])

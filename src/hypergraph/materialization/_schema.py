@@ -234,7 +234,8 @@ def _output_type(node: Any, name: str) -> Any:
 def bare_type(hint: Any) -> tuple[Any, bool]:
     """A type hint without ``Annotated`` and ``| None``, and whether it accepts ``None``.
 
-    A ``Literal`` whose values share one scalar type reads as that type.
+    A ``Literal`` whose values share one scalar type reads as that type, string enum members as ``str``,
+    and a bare ``typing.List`` as ``list``.
     """
     origin, args = typing.get_origin(hint), typing.get_args(hint)
     if origin is typing.Annotated:
@@ -244,9 +245,11 @@ def bare_type(hint: Any) -> tuple[Any, bool]:
         if len({tp for tp, _ in members}) == 1:
             return members[0][0], len(members) < len(args) or any(nullable for _, nullable in members)
     if origin is typing.Literal:
-        value_types = {type(value) for value in args if value is not None}
+        value_types = {str if isinstance(value, str) else type(value) for value in args if value is not None}
         if len(value_types) == 1 and value_types <= {str, int, float, bool, bytes}:
             return value_types.pop(), None in args
+    if origin is list and not args:
+        return list, False
     return hint, False
 
 
@@ -275,8 +278,8 @@ def _unstorable(path: str, reason: str, fix: str = "declare the field as one of 
     return TypeError(
         f"HyperTable cannot store {path}.\n\n"
         f"{reason}\n\n"
-        "A model or dataclass is stored field by field: str, int, float, bool, a Literal whose values are all one of those, "
-        "another model or dataclass, a list of those, and any of them `| None`.\n\n"
+        "A model or dataclass is stored field by field: str, int, float, bool, a Literal whose values are all one of those "
+        "(string enum members count as str), another model or dataclass, a list of those, and any of them `| None`.\n\n"
         f"How to fix: {fix}."
     )
 
@@ -358,7 +361,8 @@ def python_type_to_arrow(tp: Any) -> Any:
     if origin is typing.Literal:
         raise TypeError(
             f"HyperTable cannot store a column of type {inspect.formatannotation(tp)}.\n\n"
-            "A Literal column is stored as the one type its values share: str, int, float, bool or bytes, with or without None.\n\n"
+            "A Literal column is stored as the one type its values share: str, int, float, bool or bytes, with or without None. "
+            "Members of a string enum count as str; members of any other enum have no column type.\n\n"
             "How to fix: give every value of the Literal the same one of those types, or declare the column as str and return text."
         )
     return pa.utf8()

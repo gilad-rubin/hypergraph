@@ -57,10 +57,13 @@ may be `| None`.
 
 - **What a field can be:** `str`, `int`, `float`, `bool`, a `Literal` whose
   values are all one of those, another model or dataclass, a `list` of any of
-  these, and any of them `| None`. Any other type, a `Literal` of several types, a field with `exclude=True`, a model that contains itself, a
-  `RootModel` and a model with `extra="allow"` raise `TypeError` on the table's
-  first use, before the store is opened. The message names the field by its
-  path, such as `Outline.sections[].created`.
+  these, and any of them `| None`. In a `Literal`, members of a string enum
+  (`StrEnum`, or `class Mode(str, Enum)`) count as `str`. Any other type, a
+  `Literal` of several types or of other enum members, a field with
+  `exclude=True`, a model that contains itself, a `RootModel` and a model with
+  `extra="allow"` raise `TypeError` on the table's first use, before the store
+  is opened. The message names the field by its path, such as
+  `Outline.sections[].created`.
 - **What is stored:** the declared fields and their values. An alias, a custom
   serializer and a computed field change nothing.
 - **What reads return:** plain dicts and lists.
@@ -72,9 +75,11 @@ may be `| None`.
   equal dict and the stored value count as the same value.
 
 A column of its own declared as a `Literal` is stored as the type its values
-share, so `Literal[1, 2]` is an integer column. `None` may stand among the
-values. A `Literal` of several types, or of enum members, raises `TypeError` on
-the table's first use.
+share, so a new `Literal[1, 2]` column holds integers. A column that already
+exists keeps the type it was created with. `None` may stand among the values.
+Members of a string enum are stored as their text and read back as plain `str`.
+A `Literal` of several types, or of members of a plain `Enum` or an `IntEnum`,
+raises `TypeError` on the table's first use.
 
 A LanceDB column keeps the fields the model had when the column was created.
 After you add a field, a write that holds it raises `ValueError` instead of

@@ -77,11 +77,13 @@ def dedup_child_rows(rows: list[dict[str, Any]], identity: str) -> list[dict[str
 
 
 def _key_lookups(rows: Iterable[Mapping[str, Any]], key: tuple[str, ...]) -> Iterator[list[tuple[str, str, Any]]]:
-    """Predicates that find every stored generation of the keys of ``rows``, at most ``_KEYS_PER_READ`` keys each."""
+    """Predicates that find every stored generation of the keys of ``rows``: ``_KEYS_PER_READ`` keys at most, never an empty list."""
     keyed = list(rows)
-    for start in range(0, max(len(keyed), 1), _KEYS_PER_READ):
+    for start in range(0, len(keyed), _KEYS_PER_READ):
         chunk = keyed[start : start + _KEYS_PER_READ]
-        yield [(column, "in", [value for value in dict.fromkeys(row.get(column) for row in chunk) if value is not None]) for column in key]
+        lookup = [(column, "in", [value for value in dict.fromkeys(row.get(column) for row in chunk) if value is not None]) for column in key]
+        if all(values for _column, _op, values in lookup):
+            yield lookup
 
 
 def read_newest_rows(
@@ -139,6 +141,9 @@ def read_newest_rows(
             break
         window *= 2
     chosen = dict(islice(selected.items(), limit))
+    unlisted_columns = set(requested or ()) - set(physical)
+    if not chosen and unlisted_columns:
+        read(predicate, requested, 0)
     rows: dict[RowKey, dict[str, Any]] = {}
     for lookup in _key_lookups(chosen.values(), key):
         rows.update(_newest_by_key(read([*predicate, *lookup], requested), key))

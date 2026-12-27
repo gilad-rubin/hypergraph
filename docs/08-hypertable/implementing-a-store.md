@@ -94,7 +94,8 @@ the same plain data from both read methods.
 
 `where` is a sequence of `(column, operator, value)` tuples. Implement `eq`,
 `ne`, `lt`, `lte`, `gt`, `gte`, and `in`. Multiple predicates are combined
-with AND.
+with AND. An `in` with an empty list matches no row; build no `IN ()` for it,
+which many backends reject.
 
 The physical child relationship uses `_parent_id`; HyperTable translates the
 public parent identity and performs parent-column joins above the store.
@@ -108,7 +109,8 @@ before deleting the older one. Therefore:
 - logical root reads deduplicate by identity;
 - logical child reads deduplicate by parent identity plus child identity;
 - a filtered read looks each matched row up again by its key, at most 1,000 keys
-  in one `in` list, and drops a row whose newest generation no longer matches;
+  in one `in` list, and drops a row whose newest generation no longer matches. A
+  child lookup carries one list of parents and one of child identities;
 - `max_write_gen()` is durable across process restarts.
 
 A row written before `_write_gen` existed holds none. Treat a missing, null or
