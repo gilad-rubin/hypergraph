@@ -24,8 +24,9 @@ Processors can also travel with the graph itself — see
 
 Events flow through this pipeline:
 
-```text
-Runner emits event → EventDispatcher → each EventProcessor.on_event()
+```mermaid
+flowchart LR
+    runner["Runner"] -- emits event --> dispatcher["EventDispatcher"] -- "on_event()" --> processor["each EventProcessor"]
 ```
 
 Two contracts hold everywhere processors appear:

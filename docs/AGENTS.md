@@ -91,6 +91,15 @@ The same pattern applies at every level of nesting. A graph that processes one c
 - Show error handling, edge cases, and real-world concerns throughout
 - Users need to see how things work in practice, not just happy paths
 
+### Diagrams in Mermaid, Never in Text
+
+Draw a flow or a hierarchy in a `mermaid` fence, not with box characters and arrows. GitHub and the docs site both render it, and the `.md` pages keep the source.
+
+- No `style`, `classDef` or colors, so light and dark both work
+- Use the shapes of `graph.to_mermaid()`: `name["..."]` for a node, `name{{"..."}}` for a gate, `name[["..."]]` for a nested graph, `name(["..."])` for an input or `END`
+- Draw nesting as a `subgraph` inside a `subgraph`
+- Output that a command or `print()` really shows stays a `text` block
+
 ### Keep Framework Comparisons in One Place
 
 **Only mention other frameworks (LangGraph, Hamilton, Prefect, etc.) in the comparison section.**

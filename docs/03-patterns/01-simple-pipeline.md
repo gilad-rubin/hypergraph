@@ -52,12 +52,11 @@ print(result["result"])    # "short_form"
 
 The magic: **output names match input parameters**.
 
-```text
-clean(raw_data) → "cleaned"
-                      ↓
-extract_features(cleaned) → "features"
-                                ↓
-classify(features) → "result"
+```mermaid
+flowchart TB
+    clean["clean(raw_data)"] -- cleaned --> extract_features["extract_features(cleaned)"]
+    extract_features -- features --> classify["classify(features)"]
+    classify --> result(["result"])
 ```
 
 - `clean` produces `"cleaned"`

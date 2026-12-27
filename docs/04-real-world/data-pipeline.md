@@ -11,8 +11,9 @@ A classic Extract-Transform-Load pipeline. No LLMs, just pure data processing. S
 
 ## The Pipeline
 
-```
-extract → validate → transform → enrich → load
+```mermaid
+flowchart LR
+    extract["extract"] --> validate["validate"] --> transform["transform"] --> enrich["enrich"] --> load["load"]
 ```
 
 ## Complete Implementation

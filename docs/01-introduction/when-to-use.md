@@ -16,11 +16,15 @@ Instead of learning one tool for DAGs and another for agents, learn one framewor
 
 Real AI systems aren't flat. They have structure:
 
-```
-Evaluation Loop
-└── Multi-turn Chat (cyclic)
-    └── RAG Pipeline (DAG)
-        └── Embedding (single node)
+```mermaid
+flowchart TB
+    subgraph evaluation ["Evaluation loop"]
+        subgraph chat ["Multi-turn chat (cyclic)"]
+            subgraph rag ["RAG pipeline (DAG)"]
+                embedding["Embedding (single node)"]
+            end
+        end
+    end
 ```
 
 If your workflows have this kind of nesting — DAGs inside cycles, cycles inside DAGs — hypergraph's hierarchical composition is a natural fit.

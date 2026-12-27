@@ -4,10 +4,13 @@ Iteratively improve prompts through testing, evaluation, and feedback. Multiple 
 
 ## The Pattern
 
-```
-Outer loop (human feedback):
-└── Inner loop (variant testing):
-    └── Pipeline under test (the prompt being optimized)
+```mermaid
+flowchart TB
+    subgraph outer ["Outer loop (human feedback)"]
+        subgraph inner ["Inner loop (variant testing)"]
+            pipeline[["Pipeline under test (the prompt being optimized)"]]
+        end
+    end
 ```
 
 This demonstrates hypergraph's natural hierarchy — cycles inside DAGs, DAGs inside cycles, at multiple levels.
@@ -286,10 +289,13 @@ async def main():
 
 ### 1. Multiple Nesting Levels
 
-```
-human_loop (cyclic)
-└── optimization_loop.as_node() (cyclic)
-    └── pipeline (DAG)
+```mermaid
+flowchart TB
+    subgraph human_loop ["human_loop (cyclic)"]
+        subgraph optimization_loop ["optimization_loop.as_node() (cyclic)"]
+            pipeline[["pipeline (DAG)"]]
+        end
+    end
 ```
 
 ### 2. Automated Testing
