@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 from typing import Annotated, Any, ClassVar, Literal, Optional
 
 import pyarrow as pa
@@ -511,8 +512,25 @@ class Loose(BaseModel):
     extras: dict[str, int]
 
 
-class Choice(BaseModel):
-    kind: Literal["a", "b"]
+class Color(Enum):
+    RED = "red"
+
+
+class MixedChoice(BaseModel):
+    kind: Literal["a", 1]
+
+
+class FlagOrCount(BaseModel):
+    kind: Literal[1, True] | None
+
+
+class BytesChoice(BaseModel):
+    kinds: list[Literal[b"x"]]
+
+
+@dataclass
+class EnumChoice:
+    kind: Literal[Color.RED]
 
 
 class Either(BaseModel):
@@ -545,7 +563,10 @@ class Holder:
         (Names, "Names"),
         (Empty, "Empty"),
         (Loose, "Loose.extras"),
-        (Choice, "Choice.kind"),
+        (MixedChoice, "MixedChoice.kind"),
+        (FlagOrCount, "FlagOrCount.kind"),
+        (BytesChoice, "BytesChoice.kinds[]"),
+        (EnumChoice, "EnumChoice.kind"),
         (Either, "Either.value"),
         (BareList, "BareList.items"),
         (Hidden, "Hidden.draft"),
@@ -579,8 +600,147 @@ def test_a_shape_no_column_holds_is_refused_by_path_before_any_io(tmp_path, decl
         (Any, pa.utf8()),
         (list[Box], pa.list_(pa.struct([("left", pa.float64()), ("label", pa.utf8())]))),
         (Verdict, pa.struct([("good", pa.bool_()), ("reasons", pa.list_(pa.utf8()))])),
+        (Literal["a", "b"], pa.utf8()),
+        (Literal["a"] | None, pa.utf8()),
+        (Literal["a", None], pa.utf8()),
+        (Literal["a"] | Literal["b"] | None, pa.utf8()),
+        (Literal[1, 2], pa.int64()),
+        (Literal[1, None], pa.int64()),
+        (Literal[1] | int, pa.int64()),
+        (Literal[True, False], pa.bool_()),
+        (Literal[0.5, 1.5], pa.float64()),
+        (Literal[b"x"], pa.large_binary()),
+        (Annotated[Literal[1, 2] | None, "level"], pa.int64()),
+        (list[Literal["a", "b"]], pa.list_(pa.utf8())),
+        (list[Literal["a"] | None] | None, pa.list_(pa.utf8())),
+        (list[Literal[1, 2]], pa.list_(pa.int64())),
+        (list[Annotated[Literal[True, False], "flag"]], pa.list_(pa.bool_())),
+        (list[Literal[0.5]], pa.list_(pa.float32())),
     ],
     ids=str,
 )
 def test_the_arrow_type_of_a_declared_type(declared, stored):
     assert python_type_to_arrow(declared) == stored
+
+
+@pytest.mark.parametrize(
+    "declared",
+    [Literal["a", 1], Literal[1, True], Literal[1, 2.5] | None, Literal[Color.RED], list[Literal["a", 1]], list[Literal[1, True, None]]],
+    ids=str,
+)
+def test_a_literal_with_no_one_column_type_is_refused_before_any_io(tmp_path, declared):
+    def produce(text):
+        raise AssertionError("never runs")
+
+    produce.__annotations__ = {"text": str, "return": declared}
+    table = Graph([node(output_name="made")(produce)]).as_table(identity="doc_id", store=LanceDBStore(tmp_path / "never"))
+
+    with pytest.raises(TypeError, match="cannot store a column of type .*Literal"):
+        table.count()
+    assert not (tmp_path / "never").exists()
+
+
+@dataclass
+class Signature:
+    by: Literal["ann", "bob"]
+    copies: Literal[1, 2] = 1
+
+
+class Order(BaseModel):
+    kind: Literal["note", "order"]
+    level: Literal[1, 2]
+    urgent: Literal[True, False]
+    ratio: Literal[0.5, 1.5]
+    lang: Literal["he", "en"] | None = None
+    desk: Literal["left", None]
+    sent: Annotated[Literal["air", "sea"], "how"] = "air"
+    marks: list[Literal["a", "b"]] = []
+    signatures: list[Signature] = []
+
+
+@node(output_name="order")
+def read_order(text: str, mode: Literal["fast", "slow"]) -> Order:
+    CALLS.append("read_order")
+    signatures = [Signature(by="ann"), Signature(by="bob", copies=2)]
+    return Order(kind="order", level=2, urgent=True, ratio=1.5, desk=None, marks=["b", "a"], signatures=signatures)
+
+
+@node(output_name="summary")
+def summarize_order(order: Order, suffix: str) -> Literal["order!", "order?"]:
+    CALLS.append("summarize_order")
+    assert isinstance(order, Order) and all(isinstance(signature, Signature) for signature in order.signatures)
+    return f"{order.kind}{suffix}"
+
+
+@node(output_name="level")
+def read_level(text: str) -> Literal[1, 2] | None:
+    return {"one": 1, "two": 2}.get(text)
+
+
+@node(output_name="flagged")
+def read_flag(text: str) -> Literal[True, False]:
+    return text == "two"
+
+
+@node(output_name="letters")
+def read_letters(text: str) -> list[Literal["a", "b"]]:
+    return ["b", "a"][: len(text) - 2]
+
+
+@node(output_name="counts")
+def read_counts(text: str) -> list[Literal[1, 2]]:
+    return [2, 1][: len(text) - 2]
+
+
+@node(output_name="switches")
+def read_switches(text: str) -> list[Literal[True, False]]:
+    return [True, False][: len(text) - 2]
+
+
+def test_literal_fields_and_columns_keep_their_values_and_types_across_a_reopen(open_store):
+    nodes = [read_order, summarize_order, read_level, read_flag, read_letters, read_counts, read_switches]
+    Graph(nodes).as_table(identity="doc_id", store=open_store()).insert(
+        [{"doc_id": "d1", "text": "one", "mode": "fast", "suffix": "!"}, {"doc_id": "d2", "text": "none", "mode": "slow", "suffix": "!"}]
+    )
+    CALLS.clear()
+
+    table = Graph(nodes).as_table(identity="doc_id", store=open_store())
+    first, second = table.rows()
+    assert first["order"] == {
+        "kind": "order",
+        "level": 2,
+        "urgent": True,
+        "ratio": 1.5,
+        "lang": None,
+        "desk": None,
+        "sent": "air",
+        "marks": ["b", "a"],
+        "signatures": [{"by": "ann", "copies": 1}, {"by": "bob", "copies": 2}],
+    }
+    assert first["order"]["urgent"] is True and type(first["order"]["level"]) is int
+    assert (first["level"], first["flagged"], first["letters"], first["switches"]) == (1, False, ["b"], [True])
+    assert (second["level"], second["flagged"], second["letters"], second["switches"]) == (None, False, ["b", "a"], [True, False])
+    assert type(first["level"]) is int and first["flagged"] is False and first["switches"][0] is True
+    assert (first["counts"], second["counts"]) == ([2], [2, 1]) and type(first["counts"][0]) is int
+    assert [row["doc_id"] for row in table.rows([("level", "lt", 2)])] == ["d1"]
+
+    table.update("d1", suffix="?")
+    assert CALLS == ["summarize_order"], "the stored order came back as its model"
+    assert table.get("d1")["summary"] == "order?"
+
+
+def test_an_existing_table_gains_literal_columns(open_store):
+    Graph([read_level]).as_table(identity="doc_id", store=open_store()).insert(
+        [{"doc_id": "d1", "text": "one", "tone": "calm"}, {"doc_id": "d2", "text": "two", "tone": "calm"}]
+    )
+
+    @node(output_name="double")
+    def double(level: int) -> Literal[2, 4]:
+        return level * 2
+
+    grown = Graph([read_level, double, read_flag]).as_table(identity="doc_id", store=open_store())
+    grown.rederive("double", missing_only=True)
+    grown.rederive("flagged", missing_only=True)
+
+    assert [(row["double"], row["flagged"], row["tone"]) for row in grown.rows()] == [(2, False, "calm"), (4, True, "calm")]
+    assert type(grown.get("d1")["double"]) is int

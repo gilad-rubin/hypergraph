@@ -6,8 +6,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from hypergraph.materialization._branch_registry import load_branch_records
+from hypergraph.materialization._commit import drop_superseded_hits
 from hypergraph.materialization._provenance import Provenance
-from hypergraph.materialization._schema import TableSpec, is_internal_column
+from hypergraph.materialization._schema import PARENT_LINK_COLUMN, TableSpec, is_internal_column
 
 
 def _where_predicate(where: Any) -> list[tuple[str, str, Any]]:
@@ -42,6 +43,15 @@ class IndexPolicy:
                 return child_spec
         known = [self._spec.name, *(child_spec.name for child_spec in self._spec.children)]
         raise ValueError(f"unknown table {on!r} for index; expected one of {known}")
+
+    def _row_key(self, table: str) -> tuple[str, ...] | None:
+        """The columns that identify one logical row of an indexed table, or ``None`` for a table no spec or branch names."""
+        if table == self._spec.name:
+            return (self._spec.identity,)
+        identities = {child_spec.name: child_spec.identity for child_spec in self._spec.children}
+        for record in load_branch_records(self._store, self._spec.name).values():
+            identities.update((grain.physical_table, grain.identity) for grain in record.grains.values())
+        return (PARENT_LINK_COLUMN, identities[table]) if table in identities else None
 
     def _recipe_fingerprint(self, spec: TableSpec, vector: str) -> str | None:
         for column in self._provenance.derived_columns(spec):
@@ -174,10 +184,17 @@ class IndexPolicy:
             raise KeyError(f"no index named {index!r}; known indexes: {sorted(indexes)}")
         index_spec = indexes[index]
         combined_where = [*_where_predicate(index_spec.get("rows")), *_where_predicate(where)]
-        return self._store.search(
-            index_spec["on"],
-            query_vector=list(query_vector),
-            vector_column=index_spec["vector"],
-            where=combined_where or None,
-            limit=limit,
-        )
+        row_key = self._row_key(index_spec["on"])
+        window = limit
+        while True:
+            hits = self._store.search(
+                index_spec["on"],
+                query_vector=list(query_vector),
+                vector_column=index_spec["vector"],
+                where=combined_where or None,
+                limit=window,
+            )
+            current = hits if row_key is None else drop_superseded_hits(self._store, index_spec["on"], row_key, hits)
+            if len(current) >= limit or len(hits) < window:
+                return current[:limit]
+            window *= 2

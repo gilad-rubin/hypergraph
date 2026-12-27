@@ -107,9 +107,18 @@ before deleting the older one. Therefore:
 - `read_one()` returns the highest generation for the requested identity;
 - logical root reads deduplicate by identity;
 - logical child reads deduplicate by parent identity plus child identity;
+- a filtered read looks each matched row up again by its key, at most 1,000 keys
+  in one `in` list, and drops a row whose newest generation no longer matches;
 - `max_write_gen()` is durable across process restarts.
 
-The conformance harness exercises overlapping generations and deletion.
+A row written before `_write_gen` existed holds none. Treat a missing, null or
+empty one as 0 everywhere: `max_write_gen()` returns 0 when no row holds one, and
+a predicate on `_write_gen` compares it as 0, so `("_write_gen", "lt", 5)` finds
+the row and the next write replaces it. In any other column a null matches no
+comparison.
+
+The conformance harness exercises overlapping generations and deletion. It does
+not write unset generations; test those in your own suite.
 
 ## Schema evolution
 
@@ -154,7 +163,7 @@ Import these from `hypergraph.materialization`; the modules behind them are priv
 | `dedup_child_rows(rows, identity)` | The newest write of each parent and child identity |
 | `build_lance_filter(where)` | A predicate as a LanceDB filter (needs the `materialization` extra) |
 
-Both dedup helpers read a missing or null `_write_gen` as 0, and keep the first
+Both dedup helpers read a missing, null or empty `_write_gen` as 0, and keep the first
 of two rows with the same generation:
 
 ```python

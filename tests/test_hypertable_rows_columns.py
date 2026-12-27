@@ -225,7 +225,7 @@ def test_a_sqlite_scan_fetches_no_column_that_was_not_named():
     store._connection(create=False).set_trace_callback(None)
 
     selects = [statement for statement in statements if statement.startswith("SELECT") and "sqlite_master" not in statement]
-    assert len(selects) == 4
+    assert len(selects) == 6
     assert not [statement for statement in selects if "vector" in statement or '"text"' in statement or "page_text" in statement]
     store.close()
 

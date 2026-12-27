@@ -41,7 +41,7 @@ def _apply_arrow_predicate(table: pa.Table, where: RowPredicate) -> pa.Table:
     for col, op, val in where:
         if col not in col_names:
             return table.slice(0, 0)
-        column = table.column(col)
+        column = pc.fill_null(table.column(col), 0) if col == "_write_gen" else table.column(col)
         members = pa.array(val, type=None if len(val) else column.type) if op == "in" else None
         mask = pc.is_in(column, value_set=members) if op == "in" else _PC_OPS[op](column, val)
         table = table.filter(mask)
@@ -65,15 +65,16 @@ def _sql_literal(val: Any) -> str:
 
 
 def build_lance_filter(where: RowPredicate) -> str:
-    """Convert RowPredicate to a LanceDB SQL-like filter string."""
+    """Convert RowPredicate to a LanceDB SQL-like filter string; a null ``_write_gen`` compares as 0."""
     op_map = {"eq": "=", "ne": "!=", "lt": "<", "lte": "<=", "gt": ">", "gte": ">="}
     clauses = []
     for col, op, val in where:
+        operand = "coalesce(`_write_gen`, 0)" if col == "_write_gen" else f"`{col}`"
         if op == "in":
             items = ", ".join(_sql_literal(v) for v in val)
-            clauses.append(f"`{col}` IN ({items})")
+            clauses.append(f"{operand} IN ({items})" if items else "false")
         else:
-            clauses.append(f"`{col}` {op_map[op]} {_sql_literal(val)}")
+            clauses.append(f"{operand} {op_map[op]} {_sql_literal(val)}")
     return " AND ".join(clauses)
 
 
@@ -195,10 +196,8 @@ class LanceDBStore(TableStore):
         at = _apply_arrow_predicate(at, [(identity_column, "eq", identity_value)])
         if len(at) == 0:
             return None
-        if len(at) > 1:
-            indices = pc.sort_indices(at, sort_keys=[("_write_gen", "descending")])
-            at = at.take(indices)
-        at = at.slice(0, 1)
+        generations = pc.fill_null(at.column("_write_gen"), 0)
+        at = at.slice(pc.index(generations, pc.max(generations)).as_py(), 1)
         if columns is not None:
             at = at.select([c for c in columns if c in at.column_names])
         rows = _arrow_table_to_dicts(at)
@@ -291,7 +290,7 @@ class LanceDBStore(TableStore):
         at = self._read_arrow(tbl, ["_write_gen"], extra=[])
         if len(at) == 0:
             return 0
-        return pc.max(at.column("_write_gen")).as_py()
+        return pc.max(at.column("_write_gen")).as_py() or 0
 
     def compare_and_set(
         self,
@@ -447,7 +446,9 @@ class LanceDBStore(TableStore):
         upgrades: dict[str, int] = {}
 
         for field_obj in tbl.schema:
-            if pa.types.is_list(field_obj.type) and not pa.types.is_fixed_size_list(field_obj.type):
+            if pa.types.is_list(field_obj.type) and not (
+                pa.types.is_integer(field_obj.type.value_type) or pa.types.is_boolean(field_obj.type.value_type)
+            ):
                 val = row.get(field_obj.name)
                 if isinstance(val, list) and len(val) > 0 and isinstance(val[0], (int, float)):
                     upgrades[field_obj.name] = len(val)

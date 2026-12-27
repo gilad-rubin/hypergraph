@@ -434,6 +434,21 @@ was recreated, so they are not links.
 
 ### Fixed
 
+- **HyperTable: a `Literal` is stored as the type its values share.** A model or dataclass field declared `Literal["a", "b"]`
+  raised `TypeError`, and a column declared `Literal[1, 2]` was created as text and refused its own values. `str`, `int`,
+  `float` and `bool` values are now stored as their type, also inside `list`, `Annotated` and `| None`. A `Literal` of
+  several types or of enum members raises `TypeError` before the store is opened. A `list[int]` or `list[bool]` column,
+  which `LanceDBStore` tried to turn into a vector and refused, now stores its values.
+
+- **HyperTable and Table: filtered reads answer from each row's newest generation.** A process that died between writing
+  a row and deleting its previous generation left both, and `rows(where=...)`, `waiting()`, `errors()`, `partial()`,
+  `set()`, the child-table reads, `set()` and `delete()`, and `search()` could answer from, or write back, the older one.
+  `Table.rows()` and `Table.count()` returned both. `limit` counts current rows only, and a filtered call reads the rows
+  it matched, never the whole table.
+
+- **HyperTable and Table: a write replaces a row that has no write generation.** Rows with a null `_write_gen` survived
+  every cleanup on both shipped stores, and a LanceDB table holding only such rows refused every write.
+
 - **Every completed step of a loop is saved, also when it read the same inputs as before.** A question with no inputs, or a
   step a gate runs again without a new input, was saved only the first time. After a resume the run then asked that
   question again and lost its answer, or went on from an old value. Such a step beside one that failed or paused was

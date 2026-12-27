@@ -679,13 +679,14 @@ class MaterializationBranch:
                     wrote = (yield from self._converge_child(grain, item, parent_id, child_gen)) or wrote
                 for row in child_rows:
                     if str(row.get(grain.spec.identity, "")) not in incoming_ids:
-                        deleted += self._root._store.delete_rows(
+                        generations = self._root._store.delete_rows(
                             table_name,
                             [
                                 (PARENT_LINK_COLUMN, "eq", parent_id),
                                 (grain.spec.identity, "eq", row[grain.spec.identity]),
                             ],
                         )
+                        deleted += generations > 0
                         wrote = True
             if changes:
                 self._write_root(root_row, changes, root_gen)

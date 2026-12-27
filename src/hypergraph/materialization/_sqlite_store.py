@@ -44,6 +44,7 @@ _ACCEPTS: dict[str, Callable[[Any], bool]] = {
 }
 _COMPARISONS = {"eq": "=", "ne": "!=", "lt": "<", "lte": "<=", "gt": ">", "gte": ">="}
 _OPERATORS = (*_COMPARISONS, "in")
+_WRITE_GENERATION = """COALESCE(NULLIF("_write_gen", ''), 0)"""
 # SQLite reaches a row's insertion order through any of these names, unless a
 # user column of that name (in any letter case) hides it.
 _ROWID_ALIASES = ("rowid", "_rowid_", "oid")
@@ -186,7 +187,7 @@ def _where(table: str, kinds: dict[str, str], where: RowPredicate | None) -> tup
 
     A predicate on a column the table does not have matches nothing, as on
     LanceDBStore: HyperTable sends child-table predicates here without knowing
-    every child column.
+    every child column. A null or empty ``_write_gen`` compares as 0.
     """
     clauses: list[str] = []
     params: list[Any] = []
@@ -194,8 +195,9 @@ def _where(table: str, kinds: dict[str, str], where: RowPredicate | None) -> tup
         if column not in kinds:
             return None
         kind = kinds[column]
+        operand = _WRITE_GENERATION if column == "_write_gen" else _q(column)
         if op != "in":
-            clauses.append(f"{_q(column)} {_COMPARISONS[op]} ?")
+            clauses.append(f"{operand} {_COMPARISONS[op]} ?")
             params.append(_operand(table, column, op, kind, value))
             continue
         values = [_operand(table, column, op, kind, item) for item in value]
@@ -213,7 +215,7 @@ def _where(table: str, kinds: dict[str, str], where: RowPredicate | None) -> tup
         # json_each values carry no text affinity, so a text column gets them as
         # text explicitly: ("txt", "in", [123]) then matches like ("txt", "eq", 123).
         member = "CAST(value AS TEXT)" if kind in ("text", "json") else "value"
-        clauses.append(f"{_q(column)} IN (SELECT {member} FROM json_each(?))")
+        clauses.append(f"{operand} IN (SELECT {member} FROM json_each(?))")
         params.append("[" + ",".join(_json_member(item) for item in values) + "]")
     return (" WHERE " + " AND ".join(clauses) if clauses else ""), params
 
@@ -451,7 +453,7 @@ class SqliteTableStore(TableStore):
             return None
         sql_where, params = clause
         rowid = _rowid_alias(table, kinds)
-        order = f' ORDER BY "_write_gen" DESC, {rowid}' if "_write_gen" in kinds else f" ORDER BY {rowid}"
+        order = f" ORDER BY {_WRITE_GENERATION} DESC, {rowid}" if "_write_gen" in kinds else f" ORDER BY {rowid}"
         found = db.execute(f"SELECT {self._select_list(fetch)} FROM {_q(table)}{sql_where}{order} LIMIT 1", params).fetchone()
         return None if found is None else self._row(fetch, kinds, found)
 
@@ -466,7 +468,7 @@ class SqliteTableStore(TableStore):
     def _max_write_gen(db: sqlite3.Connection, table: str, kinds: dict[str, str]) -> int:
         if "_write_gen" not in kinds:
             return 0
-        return int(db.execute(f'SELECT COALESCE(MAX("_write_gen"), 0) FROM {_q(table)}').fetchone()[0])
+        return int(db.execute(f"SELECT COALESCE(MAX({_WRITE_GENERATION}), 0) FROM {_q(table)}").fetchone()[0])
 
     @staticmethod
     def _projection(table: str, kinds: dict[str, str], columns: list[str] | None) -> list[str]:

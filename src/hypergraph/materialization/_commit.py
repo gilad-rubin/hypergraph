@@ -20,16 +20,20 @@ must report.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import islice
 from typing import Any, cast
 
 from hypergraph.exceptions import DuplicateChildIdentityError
 from hypergraph.materialization._fingerprint import recorded_values
-from hypergraph.materialization._schema import RECIPE_COLUMN, TableSpec, record_columns
+from hypergraph.materialization._schema import PARENT_LINK_COLUMN, RECIPE_COLUMN, TableSpec, record_columns
 from hypergraph.materialization._table_store import RowPredicate, TableStore
 
 Predicate = tuple[tuple[str, str, Any], ...]
+RowKey = tuple[str, ...]
+
+_KEYS_PER_READ = 1_000
 
 
 def _as_predicate(where: Sequence[tuple[str, str, Any]] | None) -> RowPredicate | None:
@@ -43,30 +47,123 @@ def _as_predicate(where: Sequence[tuple[str, str, Any]] | None) -> RowPredicate 
 
 
 def write_generation(row: Mapping[str, Any]) -> int:
-    """A stored row's write generation; a missing or null one is older than every allocated one."""
-    return row.get("_write_gen") or 0
+    """A stored row's write generation; a missing, null, NaN or empty one is older than every allocated one."""
+    value = row.get("_write_gen")
+    return 0 if value is None or value == "" or value != value else int(value)
+
+
+def _row_key(row: Mapping[str, Any], key: tuple[str, ...]) -> RowKey:
+    return tuple(str(row.get(column, "")) for column in key)
+
+
+def _newest_by_key(rows: Iterable[dict[str, Any]], key: tuple[str, ...]) -> dict[RowKey, dict[str, Any]]:
+    newest: dict[RowKey, dict[str, Any]] = {}
+    for row in rows:
+        row_key = _row_key(row, key)
+        existing = newest.get(row_key)
+        if existing is None or write_generation(row) > write_generation(existing):
+            newest[row_key] = row
+    return newest
 
 
 def dedup_rows(rows: list[dict[str, Any]], identity: str) -> list[dict[str, Any]]:
     """Keep only the highest write generation for each root identity; a tie keeps the first row."""
-    best: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        identity_value = str(row.get(identity, ""))
-        existing = best.get(identity_value)
-        if existing is None or write_generation(row) > write_generation(existing):
-            best[identity_value] = row
-    return list(best.values())
+    return list(_newest_by_key(rows, (identity,)).values())
 
 
 def dedup_child_rows(rows: list[dict[str, Any]], identity: str) -> list[dict[str, Any]]:
     """Keep only the highest write generation for each parent/child identity; a tie keeps the first row."""
-    best: dict[tuple[str, str], dict[str, Any]] = {}
-    for row in rows:
-        key = (str(row.get("_parent_id", "")), str(row.get(identity, "")))
-        existing = best.get(key)
-        if existing is None or write_generation(row) > write_generation(existing):
-            best[key] = row
-    return list(best.values())
+    return list(_newest_by_key(rows, (PARENT_LINK_COLUMN, identity)).values())
+
+
+def _key_lookups(rows: Iterable[Mapping[str, Any]], key: tuple[str, ...]) -> Iterator[list[tuple[str, str, Any]]]:
+    """Predicates that find every stored generation of the keys of ``rows``, at most ``_KEYS_PER_READ`` keys each."""
+    keyed = list(rows)
+    for start in range(0, max(len(keyed), 1), _KEYS_PER_READ):
+        chunk = keyed[start : start + _KEYS_PER_READ]
+        yield [(column, "in", [value for value in dict.fromkeys(row.get(column) for row in chunk) if value is not None]) for column in key]
+
+
+def read_newest_rows(
+    store: TableStore,
+    table: str,
+    key: tuple[str, ...],
+    where: Sequence[tuple[str, str, Any]] = (),
+    *,
+    limit: int | None = None,
+    columns: Sequence[str] | None = None,
+) -> list[dict[str, Any]]:
+    """One row per ``key`` whose newest generation matches ``where``, in scan order; ``limit`` counts those rows.
+
+    A crash mid-update leaves an older generation that ``where`` may match, so each matched key is looked up again.
+    """
+    predicate = [(column, op, list(value) if op == "in" else value) for column, op, value in where]
+    physical = store.column_names(table)
+    filtered = [column for column, _op, _value in predicate if not physical or column in physical]
+    every_generation_matches = set(filtered) <= set(key)
+    metadata = list(dict.fromkeys([*key, "_write_gen", *filtered]))
+    requested = None if columns is None else list(dict.fromkeys([*columns, *metadata]))
+
+    def read(conditions: Sequence[tuple[str, str, Any]], names: list[str] | None, window: int | None = None) -> list[dict[str, Any]]:
+        return store._read_projected(table, _as_predicate(conditions or None), limit=window, columns=names)
+
+    def version(row: Mapping[str, Any]) -> tuple[int, str]:
+        return write_generation(row), repr([row.get(column) for column in filtered])
+
+    def without_superseded(matched: dict[RowKey, dict[str, Any]], names: list[str] | None) -> dict[RowKey, dict[str, Any]]:
+        if every_generation_matches or not matched:
+            return matched
+        newest: dict[RowKey, dict[str, Any]] = {}
+        for lookup in _key_lookups(matched.values(), key):
+            newest.update(_newest_by_key(read(lookup, metadata), key))
+        superseded = [row for row_key, row in matched.items() if row_key in newest and version(newest[row_key]) != version(row)]
+        if not superseded:
+            return matched
+        current = dict(matched)
+        for lookup in _key_lookups(superseded, key):
+            current.update(_newest_by_key(read([*predicate, *lookup], names), key))
+        return {k: current[k] for k in matched if k not in newest or version(newest[k]) == version(current[k])}
+
+    if limit is None:
+        return list(without_superseded(_newest_by_key(read(predicate, requested), key), requested).values())
+
+    seen: set[RowKey] = set()
+    selected: dict[RowKey, dict[str, Any]] = {}
+    window = limit
+    while True:
+        page = read(predicate, metadata, window)
+        unseen = {row_key: row for row_key, row in _newest_by_key(page, key).items() if row_key not in seen}
+        seen.update(unseen)
+        selected.update(without_superseded(unseen, metadata))
+        if len(selected) >= limit or len(page) < window:
+            break
+        window *= 2
+    chosen = dict(islice(selected.items(), limit))
+    rows: dict[RowKey, dict[str, Any]] = {}
+    for lookup in _key_lookups(chosen.values(), key):
+        rows.update(_newest_by_key(read([*predicate, *lookup], requested), key))
+    return [rows[row_key] for row_key in chosen if row_key in rows]
+
+
+def drop_superseded_hits(store: TableStore, table: str, key: tuple[str, ...], hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``hits`` without the generations ``table`` still holds beside a newer one of the same key.
+
+    A hit that carries no key or no ``_write_gen`` cannot be judged and stays.
+    """
+    judged = [hit for hit in hits if all(column in hit for column in (*key, "_write_gen"))]
+    if not judged:
+        return hits
+    stored: dict[RowKey, set[int]] = {}
+    for lookup in _key_lookups(judged, key):
+        for row in store._read_projected(table, _as_predicate(lookup), columns=[*key, "_write_gen"]):
+            stored.setdefault(_row_key(row, key), set()).add(write_generation(row))
+    current: list[dict[str, Any]] = []
+    for hit in hits:
+        generations = stored.get(_row_key(hit, key), set())
+        if "_write_gen" in hit and write_generation(hit) in generations and write_generation(hit) < max(generations):
+            continue
+        current.append(hit)
+    return current
 
 
 def normalize_to_dict(item: Any) -> dict[str, Any]:
@@ -202,6 +299,10 @@ class TableCommitter:
     ) -> list[dict[str, Any]]:
         projection = list(columns) if columns is not None else None
         return self._store._read_projected(table, _as_predicate(where), limit=limit, columns=projection)
+
+    def read_newest_roots(self, where: Predicate) -> list[dict[str, Any]]:
+        """The root rows whose newest generation matches ``where``."""
+        return read_newest_rows(self._store, self._spec.name, (self._identity,), where)
 
     def column_names(self, table: str) -> Sequence[str]:
         return self._store.column_names(table)
