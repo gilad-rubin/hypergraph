@@ -159,6 +159,7 @@ class NodeExecution:
         duration_ms: Wall-clock execution time in milliseconds
         cached: Whether this execution was a cache hit
         sequence: Durable execution order, or -1 for legacy unsequenced records
+        child_run_id: Child workflow id a GraphNode's execution ran under
     """
 
     node_name: str
@@ -169,6 +170,7 @@ class NodeExecution:
     duration_ms: float = 0.0
     cached: bool = False
     sequence: int = -1
+    child_run_id: str | None = None
 
 
 @dataclass

@@ -214,6 +214,24 @@ given to a run with no checkpoint, is therefore a plain `update_value`.
 executor first puts the answers its child run reported, so a function branch that
 produces the same name stays quiet.
 
+## Saved Executions And Replay
+
+A completed execution is a new `NodeExecution.sequence`, never changed
+`input_versions`: a node with no inputs runs again with equal ones. Compare
+sequences to tell what a superstep completed.
+
+`initialize_state_with_checkpoint` replays the saved rows through the same
+`update_value` and `record_answer` as `apply_node_result`, so a restored version
+is the live one. A restored row does not say which outputs were answers, so
+every output an interrupt inside the node can answer counts as one: a reader
+that runs twice is better than an answer nobody reads. Retention can remove the
+row of a write; a consumer row past the replayed version shows it, and the next
+write then counts as a change.
+
+An equal value moves no version, so never derive a unique id from versions
+alone: `graphnode_child_workflow_id` also passes the child id of the previous
+execution.
+
 ## Aggregate Status
 
 Shared status helpers in this package define public runner semantics. When

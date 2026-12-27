@@ -273,6 +273,12 @@ def initialize_state_with_checkpoint(
         re-reads what it emits) or after it (a node that emits a name it never
         reads). The retention carrier is excluded — it is a fold marker, not an
         execution, and nothing may start attributing folded values to it.
+
+        A saved output moves its version as it did live: a new or changed value
+        does, an equal one does not, an interrupt's answer always does. A
+        consumer row past the replayed version proves a write whose row is gone,
+        so the value held before the next write is unknown and that write counts
+        as a change.
     """
     from hypergraph.nodes.gate import GateNode
     from hypergraph.runners._shared.readiness import _is_node_activated_by_decision, settle_restored_decisions
@@ -283,7 +289,8 @@ def initialize_state_with_checkpoint(
     graph_input_names = set(graph.inputs.all)
     bound_names = set(graph.inputs.bound)
     seeded_inputs = {name for name in checkpoint_values if name in graph_input_names and name not in bound_names}
-    versions = {name: 1 for name in seeded_inputs}
+    replayed = GraphState(versions={name: 1 for name in seeded_inputs})
+    answer_outputs = {node.name: interrupt_answers(node, state) for node in graph.iter_nodes()}
     last_producers: dict[str, str] = {}
 
     completed_steps = sorted(
@@ -297,12 +304,18 @@ def initialize_state_with_checkpoint(
         step_values = dict(step.values or {})
         from_carrier = is_retention_baseline(step)
         for input_name, consumed_version in input_versions.items():
-            versions[input_name] = max(versions.get(input_name, 0), int(consumed_version))
+            if int(consumed_version) > replayed.get_version(input_name):
+                replayed.versions[input_name] = int(consumed_version)
+                replayed.values.pop(input_name, None)
 
+        answered = frozenset() if step.cached else answer_outputs.get(step.node_name, frozenset())
         output_versions: dict[str, int] = {}
-        for output_name in step_values:
-            versions[output_name] = versions.get(output_name, 0) + 1
-            output_versions[output_name] = versions[output_name]
+        for output_name, value in step_values.items():
+            if output_name in answered:
+                replayed.record_answer(output_name, value)
+            else:
+                replayed.update_value(output_name, value)
+            output_versions[output_name] = replayed.get_version(output_name)
             if not from_carrier:
                 last_producers[output_name] = step.node_name
 
@@ -314,6 +327,7 @@ def initialize_state_with_checkpoint(
             duration_ms=step.duration_ms,
             cached=step.cached,
             sequence=step.index,
+            child_run_id=step.child_run_id,
         )
         if isinstance(graph._nodes.get(step.node_name), GateNode):
             state.routing_decisions[step.node_name] = _restored_decision(graph._nodes[step.node_name], step_values, step.decision)
@@ -322,7 +336,7 @@ def initialize_state_with_checkpoint(
             if _is_node_activated_by_decision(step.node_name, state.routing_decisions.get(gate_name)):
                 acted_on.setdefault(gate_name, set()).add(step.node_name)
 
-    state.versions = versions
+    state.versions = replayed.versions
 
     # A name's last producer owns the version the replay ended up holding: a
     # surviving consumer row can raise that counter after its producer's row
@@ -330,7 +344,7 @@ def initialize_state_with_checkpoint(
     for output_name, producer_name in last_producers.items():
         execution = state.node_executions.get(producer_name)
         if execution is not None and output_name in execution.output_versions:
-            execution.output_versions[output_name] = versions[output_name]
+            execution.output_versions[output_name] = state.versions[output_name]
 
     type_map = _build_output_type_map(graph)
     answer_names = _waiting_answers(graph, steps)
@@ -537,7 +551,8 @@ def graphnode_child_workflow_id(
     The first execution keeps the historical ``parent/node`` form so paused
     nested workflows can resume with the same id. Re-executions append a stable
     suffix derived from the previous execution's versions so checkpointed outer
-    cycles don't collide with completed child runs.
+    cycles don't collide with completed child runs. An execution that returned
+    equal values moved no version, so the suffix also passes the one it ran under.
     """
     if workflow_id is None:
         return None
@@ -552,6 +567,9 @@ def graphnode_child_workflow_id(
     # without recorded outputs, input_versions reflect the pre-execution state,
     # so advance one step beyond the highest seen value.
     iteration = max(execution.output_versions.values()) if execution.output_versions else max(execution.input_versions.values(), default=0) + 1
+    previous_suffix = (execution.child_run_id or "").rpartition("/")[2]
+    if previous_suffix.isdecimal():
+        iteration = max(iteration, int(previous_suffix) + 1)
     return f"{base}/{iteration}"
 
 

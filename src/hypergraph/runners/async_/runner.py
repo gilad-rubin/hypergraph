@@ -585,12 +585,10 @@ class AsyncRunner(AsyncRunnerTemplate):
                         )
                     )
 
-                # Track ready nodes and their prior input_versions for
+                # Track ready nodes and their prior execution sequence for
                 # detecting re-executions (cycles) and failures
                 ready_node_names = [n.name for n in ready_nodes]
-                prev_input_versions = {
-                    name: dict(state.node_executions[name].input_versions) for name in ready_node_names if name in state.node_executions
-                }
+                prev_sequences = {name: state.node_executions[name].sequence for name in ready_node_names if name in state.node_executions}
                 child_run_ids = {
                     name: graphnode_child_workflow_id(workflow_id, name, state)
                     for name in ready_node_names
@@ -645,7 +643,7 @@ class AsyncRunner(AsyncRunnerTemplate):
                             superstep_idx + superstep_offset,
                             state,
                             ready_node_names,
-                            prev_input_versions,
+                            prev_sequences,
                             node_order,
                             step_counter,
                             step_buffer,
@@ -675,7 +673,7 @@ class AsyncRunner(AsyncRunnerTemplate):
                         superstep_idx + superstep_offset,
                         state,
                         ready_node_names,
-                        prev_input_versions,
+                        prev_sequences,
                         node_order,
                         step_counter,
                         step_buffer,
@@ -736,7 +734,7 @@ class AsyncRunner(AsyncRunnerTemplate):
         superstep_idx: int,
         state: GraphState,
         ready_node_names: list[str],
-        prev_input_versions: dict[str, dict[str, int]],
+        prev_sequences: dict[str, int],
         node_order: dict[str, int],
         step_counter: int,
         step_buffer: list[Any] | None,
@@ -758,7 +756,7 @@ class AsyncRunner(AsyncRunnerTemplate):
             superstep_idx=superstep_idx,
             state=state,
             ready_node_names=ready_node_names,
-            prev_input_versions=prev_input_versions,
+            prev_sequences=prev_sequences,
             node_order=node_order,
             step_counter=step_counter,
             graph=graph,

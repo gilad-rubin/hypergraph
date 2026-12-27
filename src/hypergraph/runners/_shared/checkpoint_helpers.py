@@ -15,7 +15,7 @@ from hypergraph.runners._shared.state_restore import graphnode_child_workflow_id
 if TYPE_CHECKING:
     from hypergraph.checkpointers.types import Checkpoint
     from hypergraph.graph import Graph
-    from hypergraph.runners._shared.state import GraphState
+    from hypergraph.runners._shared.state import GraphState, NodeExecution
 
 
 def build_superstep_records(
@@ -23,7 +23,7 @@ def build_superstep_records(
     superstep_idx: int,
     state: GraphState,
     ready_node_names: list[str],
-    prev_input_versions: dict[str, dict[str, int]],
+    prev_sequences: dict[str, int],
     node_order: dict[str, int],
     step_counter: int,
     graph: Graph,
@@ -37,8 +37,9 @@ def build_superstep_records(
     """Build StepRecords for nodes scheduled in a completed superstep.
 
     Uses ready_node_names (not set-diff on node_executions keys) so that
-    cyclic re-executions are captured. Distinguishes fresh vs stale entries
-    via input_versions comparison to correctly mark failed nodes.
+    cyclic re-executions are captured. ``prev_sequences`` holds the
+    ``NodeExecution.sequence`` each node had before the superstep: a node that
+    completed in it has a new one, also when it read the same inputs again.
 
     Returns (records, updated_step_counter).
     """
@@ -67,10 +68,10 @@ def build_superstep_records(
                 name,
                 graph,
                 state,
-                had_previous_execution=name in prev_input_versions,
+                had_previous_execution=name in prev_sequences,
             )
 
-        if is_pause and (execution is None or not _is_fresh(name, execution, prev_input_versions)):
+        if is_pause and (execution is None or not _is_fresh(name, execution, prev_sequences)):
             # Interrupt node raised PauseExecution before producing outputs.
             # Check explicitly: if the node has no fresh execution, it paused.
             record = StepRecord(
@@ -85,7 +86,7 @@ def build_superstep_records(
                 child_run_id=child_run_id,
             )
         elif execution is not None:
-            is_fresh = _is_fresh(name, execution, prev_input_versions)
+            is_fresh = _is_fresh(name, execution, prev_sequences)
             if is_fresh:
                 record = StepRecord(
                     run_id=workflow_id,
@@ -145,9 +146,9 @@ def build_superstep_records(
     return records, step_counter
 
 
-def _is_fresh(name: str, execution: Any, prev_input_versions: dict[str, dict[str, int]]) -> bool:
+def _is_fresh(name: str, execution: NodeExecution, prev_sequences: dict[str, int]) -> bool:
     """Check if a node execution is fresh (not stale from a prior superstep)."""
-    return name not in prev_input_versions or execution.input_versions != prev_input_versions[name]
+    return execution.sequence != prev_sequences.get(name)
 
 
 def _compute_child_run_id(
