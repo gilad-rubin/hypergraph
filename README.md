@@ -35,9 +35,16 @@ A unified framework for Python workflow orchestration. DAG pipelines, agentic wo
 
 ## Installation
 
+hypergraph needs Python 3.10 or later. Start a project with `uv` (in a project you already have, run only `uv add`):
+
 ```bash
+uv init --python 3.13 hypergraph-demo && cd hypergraph-demo
 uv add "hypergraph-py>=0.2.0b1"
-# or
+```
+
+Or use `pip`, in a virtual environment:
+
+```bash
 pip install "hypergraph-py>=0.2.0b1"
 ```
 
@@ -67,6 +74,8 @@ Saving a graph as a PNG also needs a browser: `pip install playwright && playwri
 ## Quick Start
 
 Define functions. Name their outputs. hypergraph connects them automatically.
+
+Save this as `quickstart.py` and run it with `uv run python quickstart.py`, or `python quickstart.py` if you used `pip`. It needs no API key:
 
 ```python
 from hypergraph import Graph, node, SyncRunner
