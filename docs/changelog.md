@@ -438,10 +438,15 @@ was recreated, so they are not links.
 
 ### Fixed
 
-- **HyperTable: `Table` stores vectors and lists of bools on `LanceDBStore`.** A list of numbers in a new column failed,
-  because the column was created for text. `append`, `update` and `compare_and_set` now create a float32 vector column for
-  it, which `search()` can use, and a bool list column for a list of bools. Lists of another length than the first vector
-  are refused, an empty one too.
+- **HyperTable: `Table` stores vectors, and lists of whole numbers or bools, on `LanceDBStore`.** Any of them in a new column
+  failed, because the column was created for text. `append`, `update` and `compare_and_set` now type it by its items:
+  - Lists with a float among them make a float32 vector column, which `search()` can use. Lists of another length than the
+    first vector are refused, an empty one too.
+  - Lists of whole numbers make an int64 list column, and lists of bools a bool one. Both keep exact values and any length.
+
+- **HyperTable: `LanceDBStore` no longer cuts a fraction to a whole number.** `0.5` written to an integer column, or to an
+  integer inside a list or a record, was stored as `0`. It now raises `TypeError`, and nothing from that call is
+  written. A float without a fraction, such as `2.0`, is still stored as `2`.
 
 - **HyperTable: `LanceDBStore` finds a column's first vector in any row of a table's first write.** It looked at the first
   row alone, so when that row had no vector, the vectors in the rows after it were not searchable. A column that already

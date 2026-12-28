@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, TypeGuard
 
@@ -12,6 +13,7 @@ import lancedb
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from hypergraph.materialization._provenance import normalize_value
 from hypergraph.materialization._schema import TableSpec
 from hypergraph.materialization._table_store import RowPredicate, TableStore, _cas_next_row, _physical_columns
 
@@ -90,6 +92,21 @@ def _undeclared_fields(value: Any, arrow_type: pa.DataType, path: str) -> list[s
     if pa.types.is_list(arrow_type) and pa.types.is_nested(arrow_type.value_type) and isinstance(value, list):
         return list(dict.fromkeys(lost for item in value for lost in _undeclared_fields(item, arrow_type.value_type, f"{path}[]")))
     return []
+
+
+def _fractions_in_integers(value: Any, arrow_type: pa.DataType, path: str) -> Iterator[tuple[str, float]]:
+    """Each float in ``value`` that an integer type would cut to a whole number, with its path."""
+    if pa.types.is_integer(arrow_type):
+        number = normalize_value(value)
+        if isinstance(number, float) and not number.is_integer():
+            yield path, number
+    elif pa.types.is_struct(arrow_type) and isinstance(value, dict):
+        for field in arrow_type:
+            yield from _fractions_in_integers(value.get(field.name), field.type, f"{path}.{field.name}")
+    elif pa.types.is_list(arrow_type) and (pa.types.is_integer(arrow_type.value_type) or pa.types.is_nested(arrow_type.value_type)):
+        items = normalize_value(value)
+        for item in items if isinstance(items, (list, tuple)) else ():
+            yield from _fractions_in_integers(item, arrow_type.value_type, f"{path}[]")
 
 
 def _is_vector(value: Any) -> TypeGuard[list[float]]:
@@ -272,6 +289,12 @@ class LanceDBStore(TableStore):
                         f"Column {field_obj.name!r} was created before the model gained them, and it keeps only the fields it had; "
                         "nothing from this call was written.\n\n"
                         "How to fix: return the new fields from a column of their own, or build the table again under another name=."
+                    )
+                if cut := next(_fractions_in_integers(val, field_obj.type, field_obj.name), None):
+                    raise TypeError(
+                        f"LanceDBStore cannot store float {cut[1]!r} in column {cut[0]!r} of table {table_name!r}.\n\n"
+                        "The column holds whole numbers, so the fraction would be lost; nothing from this call was written.\n\n"
+                        "How to fix: store whole numbers there, or put the values under a new column name, with a float in its first write."
                     )
                 if val is None:
                     arrays.append(pa.array([None], type=field_obj.type))

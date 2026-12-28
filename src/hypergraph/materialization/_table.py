@@ -21,13 +21,22 @@ def _predicate(where: Any) -> list[tuple[str, str, Any]]:
     return list(where)
 
 
-def _column_type(value: Any) -> Any:
-    """The Arrow type of a column that starts with ``value``: a list of numbers is a vector, and a list of bools stays one."""
-    if value is None:
-        return python_type_to_arrow(str)
-    if isinstance(value, list) and value and isinstance(value[0], (int, float)):
-        return python_type_to_arrow(list[bool] if isinstance(value[0], bool) else list[float])
-    return python_type_to_arrow(type(value))
+def _column_type(values: list[Any]) -> Any:
+    """The Arrow type of a new column holding ``values``: its first value's, and for lists their first item's.
+
+    Lists of numbers are lists of float when any of them holds one, else lists of int. All None is text.
+    """
+    first = next((value for value in values if value is not None), None)
+    if not isinstance(first, list):
+        return python_type_to_arrow(str if first is None else type(first))
+    lists = [value for value in values if isinstance(value, list)]
+    first_item = next((item for value in lists for item in value if item is not None), None)
+    if isinstance(first_item, bool):
+        return python_type_to_arrow(list[bool])
+    if isinstance(first_item, (int, float)):
+        has_float = any(isinstance(item, float) for value in lists for item in value)
+        return python_type_to_arrow(list[float] if has_float else list[int])
+    return python_type_to_arrow(list)
 
 
 class Table:
@@ -82,17 +91,14 @@ class Table:
             self._store.evolve_schema(self.table_name, additions)
 
     def _new_columns(self, items: list[dict[str, Any]]) -> dict[str, Any]:
-        """Each unknown column's type, from its first value in ``items``; None has no type, and an empty list no item type."""
+        """The type of each column in ``items`` that the table lacks."""
         known = {self._identity, *self._store.column_names(self.table_name)}
-        first_values: dict[str, Any] = {}
+        values: dict[str, list[Any]] = {}
         for item in items:
             for name, value in item.items():
-                if name in known:
-                    continue
-                current = first_values.get(name)
-                if current is None or (isinstance(current, list) and not current and isinstance(value, list)):
-                    first_values[name] = value
-        return {name: _column_type(value) for name, value in first_values.items()}
+                if name not in known:
+                    values.setdefault(name, []).append(value)
+        return {name: _column_type(column) for name, column in values.items()}
 
     def append(self, *args: Any, **kwargs: Any) -> RowReceipt | TableReceipt:
         """Append in one write the rows whose identities are absent; one already stored, or earlier in the list, is skipped."""
