@@ -40,7 +40,7 @@ def validate_run_ids(run_ids: Sequence[str] | None, *, verb: str) -> None:
     """Refuse a ``run_ids`` selection that is not a sequence of strings, naming the read it was given to."""
     if run_ids is None:
         return
-    if isinstance(run_ids, str) or not isinstance(run_ids, Sequence):
+    if isinstance(run_ids, (str, bytes)) or not isinstance(run_ids, Sequence):
         raise TypeError(f"{verb}() run_ids must be a sequence of run id strings or None, got {type(run_ids).__name__}.")
     for run_id in run_ids:
         if not isinstance(run_id, str):

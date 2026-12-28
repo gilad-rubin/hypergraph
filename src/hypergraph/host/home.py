@@ -159,7 +159,6 @@ _RESET_RECOVERY_ATTEMPTS = "UPDATE host_submissions SET recovery_attempts = 0 WH
 _SELECT_RUN_EXISTS = "SELECT 1 FROM runs WHERE id = ?"
 _SELECT_LATEST_RUN_UPDATE_SEQ = "SELECT COALESCE(MAX(seq), 0) FROM run_updates WHERE run_id = ?"
 _SELECT_RUN_STARTED_SINCE = "SELECT 1 FROM run_updates WHERE run_id = ? AND seq > ? AND kind = 'run_started' LIMIT 1"
-_SELECT_BARE_TIER0_RUNS = f"SELECT {_RUNS_COLS} FROM runs WHERE id NOT IN (SELECT workflow_id FROM host_submissions)"
 #: The seq allocation and the insert are ONE statement, so two writers can
 #: never read the same max and both claim it.
 _INSERT_RUN_UPDATE = (
@@ -815,12 +814,48 @@ def _batch_children_query(batch_ids: Sequence[str]) -> tuple[str, Sequence[str]]
     )
 
 
-def _list_rows_query(exclusive_key: str | None) -> tuple[str, tuple[Any, ...]]:
-    """The joined submission+run listing statement, optionally keyed."""
+def _list_rows_query(exclusive_key: str | None, run_ids: Sequence[str] | None = None) -> tuple[str, tuple[Any, ...]]:
+    """The joined submission+run listing statement, optionally keyed and named.
+
+    ``run_ids`` drives the read when given: the unary ``+`` keeps the key off its index.
+    """
     statement = f"SELECT {_QUALIFIED_SUBMISSION_COLS}, {_QUALIFIED_RUN_COLS} FROM host_submissions s LEFT JOIN runs r ON r.id = s.workflow_id"
-    if exclusive_key is None:
+    conditions = []
+    params: list[Any] = []
+    if exclusive_key is not None:
+        conditions.append("s.exclusive_key = ?" if run_ids is None else "+s.exclusive_key = ?")
+        params.append(exclusive_key)
+    if run_ids is not None:
+        conditions.append("s.workflow_id IN (SELECT value FROM json_each(?))")
+        params.append(json.dumps(list(run_ids)))
+    where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+    return f"{statement}{where}", tuple(params)
+
+
+def _bare_runs_query(run_ids: Sequence[str] | None) -> tuple[str, tuple[Any, ...]]:
+    """Runs rows no submission owns: Tier-0 and nested runs, optionally named."""
+    statement = f"SELECT {_RUNS_COLS} FROM runs WHERE id NOT IN (SELECT workflow_id FROM host_submissions)"
+    if run_ids is None:
         return statement, ()
-    return f"{statement} WHERE s.exclusive_key = ?", (exclusive_key,)
+    return f"{statement} AND id IN (SELECT value FROM json_each(?))", (json.dumps(list(run_ids)),)
+
+
+def _repeated_ids_query(exclusive_key: str | None, run_ids: Sequence[str] | None) -> tuple[str, tuple[Any, ...]]:
+    """Which selected Runs any Run in the Home names as its ``retry_of``.
+
+    As in ``_build_view``, a submission's lineage counts only while its runs row records none.
+    """
+    selected = "SELECT workflow_id FROM host_submissions WHERE exclusive_key = ?"
+    param = exclusive_key
+    if run_ids is not None:
+        selected = "SELECT value FROM json_each(?)"
+        param = json.dumps(list(run_ids))
+    return (
+        f"SELECT retry_of FROM runs WHERE retry_of IN ({selected}) "
+        "UNION SELECT s.retry_of FROM host_submissions s LEFT JOIN runs r ON r.id = s.workflow_id "
+        f"WHERE s.retry_of IN ({selected}) AND r.retry_of IS NULL",
+        (param, param),
+    )
 
 
 def _row_to_submission(row: tuple[Any, ...]) -> dict[str, Any]:
@@ -3948,17 +3983,20 @@ class RunHome(SqliteCheckpointer):
 
     # === listing (client.list) ===
 
-    def _list_run_rows_sync(self, *, exclusive_key: str | None = None) -> list[tuple[dict[str, Any] | None, Run | None]]:
+    def _list_run_rows_sync(
+        self, *, exclusive_key: str | None = None, run_ids: Sequence[str] | None = None
+    ) -> list[tuple[dict[str, Any] | None, Run | None]]:
         """All submissions with their runs row, plus bare Tier-0 runs.
 
-        ``exclusive_key`` is the one listing filter answered in SQL rather
-        than in Python: ``idx_host_submissions_key`` turns it into a SEARCH
-        instead of a SCAN (verified by an ``EXPLAIN QUERY PLAN`` test), and
-        asking "who holds this subject" is the question a submitter asks
-        before every submission. Narrowing it here also drops the bare
-        Tier-0 sweep — a run with no submission row can never hold a key.
+        ``exclusive_key`` and ``run_ids`` are the listing filters answered in
+        SQL rather than in Python: ``idx_host_submissions_key`` and the two
+        primary keys turn them into a SEARCH instead of a SCAN (verified by
+        ``EXPLAIN QUERY PLAN`` tests), and asking "who holds this subject" is
+        the question a submitter asks before every submission. A key also
+        drops the bare Tier-0 sweep — a run with no submission row can never
+        hold one.
         """
-        statement, params = _list_rows_query(exclusive_key)
+        statement, params = _list_rows_query(exclusive_key, run_ids)
         with self._sync_lock:
             db = self._sync_db()
             rows: list[tuple[dict[str, Any] | None, Run | None]] = []
@@ -3969,13 +4007,15 @@ class RunHome(SqliteCheckpointer):
                 rows.append((submission, run))
             if exclusive_key is not None:
                 return rows
-            for row in db.execute(_SELECT_BARE_TIER0_RUNS).fetchall():
+            for row in db.execute(*_bare_runs_query(run_ids)).fetchall():
                 rows.append((None, self._row_to_run(row)))
             return rows
 
-    async def _list_run_rows(self, *, exclusive_key: str | None = None) -> list[tuple[dict[str, Any] | None, Run | None]]:
+    async def _list_run_rows(
+        self, *, exclusive_key: str | None = None, run_ids: Sequence[str] | None = None
+    ) -> list[tuple[dict[str, Any] | None, Run | None]]:
         """Async mirror of ``_list_run_rows_sync``."""
-        statement, params = _list_rows_query(exclusive_key)
+        statement, params = _list_rows_query(exclusive_key, run_ids)
         await self._ensure_db()
         async with self._txn_lock():
             rows: list[tuple[dict[str, Any] | None, Run | None]] = []
@@ -3987,10 +4027,22 @@ class RunHome(SqliteCheckpointer):
                 rows.append((submission, run))
             if exclusive_key is not None:
                 return rows
-            cursor = await self._db.execute(_SELECT_BARE_TIER0_RUNS)
+            cursor = await self._db.execute(*_bare_runs_query(run_ids))
             for row in await cursor.fetchall():
                 rows.append((None, self._row_to_run(row)))
             return rows
+
+    def _repeated_run_ids_sync(self, *, exclusive_key: str | None, run_ids: Sequence[str] | None) -> set[str]:
+        """The Runs of a narrowed listing that a rerun anywhere in the Home repeated."""
+        with self._sync_lock:
+            return {str(row[0]) for row in self._sync_db().execute(*_repeated_ids_query(exclusive_key, run_ids))}
+
+    async def _repeated_run_ids(self, *, exclusive_key: str | None, run_ids: Sequence[str] | None) -> set[str]:
+        """Async mirror of ``_repeated_run_ids_sync``."""
+        await self._ensure_db()
+        async with self._txn_lock():
+            cursor = await self._db.execute(*_repeated_ids_query(exclusive_key, run_ids))
+            return {str(row[0]) for row in await cursor.fetchall()}
 
     # === durable timing reads (issue #386) ===
 

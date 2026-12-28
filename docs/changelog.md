@@ -20,6 +20,10 @@ was recreated, so they are not links.
   only the Runs you name, combined with `definition` and `batch`. `limit` (200 by default) still caps how many of them
   are returned, so raise it when you name more. The read costs what the named Runs cost, however many the Run Home holds.
 
+- **Durable Host: `RunQuery(run_ids=...)`** lists only the Runs you name, on `client.list`, `RunHomeReadModel.list_runs`
+  and their sync mirrors, combined with every other field. `limit` (100 by default) still applies: pass
+  `limit=max(len(ids), 1)` to list them all. Bare Tier-0 runs and nested runs are listed when named.
+
 - **HyperTable: `rows(columns=[...])` reads only the columns you name**, on `HyperTable`, `ChildTable` and `Table`. The
   projection reaches the LanceDB or SQLite scan, so vectors and other large columns you leave out are never fetched. On
   a `HyperTable`, `limit=` now counts rows, not the older generations a write may have left behind.
@@ -446,6 +450,10 @@ was recreated, so they are not links.
 - **HyperTable: a new `Table` column takes the type of its first value that is not `None`.** With `None` in the first row
   of a list, `append` created a text column and then refused the numbers in the next rows. A column that is `None` in
   every row is still text.
+
+- **Durable Host: `RunQuery(key=..., repeated=...)` counts every rerun in the Run Home.** It looked for reruns only among
+  the Runs holding the key, so a Run repeated by one without the key, such as a retry a runner made directly, was still
+  listed as the newest.
 
 - **HyperTable: a `Literal` is stored as the type its values share.** A model or dataclass field declared `Literal["a", "b"]`
   raised `TypeError`, and a column declared `Literal[1, 2]` was created as text and refused its own values. `str`, `int`,
