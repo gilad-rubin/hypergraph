@@ -1422,11 +1422,22 @@ def test_durable_host_docs_pin_public_contract() -> None:
     assert tuple(RunRef.__dataclass_fields__) == ("home", "run_id")
     assert tuple(SubmitReceipt.__dataclass_fields__) == ("run_ref", "workflow_id", "duplicate")
     assert tuple(CommandReceipt.__dataclass_fields__) == ("run_ref", "verb", "duplicate")
-    # `key` is the one RunQuery field answered store-side (#405/#392 H5):
-    # exclusive_key is an indexed column, so "who holds this subject" is a
-    # narrowed read rather than a full scan filtered in Python. `repeated`
-    # folds rerun lineage: False lists only the newest repeat of each Run.
-    assert tuple(RunQuery.__dataclass_fields__) == ("definition", "status", "waiting", "older_than", "limit", "batch", "key", "repeated")
+    # `key` and `run_ids` are the RunQuery fields answered store-side
+    # (#405/#392 H5): both are indexed columns, so "who holds this subject"
+    # and "these Runs" are narrowed reads rather than a full scan filtered in
+    # Python. `repeated` folds rerun lineage: False lists only the newest
+    # repeat of each Run.
+    assert tuple(RunQuery.__dataclass_fields__) == (
+        "definition",
+        "status",
+        "waiting",
+        "older_than",
+        "limit",
+        "batch",
+        "key",
+        "repeated",
+        "run_ids",
+    )
     assert tuple(DefinitionId.__dataclass_fields__) == ("name", "deployment_version", "structural_hash")
     assert tuple(RunView.__dataclass_fields__) == (
         "run_ref",
