@@ -6,7 +6,7 @@ import json
 import os
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 import lancedb
 import pyarrow as pa
@@ -90,6 +90,20 @@ def _undeclared_fields(value: Any, arrow_type: pa.DataType, path: str) -> list[s
     if pa.types.is_list(arrow_type) and pa.types.is_nested(arrow_type.value_type) and isinstance(value, list):
         return list(dict.fromkeys(lost for item in value for lost in _undeclared_fields(item, arrow_type.value_type, f"{path}[]")))
     return []
+
+
+def _is_vector(value: Any) -> TypeGuard[list[float]]:
+    return isinstance(value, list) and len(value) > 0 and isinstance(value[0], (int, float)) and not isinstance(value[0], bool)
+
+
+def _first_vectors(rows: list[dict[str, Any]]) -> dict[str, list[float]]:
+    """Each column's first vector across ``rows``, whichever row holds it."""
+    vectors: dict[str, list[float]] = {}
+    for row in rows:
+        for name, value in row.items():
+            if name not in vectors and _is_vector(value):
+                vectors[name] = value
+    return vectors
 
 
 class LanceDBStore(TableStore):
@@ -235,7 +249,7 @@ class LanceDBStore(TableStore):
         schema = tbl.schema
 
         if table_name not in self._vector_dims:
-            self._detect_and_fix_vectors(table_name, rows[0])
+            self._detect_and_fix_vectors(table_name, {**rows[0], **_first_vectors(rows)})
             tbl = self._tables[table_name]
             schema = tbl.schema
 
@@ -450,7 +464,7 @@ class LanceDBStore(TableStore):
                 pa.types.is_integer(field_obj.type.value_type) or pa.types.is_boolean(field_obj.type.value_type)
             ):
                 val = row.get(field_obj.name)
-                if isinstance(val, list) and len(val) > 0 and isinstance(val[0], (int, float)):
+                if _is_vector(val):
                     upgrades[field_obj.name] = len(val)
 
         if upgrades:
