@@ -342,7 +342,9 @@ Derive a list without deleting identities not present in that list.
   (the row is rewritten, so the receipt does not claim a skip);
 - a column a node computes is refused with `ValueError`, and nothing is
   written. To correct one, keep the correction in a source column and
-  [let one node choose](getting-started.md#let-a-person-override-a-derived-value).
+  [let one node choose](getting-started.md#let-a-person-override-a-derived-value);
+- the identity and internal columns such as `_status` are refused with
+  `ValueError` too, here and in `set()`.
 
 If a source upstream of an old answer changes, the answer's provenance no
 longer matches. The row becomes `WAITING` with a fresh question and fresh

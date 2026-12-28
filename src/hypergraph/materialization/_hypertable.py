@@ -38,6 +38,7 @@ from hypergraph.materialization._schema import (
     is_internal_column,
     python_type_to_arrow,
     refuse_computed_columns,
+    require_public_changes,
 )
 from hypergraph.materialization._types import (
     ErroredRow,
@@ -239,6 +240,7 @@ class ChildTable:
                 f"Fields: {', '.join(blocked)}\n\n"
                 "How to fix: update annotation metadata only; converge content changes through the parent graph."
             )
+        require_public_changes("ChildTable.set()", self._spec.identity, fields)
         refuse_computed_columns("ChildTable.set()", self._spec, fields)
         rows = self._matching_rows(where)
         if not rows:
@@ -1041,6 +1043,7 @@ class HyperTable:
         A column a node computes is refused with ``ValueError``.
         """
         self._ensure_analyzed()
+        require_public_changes("HyperTable.update()", self._spec.identity, changes)
         refuse_computed_columns("HyperTable.update()", self._spec, changes)
         operation = self._write_planner.update(identity_value, changes)
         if self._is_async_runner():

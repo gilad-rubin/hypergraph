@@ -454,8 +454,8 @@ was recreated, so they are not links.
 
 - **HyperTable: a change can no longer rename a row or overwrite an internal column.** `table.update("a", item_id="b")`
   renamed row `a` to `b` and hid a stored `b`, and `_write_gen=` or `_status=` replaced the table's own bookkeeping.
-  `Table.update` now raises `ValueError` naming the columns, as `Table.compare_and_set` did, and writes nothing. This
-  includes passing the identity with its current value.
+  `Table.update`, `HyperTable.update`, `HyperTable.set` and `ChildTable.set` now raise `ValueError` naming the columns, as
+  `Table.compare_and_set` did, and write nothing. This includes passing the identity with its current value.
 
 - **HyperTable: `LanceDBStore` no longer cuts a fraction to a whole number.** `0.5` written to an integer column, or to an
   integer inside a list or a record, was stored as `0`. It now raises `TypeError`, and nothing from that call is
