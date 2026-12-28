@@ -14,7 +14,7 @@ import pyarrow as pa
 import pytest
 
 from hypergraph import Graph, node
-from hypergraph.materialization import LanceDBStore, SqliteTableStore, Table
+from hypergraph.materialization import LanceDBStore, SqliteTableStore, Table, TableStore
 
 
 class Page(TypedDict):
@@ -212,7 +212,7 @@ def jobs(store):
 
 def test_a_table_reads_and_counts_each_row_once_after_a_crash(store, jobs):
     for index in range(5):
-        _crash_before_cleanup(store, lambda job=f"j{index:02d}": jobs.update(job, state="done"))
+        _add_generation(store, "job", [("job_id", "eq", f"j{index:02d}")], index + 2, state="done")
 
     queued = [f"j{index:02d}" for index in range(5, 12)]
     assert jobs.count() == len(jobs.rows()) == 12
@@ -225,7 +225,7 @@ def test_a_table_reads_and_counts_each_row_once_after_a_crash(store, jobs):
 
 
 def test_a_limited_read_returns_the_newest_values_of_a_row_that_matches_twice(store, jobs):
-    _crash_before_cleanup(store, lambda: jobs.update("j00", note="new"))
+    _add_generation(store, "job", [("job_id", "eq", "j00")], 2, note="new")
 
     assert jobs.rows({"state": "queued"}, limit=1) == [{"job_id": "j00", "state": "queued", "note": "new"}]
     assert jobs.rows(limit=1, columns=["note"]) == [{"note": "new"}]
@@ -235,7 +235,7 @@ def test_a_limited_read_returns_the_newest_values_of_a_row_that_matches_twice(st
 def test_a_row_rewritten_during_a_filtered_read_is_still_found(store, jobs):
     """The write lands between the read that matches the row and the one that looks its generations up."""
     original = store.read_rows
-    pending = [lambda: jobs.update("j03", note="new")]
+    pending = [lambda: jobs.compare_and_set("j03", note="new")]
 
     def read_rows(table_name, where=None, *, limit=None, columns=None):
         rows = original(table_name, where, limit=limit, columns=columns)
@@ -257,6 +257,25 @@ def test_two_rows_of_one_generation_answer_as_the_first_one_does(store, jobs):
     assert jobs.get("j00")["state"] == "queued"
     assert jobs.rows({"state": "done"}) == []
     assert len(jobs.rows({"state": "queued"})) == 12
+
+
+@pytest.mark.parametrize("path", ["native", "default"])
+def test_an_update_starts_from_the_newest_generation_and_drops_the_older_ones(store, jobs, path):
+    _add_generation(store, "job", [("job_id", "eq", "j00")], 5, note="newest")
+    _add_generation(store, "job", [("job_id", "eq", "j01")], 0, note="older, written later")
+    _add_generation(store, "job", [("job_id", "eq", "j02")], 1, note="same generation, written later")
+    _add_generation(store, "job", [("job_id", "eq", "j03")], 7, note="newest", state="done")
+    changes = {"j00": {"state": "done"}, "j01": {"state": "done"}, "j02": {"state": "done"}, "j03": {"note": None}, "j04": {"extra": 1}}
+
+    if path == "native":
+        jobs.update_many(changes)
+    else:
+        assert TableStore.update_matched(store, "job", "job_id", changes, {"extra": pa.int64()}) == []
+
+    assert jobs.get("j00") == {"job_id": "j00", "state": "done", "note": "newest", "extra": None}
+    assert _physical(store, "job", "job_id", "state")[:5] == [("j00", "done"), ("j01", "done"), ("j02", "done"), ("j03", "done"), ("j04", "queued")]
+    assert {row["job_id"]: row["note"] for row in jobs.rows()} == {f"j{index:02d}": "old" for index in range(12)} | {"j00": "newest", "j03": None}
+    assert jobs.count() == len(store.read_rows("job")) == 12
 
 
 # --- what a filtered read costs ---------------------------------------------
@@ -406,12 +425,15 @@ def test_a_written_generation_wins_over_an_unset_one(unset):
     table = Table(identity="job_id", store=store)
     table.append(job_id="j0", state="queued")
     erase("job")
-    _crash_before_cleanup(store, lambda: table.update("j0", state="done"))
+    _add_generation(store, "job", [("job_id", "eq", "j0")], 1, state="done")
 
     assert table.get("j0")["state"] == "done"
     assert table.rows() == [{"job_id": "j0", "state": "done"}]
     assert table.rows({"state": "queued"}) == []
     assert table.count() == 1
+
+    table.update("j0", note="kept the newest state")
+    assert _physical(store, "job", "job_id", "state", "note") == [("j0", "done", "kept the newest state")]
 
 
 def test_an_unset_generation_is_zero_and_any_other_null_stays_unknown(unset):

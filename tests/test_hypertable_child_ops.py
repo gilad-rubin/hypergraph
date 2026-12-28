@@ -156,6 +156,16 @@ class TestChildSet:
 
         assert utterances.rows() == before
 
+    @pytest.mark.parametrize("column", ["utterance_id", "_parent_id", "_row_fingerprint"])
+    def test_set_never_replaces_the_identity_or_an_internal_column(self, table, column):
+        utterances = table.child("utterance")
+        before = utterances.rows()
+
+        with pytest.raises(ValueError, match=f"(?s)ChildTable.set.*identity or internal columns.*Columns: {column}\n"):
+            utterances.set({"video_id": "v1"}, label="checked", **{column: "u1"})
+
+        assert utterances.rows() == before
+
     def test_set_does_not_touch_non_matching(self, table):
         table.child("utterance").set(
             where=[("video_id", "eq", "v1")],

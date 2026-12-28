@@ -20,6 +20,7 @@ store = SqliteTableStore("./data/app.db")  # stdlib sqlite3; ":memory:" by defau
 | Backend | LanceDB folder, or an `s3://`, `gs://` or `az://` address (`[materialization]` extra) | one SQLite file, or one in-memory database per instance |
 | Vector `search()` | yes | no |
 | Manifests (named indexes, `HyperTable.attach`) | yes in a folder; no in an object store | no; using them fails loudly, naming the store |
+| `Table.update`, `Table.update_many` | one `merge_insert`. Superseded rows, new columns and a vector column's length are commits of their own before it, made after every value is checked | one transaction, new columns included |
 | `compare_and_set` | in a folder, atomic across threads and processes (`flock`); in an object store, `NotImplementedError` | atomic across threads and processes (one transaction) |
 | List, struct and other non-scalar cells | native Arrow columns | JSON text, decoded on read |
 | A value that does not match its column's type | converts some (2.0 → 2 in int64, str → bytes in large_binary, True → 1.0 in float64); `TypeError` for a fraction in an int column, such as 2.5; raises an Arrow error on others, such as int into utf8, int into bool, bool into int64 | `TypeError` for each of those, and nothing from the call is written; an int is stored in a float64 column as a float, and a JSON column takes any JSON-serializable value |
@@ -122,6 +123,40 @@ comparison.
 The conformance harness exercises overlapping generations and deletion. It does
 not write unset generations; test those in your own suite.
 
+## Updating matched rows
+
+`Table.update()` and `Table.update_many()` make one call:
+
+```python
+def update_matched(self, table_name, identity_column, changes, new_columns) -> list: ...
+```
+
+`changes` maps each identity to that row's new column values. `new_columns` gives
+the Arrow type of each named column the table lacks. `Table` has already refused
+the identity and internal columns, and turned NumPy values into plain Python.
+
+You don't have to write it. The `TableStore` default reads the stored rows, writes
+them again at a new generation through your `write_rows()`, and removes the older
+ones through your `delete_rows()`, with at most 1,000 identities in one `in` list.
+Override it when your backend can change cells in place, and keep the contract:
+
+- never insert. Return the identities that have no stored row, in input order;
+- when you return any, nothing was written: no value and no new column;
+- a column a row does not name keeps its value, also when another row names it.
+  An explicit `None` clears it. `_row_fingerprint` stays as it was;
+- start from each row's newest generation. A crash may have left an older one
+  beside it, and every newest-generation read must show the change with the other
+  columns of the newest row. You may keep `_write_gen` or raise it;
+- check every value before you write the first one, so a refused value changes no row.
+
+A subclass of `LanceDBStore` or `SqliteTableStore` that overrides `write_rows()` or
+`delete_rows()` gets the default. A lock, a fence or a cache in those methods is
+therefore never bypassed.
+
+`LanceDBStore` reads the identities, their generations, and a changed column only
+when some row leaves it out. LanceDB itself moves each matched row to a new data
+file, its other columns included, so an updated row comes last in scan order.
+
 ## Schema evolution
 
 `evolve_schema()` receives PyArrow data types. Adding an existing column must
@@ -196,6 +231,6 @@ check_store_conformance(MyStore(...))  # a fresh, empty store instance
 
 The same conformance suite is run against `LanceDBStore`, `SqliteTableStore`
 and an in-memory dict store. It covers schema opening and evolution,
-predicates, projections, generations, binary columns, and child-table
-filtering. It does not exercise `compare_and_set`, concurrent writers,
+predicates, projections, generations, matched updates, binary columns, and
+child-table filtering. It does not exercise `compare_and_set`, concurrent writers,
 `search()`, or manifests; test those in your own suite.

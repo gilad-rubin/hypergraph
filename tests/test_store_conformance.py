@@ -292,3 +292,55 @@ def test_minimal_store_conforms_via_base_projection() -> None:
     store = DictTableStore()
     assert store.supports_column_projection(), "the minimal store accepts columns= and should advertise projection support"
     check_store_conformance(store)
+
+
+class InsertsMissing(DictTableStore):
+    def update_matched(self, table_name, identity_column, changes, new_columns):
+        missing = super().update_matched(table_name, identity_column, changes, new_columns)
+        self.write_rows(table_name, [{identity_column: identity, "_write_gen": 1, **changes[identity]} for identity in missing])
+        return missing
+
+
+class WritesBesideMissing(DictTableStore):
+    def update_matched(self, table_name, identity_column, changes, new_columns):
+        missing = super().update_matched(table_name, identity_column, changes, new_columns)
+        if missing:
+            super().update_matched(table_name, identity_column, {k: v for k, v in changes.items() if k not in missing}, new_columns)
+        return missing
+
+
+class EvolvesBesideMissing(DictTableStore):
+    def update_matched(self, table_name, identity_column, changes, new_columns):
+        self.evolve_schema(table_name, dict(new_columns))
+        return super().update_matched(table_name, identity_column, changes, new_columns)
+
+
+class ClearsOmitted(DictTableStore):
+    def update_matched(self, table_name, identity_column, changes, new_columns):
+        named = {name for row in changes.values() for name in row}
+        return super().update_matched(table_name, identity_column, {k: {n: v.get(n) for n in named} for k, v in changes.items()}, new_columns)
+
+
+class IgnoresNone(DictTableStore):
+    def update_matched(self, table_name, identity_column, changes, new_columns):
+        given = {k: {n: v for n, v in row.items() if v is not None} for k, row in changes.items()}
+        return super().update_matched(table_name, identity_column, given, new_columns)
+
+
+class ChangesTheFirstRowFound(DictTableStore):
+    def update_matched(self, table_name, identity_column, changes, new_columns):
+        rows = self._tables[table_name]
+        found = {row[identity_column]: row for row in reversed(rows)}
+        missing = [identity for identity in changes if identity not in found]
+        if not missing:
+            self.evolve_schema(table_name, dict(new_columns))
+            for identity, row_changes in changes.items():
+                found[identity].update(row_changes)
+        return missing
+
+
+@pytest.mark.parametrize("broken", [InsertsMissing, WritesBesideMissing, EvolvesBesideMissing, ClearsOmitted, IgnoresNone, ChangesTheFirstRowFound])
+def test_the_harness_names_a_store_that_breaks_update_matched(broken) -> None:
+    with pytest.raises(AssertionError, match="update_matched") as failed:
+        check_store_conformance(broken())
+    assert all(line.startswith("  - update_matched") for line in str(failed.value).splitlines()[1:]), "no other check fails"

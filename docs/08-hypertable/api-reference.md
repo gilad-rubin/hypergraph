@@ -342,7 +342,9 @@ Derive a list without deleting identities not present in that list.
   (the row is rewritten, so the receipt does not claim a skip);
 - a column a node computes is refused with `ValueError`, and nothing is
   written. To correct one, keep the correction in a source column and
-  [let one node choose](getting-started.md#let-a-person-override-a-derived-value).
+  [let one node choose](getting-started.md#let-a-person-override-a-derived-value);
+- the identity and internal columns such as `_status` are refused with
+  `ValueError` too, here and in `set()`.
 
 If a source upstream of an old answer changes, the answer's provenance no
 longer matches. The row becomes `WAITING` with a fresh question and fresh
@@ -750,9 +752,10 @@ async def answer(upload_id: str, answer_key: str, value: str):
 ## Plain `Table`
 
 `Table(identity=..., store=...)` is the non-deriving companion.
-Use `append()` to store rows, plus `update()`, `delete()`, `get()`, `rows()`,
-and `count()`. It returns the same receipt vocabulary but never runs a graph.
-`rows()` takes `where`, `limit` and `columns`, as on a `HyperTable`.
+Use `append()` to store rows, plus `update()`, `update_many()`, `delete()`,
+`get()`, `rows()`, and `count()`. It returns the same receipt vocabulary but
+never runs a graph. `rows()` takes `where`, `limit` and `columns`, as on a
+`HyperTable`.
 
 ```python
 from hypergraph.materialization import SqliteTableStore, Table
@@ -765,6 +768,28 @@ row = quota.get("u1")
 won = quota.compare_and_set("u1", expected={"used": row["used"]}, used=row["used"] + 1)
 store.close()
 ```
+
+`update(id, **changes)` changes one stored row, and
+`update_many({id: changes})` changes many in one write:
+
+```python
+from hypergraph.materialization import SqliteTableStore, Table
+
+jobs = Table(identity="job_id", store=SqliteTableStore())
+jobs.append([{"job_id": "j1", "state": "queued", "note": "first"}, {"job_id": "j2", "state": "queued", "note": "second"}])
+
+receipt = jobs.update_many({"j2": {"state": "done"}, "j1": {"note": None, "owner": "ann"}})
+assert [row.id for row in receipt.receipts] == ["j2", "j1"]
+assert jobs.get("j1") == {"job_id": "j1", "state": "queued", "note": None, "owner": "ann"}
+assert jobs.get("j2") == {"job_id": "j2", "state": "done", "note": "second", "owner": None}
+```
+
+- a column a row leaves out keeps its value, and `None` clears it;
+- a column the table lacks is added, and holds `None` in the other rows;
+- an identity that is not stored raises `KeyError`. It names every missing one,
+  and nothing is written;
+- naming the identity or an internal column raises `ValueError`. To store a row
+  under another identity, append it there and delete the old one.
 
 `compare_and_set(id, expected=..., **changes)` applies `changes` only when the
 stored row still holds every `expected` value, and returns whether it did. The

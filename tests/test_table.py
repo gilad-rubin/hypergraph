@@ -25,6 +25,7 @@ import hashlib
 import json
 import multiprocessing
 
+import lance
 import numpy as np
 import pyarrow as pa
 import pytest
@@ -36,11 +37,30 @@ from hypergraph.materialization._types import RowReceipt, RowStatus, TableReceip
 from tests.test_hypertable_rows_columns import LegacyStore
 
 
+def _wrapping(base, method, seen):
+    """A subclass of ``base`` whose author put a step of their own, such as a lock, around ``method``."""
+
+    def wrapped(self, *args, **kwargs):
+        seen.append(method)
+        return getattr(base, method)(self, *args, **kwargs)
+
+    return type(f"Wrapping{base.__name__}", (base,), {method: wrapped})
+
+
 def _store_at(kind, location):
-    """The store ``kind`` names, at ``location`` (a folder for LanceDB, a file for SQLite)."""
+    """The store ``kind`` names, at ``location`` (a folder for LanceDB, a file for SQLite).
+
+    A wrapped store overrides a write method, so it updates rows through the ``TableStore`` default.
+    """
     if kind == "lancedb":
         return LanceDBStore(location)
-    return {"sqlite": SqliteTableStore, "legacy": LegacyStore}[kind](f"{location}.db")
+    if kind == "wrapped-lancedb":
+        return _wrapping(LanceDBStore, "write_rows", [])(location)
+    file_stores = {"sqlite": SqliteTableStore, "legacy": LegacyStore, "wrapped-sqlite": _wrapping(SqliteTableStore, "write_rows", [])}
+    return file_stores[kind](f"{location}.db")
+
+
+every_update_path = pytest.mark.parametrize("store_kind", ["lancedb", "sqlite", "wrapped-lancedb", "wrapped-sqlite"])
 
 
 def _contend_cas_in_process(kind, store_path, barrier, index, queue):
@@ -425,3 +445,342 @@ def test_a_batch_with_one_bad_row_writes_none_of_it(table, bad):
     assert table.count() == 0
     table.append(good)
     assert table.rows() == good
+
+
+# --- update and update_many ---------------------------------------------------
+
+
+def _by_id(rows):
+    return {row["upload_id"]: {name: value for name, value in row.items() if name != "upload_id"} for row in rows}
+
+
+def _stored(store):
+    """Every physical row and column of the table, whatever order the store returns them in."""
+    return sorted(store.column_names("upload")), sorted(store.read_rows("upload"), key=repr)
+
+
+def _vector_files(store, column):
+    """The data files that hold ``column``."""
+    dataset = store._readable("upload").to_lance()
+    field = next(field.id() for field in dataset.lance_schema.fields() if field.name() == column)
+    return {file.path for fragment in dataset.get_fragments() for file in fragment.data_files() if field in file.fields}
+
+
+@pytest.mark.parametrize("column", ["upload_id", "_row_fingerprint", "_write_gen", "_status", "_parent_id", "_provenance_name"])
+@pytest.mark.parametrize("verb", ["update", "update_many", "compare_and_set"])
+def test_no_change_replaces_the_identity_or_an_internal_column(make_store, verb, column):
+    store = make_store()
+    table = Table(identity="upload_id", store=store)
+    table.append([{"upload_id": "u1", "name": "one"}, {"upload_id": "u2", "name": "two"}])
+    before = _stored(store)
+    changes = {"name": "changed", "brand_new": 1, column: 7 if column == "_write_gen" else "u2"}
+
+    with pytest.raises(ValueError, match="cannot replace the identity or internal columns") as refused:
+        if verb == "update":
+            table.update("u1", **changes)
+        elif verb == "update_many":
+            table.update_many({"u2": {"name": "valid"}, "u1": changes})
+        else:
+            table.compare_and_set("u1", **changes)
+
+    assert column in str(refused.value)
+    assert _stored(store) == before
+
+
+@every_update_path
+def test_update_many_changes_only_the_columns_each_row_names(make_store):
+    store = make_store()
+    table = Table(identity="upload_id", store=store)
+    table.append([{"upload_id": f"u{index}", "name": f"n{index}", "size": index, "content": b"\x00\xff"} for index in range(1, 6)])
+    fingerprints = {row["upload_id"]: row["_row_fingerprint"] for row in store.read_rows("upload")}
+
+    receipt = table.update_many(
+        {
+            "u4": {"name": "both", "size": 40},
+            "u1": {"name": "name only"},
+            "u2": {"size": np.int64(20)},
+            "u3": {"size": None, "tag": "new column"},
+            "u5": {},
+        }
+    )
+
+    assert receipt == TableReceipt(tuple(RowReceipt(row, WriteOutcome.UPDATED, RowStatus.COMPLETE) for row in ("u4", "u1", "u2", "u3", "u5")))
+    blob = {"content": b"\x00\xff"}
+    assert _by_id(table.rows()) == {
+        "u1": {"name": "name only", "size": 1, "tag": None, **blob},
+        "u2": {"name": "n2", "size": 20, "tag": None, **blob},
+        "u3": {"name": "n3", "size": None, "tag": "new column", **blob},
+        "u4": {"name": "both", "size": 40, "tag": None, **blob},
+        "u5": {"name": "n5", "size": 5, "tag": None, **blob},
+    }
+    physical = store.read_rows("upload")
+    assert len(physical) == 5
+    assert {row["upload_id"]: row["_row_fingerprint"] for row in physical} == fingerprints
+
+
+@every_update_path
+def test_update_changes_one_row_and_can_add_a_column(make_store):
+    table = Table(identity="upload_id", store=make_store())
+    table.append([{"upload_id": "u1", "name": "one"}, {"upload_id": "u2", "name": "two"}])
+
+    assert table.update("u1", name=None, size=3) == RowReceipt("u1", WriteOutcome.UPDATED, RowStatus.COMPLETE)
+    assert table.update("u2") == RowReceipt("u2", WriteOutcome.UPDATED, RowStatus.COMPLETE)
+
+    assert _by_id(table.rows()) == {"u1": {"name": None, "size": 3}, "u2": {"name": "two", "size": None}}
+
+
+@every_update_path
+def test_an_update_of_no_rows_writes_nothing(make_store, monkeypatch):
+    store = make_store()
+    table = Table(identity="upload_id", store=store)
+    table.append(upload_id="u1", name="one")
+    before = _stored(store)
+    calls = _record_calls(store, monkeypatch)
+
+    assert table.update_many({}) == TableReceipt(())
+
+    assert not _named(calls, "write_rows") and not _named(calls, "evolve_schema")
+    monkeypatch.undo()
+    assert _stored(store) == before
+
+
+@every_update_path
+def test_a_missing_identity_is_named_and_nothing_is_written(make_store):
+    store = make_store()
+    table = Table(identity="upload_id", store=store)
+    table.append([{"upload_id": "u1", "name": "one"}, {"upload_id": "u2", "name": "two"}])
+    before = _stored(store)
+
+    with pytest.raises(KeyError) as many:
+        table.update_many({"gone": {"name": "x"}, "u1": {"name": "valid", "brand_new": 1}, "never": {"brand_new": 2}, "u2": {"name": "valid"}})
+    with pytest.raises(KeyError, match="'gone'"):
+        table.update("gone", name="x", brand_new=1)
+
+    assert "'gone', 'never'" in str(many.value.args[0])
+    assert "'u1'" not in str(many.value.args[0]) and "'u2'" not in str(many.value.args[0])
+    assert _stored(store) == before
+
+
+@every_update_path
+def test_a_refused_value_in_a_later_row_changes_no_row_and_no_column(make_store):
+    store = make_store()
+    table = Table(identity="upload_id", store=store)
+    table.append([{"upload_id": "u1", "size": 1}, {"upload_id": "u2", "size": 2}])
+    before = store.read_rows("upload")
+
+    for bad in ({"size": 0.5}, {"size": "text"}):
+        with pytest.raises((TypeError, ValueError)):
+            table.update_many({"u1": {"size": 10}, "u2": bad})
+        assert store.read_rows("upload") == before
+
+
+@pytest.mark.parametrize("bad", [{"size": 0.5}, {"size": "text"}, {"brand_new": 0.5}], ids=["fraction", "text", "fraction-in-new-column"])
+def test_a_shipped_store_refuses_a_bad_value_before_it_adds_a_column(make_store, bad):
+    store = make_store()
+    table = Table(identity="upload_id", store=store)
+    table.append([{"upload_id": "u1", "size": 1}, {"upload_id": "u2", "size": 2}])
+    before = _stored(store)
+
+    with pytest.raises((TypeError, pa.ArrowInvalid)):
+        table.update_many({"u1": {"size": 10, "brand_new": 1}, "u2": bad})
+
+    assert _stored(store) == before
+
+
+@every_update_path
+def test_update_many_types_a_new_column_by_all_of_its_values(make_store):
+    table = Table(identity="upload_id", store=make_store())
+    table.append([{"upload_id": "u1"}, {"upload_id": "u2"}, {"upload_id": "u3"}])
+
+    table.update_many({"u1": {"size": None, "pages": [1, 2]}, "u2": {"size": 5, "pages": [100000001, 3, 4]}, "u3": {"flags": [True, False]}})
+
+    assert _by_id(table.rows()) == {
+        "u1": {"size": None, "pages": [1, 2], "flags": None},
+        "u2": {"size": 5, "pages": [100000001, 3, 4], "flags": None},
+        "u3": {"size": None, "pages": None, "flags": [True, False]},
+    }
+
+
+@pytest.mark.parametrize("method", ["write_rows", "delete_rows"])
+@pytest.mark.parametrize("verb", ["update", "update_many"])
+def test_an_update_never_goes_around_a_write_method_a_subclass_overrides(store_kind, tmp_path, method, verb):
+    seen = []
+    base = {"lancedb": LanceDBStore, "sqlite": SqliteTableStore}[store_kind]
+    store = _wrapping(base, method, seen)(tmp_path / "store")
+    table = Table(identity="upload_id", store=store)
+    table.append([{"upload_id": "u1", "name": "one"}, {"upload_id": "u2", "name": "two"}])
+    seen.clear()
+
+    if verb == "update":
+        table.update("u1", name="changed")
+    else:
+        table.update_many({"u1": {"name": "changed"}})
+
+    assert seen == [method]
+    assert _by_id(table.rows()) == {"u1": {"name": "changed"}, "u2": {"name": "two"}}
+    if isinstance(store, SqliteTableStore):
+        store.close()
+
+
+@pytest.mark.parametrize("store_kind", ["wrapped-lancedb", "wrapped-sqlite"])
+def test_the_default_update_looks_identities_up_in_bounded_lists_and_commits_once(make_store, monkeypatch):
+    store = make_store()
+    table = Table(identity="upload_id", store=store)
+    table.append([{"upload_id": f"u{index:04d}", "size": index} for index in range(1_500)])
+    calls = _record_calls(store, monkeypatch)
+    deletes = []
+    delete_rows = store.delete_rows
+    monkeypatch.setattr(store, "delete_rows", lambda name, where: deletes.append(where) or delete_rows(name, where))
+
+    table.update_many({f"u{index:04d}": {"size": -index} for index in range(1_200)})
+
+    assert [[len(value) for _column, op, value in args[1] if op == "in"] for args, _kwargs in _named(calls, "read_rows")] == [[1_000], [200]]
+    assert [[len(value) for _column, op, value in where if op == "in"] for where in deletes] == [[1_000], [200]]
+    assert len(_named(calls, "write_rows")) == 1
+    monkeypatch.undo()
+    assert {row["upload_id"]: row["size"] for row in table.rows()} == {f"u{index:04d}": -index if index < 1_200 else index for index in range(1_500)}
+
+
+def test_a_lancedb_update_is_one_commit_and_reads_only_the_rows_and_columns_it_needs(tmp_path, monkeypatch):
+    costs = []
+    for stored in (500, 5_000):
+        store = LanceDBStore(tmp_path / str(stored))
+        table = Table(identity="upload_id", store=store)
+        table.append([{"upload_id": f"u{index}", "name": "old", "size": index, "emb": [float(index), 1.0]} for index in range(stored)])
+        version = store._readable("upload").version
+        files = _vector_files(store, "emb")
+        scans = []
+        to_table = lance.LanceDataset.to_table
+
+        def record(dataset, *args, _scan=to_table, _scans=scans, **kwargs):
+            result = _scan(dataset, *args, **kwargs)
+            _scans.append((sorted(result.column_names), result.num_rows))
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(lance.LanceDataset, "to_table", record)
+            patch.setattr(type(store._tables["upload"]), "to_arrow", lambda *_args, **_kwargs: pytest.fail("read the whole table"))
+            table.update_many({"u3": {"name": "new"}, "u499": {"size": None}})
+            table.update("u7", name="new")
+
+        assert store._readable("upload").version == version + 2
+        assert files <= _vector_files(store, "emb"), "the vectors already stored stay in their files"
+        assert {row["upload_id"]: row["emb"] for row in table.rows()} == {f"u{index}": [float(index), 1.0] for index in range(stored)}
+        hits = store.search("upload", query_vector=[499.0, 1.0], vector_column="emb", limit=1)
+        assert [(hit["upload_id"], hit["name"], hit["size"]) for hit in hits] == [("u499", "old", None)]
+        costs.append(scans)
+
+    assert costs[0] == costs[1] == [(["_rowid", "_write_gen", "name", "size", "upload_id"], 2), (["_rowid", "_write_gen", "upload_id"], 1)]
+
+
+def test_a_sqlite_update_runs_the_same_statements_at_any_table_size():
+    costs = []
+    for stored in (500, 5_000):
+        store = SqliteTableStore()
+        table = Table(identity="upload_id", store=store)
+        table.append([{"upload_id": f"u{index}", "size": index} for index in range(stored)])
+        statements = []
+        store._connection(create=False).set_trace_callback(statements.append)
+        table.update_many({"u3": {"size": 30}, "u499": {"size": None}})
+        store.close()
+        costs.append(statements)
+    assert costs[0] == costs[1]
+
+
+@every_update_path
+def test_an_update_changes_vectors_and_adds_a_vector_column(store_kind, make_store):
+    store = make_store()
+    table = Table(identity="upload_id", store=store)
+    table.append([{"upload_id": "u1", "emb": [0.1, 0.2]}, {"upload_id": "u2", "emb": None}, {"upload_id": "u3", "emb": [0.5, 0.6]}])
+
+    table.update_many({"u1": {"name": "x"}, "u2": {"emb": [0.9, 0.8]}, "u3": {"emb": None, "summary": [1.0, 2.0, 3.0]}})
+
+    vectors = {row["upload_id"]: (row["emb"], row["summary"]) for row in table.rows()}
+    assert vectors == {"u1": (pytest.approx([0.1, 0.2]), None), "u2": (pytest.approx([0.9, 0.8]), None), "u3": (None, [1.0, 2.0, 3.0])}
+    if "lancedb" in store_kind:
+        for column, query, found in (("emb", [0.9, 0.8], "u2"), ("summary", [1.0, 2.0, 3.0], "u3")):
+            hits = store.search("upload", query_vector=query, vector_column=column, limit=1)
+            assert [hit["upload_id"] for hit in hits] == [found]
+
+
+def test_a_lancedb_vector_of_another_length_changes_nothing(tmp_path):
+    store = LanceDBStore(tmp_path)
+    table = Table(identity="upload_id", store=store)
+    table.append([{"upload_id": "u1", "emb": [0.1, 0.2]}, {"upload_id": "u2"}])
+    before = _stored(store)
+
+    with pytest.raises(pa.ArrowInvalid, match="Length of item not correct"):
+        table.update_many({"u1": {"emb": [0.3, 0.4]}, "u2": {"emb": [0.1, 0.2, 0.3]}})
+    with pytest.raises(pa.ArrowInvalid, match="Length of item not correct"):
+        table.update_many({"u1": {"summary": [0.3, 0.4]}, "u2": {"summary": [0.1, 0.2, 0.3]}})
+
+    assert _stored(store) == before
+
+
+@pytest.mark.parametrize("store_kind", ["lancedb", "wrapped-lancedb"])
+def test_a_vector_with_a_nan_is_refused_by_every_write(make_store):
+    store = make_store()
+    table = Table(identity="upload_id", store=store)
+    table.append([{"upload_id": "u1", "emb": [0.1, 0.2]}, {"upload_id": "u2", "emb": [0.3, 0.4]}])
+    before = _stored(store)
+
+    for write in (
+        lambda: table.append(upload_id="u3", emb=[0.5, float("nan")]),
+        lambda: table.update("u1", emb=[0.5, float("nan")]),
+        lambda: table.update_many({"u1": {"emb": [0.5, 0.6]}, "u2": {"emb": np.array([float("nan"), 0.5])}}),
+    ):
+        with pytest.raises(ValueError, match="a vector with a NaN in column 'emb'"):
+            write()
+
+    assert _stored(store) == before
+
+
+@pytest.mark.parametrize("stored", [[], [0.1, 0.2, 0.3], None], ids=["empty", "longer", "none"])
+def test_an_update_specializes_a_declared_vector_column_as_a_write_does(tmp_path, stored):
+    """A handle that has written nothing yet meets a ``list[float]`` column no write has fixed the length of."""
+    columns = [
+        ColumnSpec("upload_id", role="identity"),
+        ColumnSpec("emb", role="source", arrow_type=pa.list_(pa.float32())),
+        ColumnSpec("other", role="source", arrow_type=pa.list_(pa.float32())),
+        ColumnSpec("_write_gen", role="internal", arrow_type=pa.int64()),
+    ]
+    spec = TableSpec(name="upload", identity="upload_id", columns=columns)
+    seed = LanceDBStore(tmp_path)
+    seed.open(spec, [])
+    seed._vector_dims["upload"] = {}
+    seed.write_rows("upload", [{"upload_id": "u1", "emb": stored, "_write_gen": 1}, {"upload_id": "u2", "_write_gen": 1}])
+    store = LanceDBStore(tmp_path)
+
+    assert store.update_matched("upload", "upload_id", {"u2": {"emb": [0.5, 0.6]}}, {}) == []
+
+    assert store.read_one("upload", "upload_id", "u2")["emb"] == pytest.approx([0.5, 0.6])
+    fixed = pa.list_(pa.float32(), 2)
+    assert store._tables["upload"].schema.field("emb").type == (fixed if stored is None else pa.list_(pa.float32()))
+    store.write_rows("upload", [{"upload_id": "u3", "other": [0.7, 0.8], "_write_gen": 2}])
+    assert store._tables["upload"].schema.field("other").type == fixed, "an update leaves the first write's look at the columns to that write"
+
+
+def test_a_lancedb_update_refuses_a_record_field_the_column_has_no_place_for(tmp_path):
+    store = LanceDBStore(tmp_path)
+    record = pa.struct([pa.field("n", pa.int64()), pa.field("label", pa.utf8())])
+    columns = [
+        ColumnSpec("upload_id", role="identity"),
+        ColumnSpec("meta", role="source", arrow_type=record),
+        ColumnSpec("size", role="source", arrow_type=pa.int64()),
+        ColumnSpec("_write_gen", role="internal", arrow_type=pa.int64()),
+    ]
+    store.open(TableSpec(name="upload", identity="upload_id", columns=columns), [])
+    store.write_rows("upload", [{"upload_id": name, "meta": {"n": 1, "label": name}, "size": 1, "_write_gen": 1} for name in ("u1", "u2")])
+    before = _stored(store)
+
+    with pytest.raises(ValueError, match="meta.extra"):
+        store.update_matched("upload", "upload_id", {"u1": {"size": 5}, "u2": {"meta": {"n": 2, "extra": "lost"}}}, {"tag": pa.utf8()})
+    with pytest.raises(TypeError, match="float 0.5 in column 'meta.n'"):
+        store.update_matched("upload", "upload_id", {"u1": {"size": 5}, "u2": {"meta": {"n": 0.5}}}, {"tag": pa.utf8()})
+    assert _stored(store) == before
+
+    assert store.update_matched("upload", "upload_id", {"u1": {"size": 5}, "u2": {"meta": {"n": 2, "label": None}}}, {}) == []
+    assert {row["upload_id"]: (row["meta"], row["size"]) for row in store.read_rows("upload")} == {
+        "u1": ({"n": 1, "label": "u1"}, 5),
+        "u2": ({"n": 2, "label": None}, 1),
+    }

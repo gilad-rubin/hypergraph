@@ -3,8 +3,9 @@
 ``validate_store()`` is a cheap shape check (isinstance + ``open``). This harness
 goes further: it drives a store through the *observable* contract HyperTable
 relies on — newest-generation reads, the full predicate operator set,
-delete-by-predicate counts, schema evolution, and parent/child filtering — and
-raises with a precise message naming every invariant the store violates.
+delete-by-predicate counts, schema evolution, matched updates, and parent/child
+filtering — and raises with a precise message naming every invariant the store
+violates.
 
 Use it against a fresh, empty store in your own test suite::
 
@@ -16,8 +17,9 @@ Use it against a fresh, empty store in your own test suite::
 
 The checks assert only *observable* behavior, so they pass for both Arrow-native
 stores (which use the Arrow types) and schemaless stores (which ignore them).
-Only the required abstract methods are exercised; optional methods (``search``,
-``save_manifest`` / ``load_manifest``) are out of scope.
+The required abstract methods and ``update_matched``, which every store has, are
+exercised; optional methods (``search``, ``save_manifest`` / ``load_manifest``)
+are out of scope.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ from typing import Any
 
 import pyarrow as pa
 
+from hypergraph.materialization._commit import dedup_rows
 from hypergraph.materialization._schema import ColumnSpec, TableSpec
 from hypergraph.materialization._table_store import TableStore
 
@@ -309,6 +312,72 @@ def _check_read_one_column_projection(store: TableStore) -> None:
     assert newest == {"label": "beta"}, f"read_one under projection must still return the newest generation; got {newest!r}"
 
 
+def _newest_rows(store: TableStore, table: str) -> dict[str, dict[str, Any]]:
+    return {row["cid"]: row for row in dedup_rows(store.read_rows(table), "cid")}
+
+
+def _check_update_matched_changes_named_columns_only(store: TableStore) -> None:
+    store.open(_binary_spec("c_upd"), [])
+    store.write_rows("c_upd", [_binary_row(idval, _BLOB, 1, thumb=b"old", label=idval) for idval in ("a", "b", "c", "d")])
+    changes = {"c": {"label": "C", "thumb": b"new"}, "a": {"label": "A"}, "b": {"thumb": None}}
+
+    missing = store.update_matched("c_upd", "cid", changes, {})
+
+    assert missing == [], f"update_matched must return [] when every identity has a stored row; got {missing!r}"
+    rows = _newest_rows(store, "c_upd")
+    assert set(rows) == {"a", "b", "c", "d"}, f"update_matched must never insert or remove a row; got {sorted(rows)}"
+    got = {idval: (row["label"], row["thumb"]) for idval, row in rows.items()}
+    assert got["a"] == ("A", b"old") and got["c"] == ("C", b"new"), (
+        f"update_matched must change the columns each row names, and keep one that only another row named; got {got!r}"
+    )
+    assert got["b"] == ("b", None), f"update_matched must clear a column given as None and keep an omitted one; got {got['b']!r}"
+    assert got["d"] == ("d", b"old"), f"update_matched must leave a row it was not given as it was; got {got['d']!r}"
+    assert {row["content"] for row in rows.values()} == {_BLOB}, "update_matched must keep the exact bytes of a column no row names"
+    assert {row["_row_fingerprint"] for row in rows.values()} == {"fp1"}, "update_matched must keep _row_fingerprint"
+    one = store.read_one("c_upd", "cid", "a")
+    assert one is not None and one["label"] == "A", f"read_one must return the updated row; got {one!r}"
+
+
+def _check_update_matched_adds_columns(store: TableStore) -> None:
+    store.open(_spec("c_upd_new"), [])
+    store.write_rows("c_upd_new", [_row("a", 1, 1), _row("b", 2, 1)])
+
+    missing = store.update_matched("c_upd_new", "cid", {"a": {"extra": "hello"}, "b": {"n": 5}}, {"extra": pa.utf8()})
+
+    got = {idval: (row["n"], row.get("extra")) for idval, row in _newest_rows(store, "c_upd_new").items()}
+    assert missing == [] and got == {"a": (1, "hello"), "b": (5, None)}, f"update_matched must add new_columns and store their values; got {got!r}"
+
+
+def _check_update_matched_with_a_missing_identity_writes_nothing(store: TableStore) -> None:
+    store.open(_spec("c_upd_missing"), [])
+    store.write_rows("c_upd_missing", [_row("a", 1, 1), _row("b", 2, 1)])
+    rows, columns = _newest_rows(store, "c_upd_missing"), store.column_names("c_upd_missing")
+    alone: dict[str, dict[str, Any]] = {"z": {"n": 9}}
+    mixed: dict[str, dict[str, Any]] = {"z": {"n": 9, "extra": "x"}, "a": {"n": 9}, "y": {"n": 9}, "b": {"extra": "x"}}
+
+    for changes, expected in ((alone, ["z"]), (mixed, ["z", "y"]), ({}, [])):
+        missing = store.update_matched("c_upd_missing", "cid", changes, {"extra": pa.utf8()})
+        assert missing == expected, f"update_matched must return the identities with no stored row, in input order; got {missing!r}, not {expected!r}"
+        assert _newest_rows(store, "c_upd_missing") == rows, f"update_matched must change no row for {list(changes)}, when 'z' and 'y' are not stored"
+        assert store.column_names("c_upd_missing") == columns, f"update_matched must add no column for {list(changes)}, when it changes no row"
+
+
+def _check_update_matched_starts_from_the_newest_generation(store: TableStore) -> None:
+    store.open(_binary_spec("c_upd_gen"), [])
+    older = _binary_row("a", _BLOB, 1, thumb=b"old", label="old")
+    newer = _binary_row("a", _BLOB[::-1], 2, thumb=b"new", label="new")
+    for row in (older, newer, {**newer, "cid": "b"}, {**older, "cid": "b"}):
+        store.write_rows("c_upd_gen", [row])
+
+    store.update_matched("c_upd_gen", "cid", {"a": {"label": "changed"}, "b": {"thumb": None}}, {})
+
+    for idval, want in {"a": ("changed", b"new"), "b": ("new", None)}.items():
+        for got in (store.read_one("c_upd_gen", "cid", idval), _newest_rows(store, "c_upd_gen")[idval]):
+            assert got is not None and (got["label"], got["thumb"], got["content"]) == (*want, _BLOB[::-1]), (
+                f"update_matched must change the newest generation and keep its other columns, not an older one's; got {got!r}"
+            )
+
+
 _CHECKS: list[Callable[[TableStore], None]] = [
     _check_open_and_roundtrip,
     _check_read_one_returns_newest_generation,
@@ -323,6 +392,10 @@ _CHECKS: list[Callable[[TableStore], None]] = [
     _check_binary_source_roundtrip,
     _check_binary_in_updates,
     _check_binary_null,
+    _check_update_matched_changes_named_columns_only,
+    _check_update_matched_adds_columns,
+    _check_update_matched_with_a_missing_identity_writes_nothing,
+    _check_update_matched_starts_from_the_newest_generation,
 ]
 
 # Column projection is a capability, not a universal requirement: a store that

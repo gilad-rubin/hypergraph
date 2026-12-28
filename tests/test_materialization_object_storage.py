@@ -196,6 +196,26 @@ def test_an_object_store_refuses_compare_and_set_indexes_and_branches(bucket, tm
     assert list(tmp_path.iterdir()) == []
 
 
+def test_rows_of_a_plain_table_on_s3_are_updated_in_one_call(bucket, tmp_path):
+    uploads = Table(identity="upload_id", store=bucket.store())
+    uploads.append([{"upload_id": f"u{index}", "state": "pending", "emb": [float(index), 1.0]} for index in range(3)])
+
+    uploads.update_many({"u0": {"state": "done"}, "u2": {"owner": "ann"}})
+    uploads.update("u1", state=None)
+    before = bucket.writes()
+    with pytest.raises(KeyError, match="'gone'"):
+        uploads.update_many({"u0": {"state": "lost", "size": 1}, "gone": {"state": "lost"}})
+
+    assert bucket.writes() == before
+    reopened = Table(identity="upload_id", store=bucket.store())
+    assert sorted(reopened.rows(), key=lambda row: row["upload_id"]) == [
+        {"upload_id": "u0", "state": "done", "emb": [0.0, 1.0], "owner": None},
+        {"upload_id": "u1", "state": None, "emb": [1.0, 1.0], "owner": None},
+        {"upload_id": "u2", "state": "pending", "emb": [2.0, 1.0], "owner": "ann"},
+    ]
+    assert list(tmp_path.iterdir()) == []
+
+
 @pytest.mark.parametrize(
     ("uri", "options"),
     [

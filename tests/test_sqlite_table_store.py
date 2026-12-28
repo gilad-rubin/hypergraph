@@ -9,6 +9,7 @@ itself runs in ``test_store_conformance.py``.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import multiprocessing
@@ -291,6 +292,51 @@ def test_a_column_named_like_a_rowid_alias_changes_neither_row_order_nor_the_tie
     assert store.read_one("t", "cid", "tie")[name] == "9", "a generation tie goes to the first-written row"
     assert store.compare_and_set("t", "cid", "tie", {name: "9"}, {name: "claimed"}, {}) is True
     assert store.read_one("t", "cid", "tie")[name] == "claimed"
+
+
+@pytest.mark.parametrize("name", ["rowid", "ROWID", "_rowid_", "oid"])
+def test_an_update_finds_its_rows_in_a_table_with_a_column_named_like_a_rowid_alias(store, name):
+    """The column holds other rows' insertion numbers, so an update that matched on it would change the wrong row."""
+    store.open(_spec("t", ColumnSpec(name, role="source", arrow_type=pa.utf8()), ColumnSpec("n", role="source", arrow_type=pa.int64())), [])
+    store.write_rows("t", [{"cid": cid, name: value, "n": 1, "_write_gen": 1} for cid, value in (("a", "3"), ("b", "1"), ("c", "2"))])
+    store.write_rows("t", [{"cid": "b", name: "older", "n": 0, "_write_gen": 0}])
+
+    assert store.update_matched("t", "cid", {"b": {"n": 20}, "c": {name: "9"}}, {}) == []
+
+    assert [(row["cid"], row[name], row["n"]) for row in store.read_rows("t")] == [("a", "3", 1), ("b", "1", 20), ("c", "9", 1)]
+
+
+def _sqlite_adds_a_column_named_rowid() -> bool:
+    """Newer SQLite versions refuse ``ALTER TABLE ... ADD COLUMN rowid``; all of them create a table with one."""
+    with contextlib.closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE t (cid TEXT)")
+        try:
+            db.execute("ALTER TABLE t ADD COLUMN rowid INTEGER")
+        except sqlite3.OperationalError:
+            return False
+        return True
+
+
+def test_an_update_that_adds_a_column_named_rowid_changes_its_rows_or_nothing(numbers):
+    numbers.write_rows("t", [{"cid": "b", "n": 0, "_write_gen": 0}])
+    before = numbers.column_names("t"), numbers.read_rows("t")
+    changes = {"b": {"rowid": 4}, "d": {"n": 40, "extra": 7, "rowid": 1}}
+    new_columns = {"extra": pa.int64(), "rowid": pa.int64()}
+
+    if not _sqlite_adds_a_column_named_rowid():
+        with pytest.raises(sqlite3.OperationalError, match="rowid"):
+            numbers.update_matched("t", "cid", changes, new_columns)
+        assert (numbers.column_names("t"), numbers.read_rows("t")) == before
+        return
+
+    assert numbers.update_matched("t", "cid", changes, new_columns) == []
+    assert [(row["cid"], row["n"], row["extra"], row["rowid"]) for row in numbers.read_rows("t")] == [
+        ("a", 1, None, None),
+        ("b", 2, None, 4),
+        ("c", 3, None, None),
+        ("d", 40, 7, 1),
+        ("e", 5, None, None),
+    ]
 
 
 def test_a_table_holding_all_three_rowid_aliases_is_refused(store):

@@ -14,7 +14,7 @@ import dataclasses
 import inspect
 import types
 import typing
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -69,6 +69,17 @@ def check_public_columns(columns: Collection[str] | None) -> None:
             "rows() returns public columns only.\n\n"
             f"Internal columns: {', '.join(internal)}\n\n"
             "How to fix: leave them out; status(), errors(), partial() and waiting() report what they hold."
+        )
+
+
+def require_public_changes(verb: str, identity: str, names: Iterable[str]) -> None:
+    """Refuse changes that name the row's identity, which would rename it, or a column the table keeps for itself."""
+    refused = sorted(name for name in names if name == identity or is_internal_column(name))
+    if refused:
+        raise ValueError(
+            f"{verb} cannot replace the identity or internal columns.\n\n"
+            f"Columns: {', '.join(refused)}\n\n"
+            "How to fix: leave them out of the changes. To store a row under another identity, write it there and delete the old one."
         )
 
 

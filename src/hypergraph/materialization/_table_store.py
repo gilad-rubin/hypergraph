@@ -5,8 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -157,6 +157,49 @@ class TableStore(ABC):
         contract.
         """
         raise NotImplementedError(f"{type(self).__name__} does not support atomic compare_and_set")
+
+    def update_matched(
+        self,
+        table_name: str,
+        identity_column: str,
+        changes: Mapping[Any, Mapping[str, Any]],
+        new_columns: Mapping[str, pa.DataType],
+    ) -> list[Any]:
+        """Return identities with no stored row. If any, nothing was written.
+
+        ``changes`` maps each identity to the new values of that row's named columns, never its identity or an internal
+        column. ``new_columns`` gives the Arrow type of each named column the table lacks. An implementation:
+
+        - never inserts, and returns the identities without a stored row in input order. If there is one, neither a
+          value nor the schema changed;
+        - keeps the value of a column a row does not name, ``_row_fingerprint`` included; an explicit ``None`` clears it;
+        - starts from each row's newest generation, and every newest-generation read shows the change. It may keep
+          ``_write_gen`` or raise it.
+
+        This default reads the whole stored rows, writes them again at a new generation through ``write_rows`` and
+        deletes the older ones through ``delete_rows``, so it works on any store. Override it when the backend can
+        update cells in place.
+        """
+        from hypergraph.materialization._commit import _key_lookups, dedup_rows
+        from hypergraph.materialization._provenance import normalize_value
+
+        lookups = list(_key_lookups([{identity_column: identity} for identity in changes], (identity_column,)))
+        stored = [row for lookup in lookups for row in self.read_rows(table_name, cast(RowPredicate, lookup))]
+        newest = {str(row[identity_column]): row for row in dedup_rows(stored, identity_column)}
+        missing = [identity for identity in changes if str(identity) not in newest]
+        if missing or not changes:
+            return missing
+        if new_columns:
+            self.evolve_schema(table_name, dict(new_columns))
+        write_gen = self.max_write_gen(table_name) + 1
+        updated = []
+        for identity, row_changes in changes.items():
+            row = {name: normalize_value(value) for name, value in newest[str(identity)].items()}
+            updated.append({**row, **row_changes, "_write_gen": write_gen})
+        self.write_rows(table_name, updated)
+        for lookup in lookups:
+            self.delete_rows(table_name, cast(RowPredicate, [*lookup, ("_write_gen", "lt", write_gen)]))
+        return []
 
     @abstractmethod
     def evolve_schema(self, table_name: str, new_columns: dict[str, pa.DataType]) -> list[str]:
