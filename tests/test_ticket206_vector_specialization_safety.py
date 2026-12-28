@@ -85,16 +85,17 @@ def _row2(cid: str, *, vec_a: list[float] | None, vec_b: list[float] | None, con
 def _seed_committed_rows(path: str, rows: list[dict[str, Any]], spec: TableSpec | None = None) -> LanceDBStore:
     """Commit rows through their own handle, leaving vector columns un-specialized.
 
-    The first row must carry ``None`` for every vector column so dimension
-    detection (which samples the first row of the first write) finds nothing to
-    specialize — the exact state of a real store whose rows were written before
-    any embedding existed. Returns the seeding handle so a test can commit a
-    further batch (a second physical fragment) through it.
+    The first row must carry ``None`` for every vector column and is written on
+    its own, so dimension detection (which samples the first write) finds nothing
+    to specialize — the exact state of a real store whose rows were written
+    before any embedding existed. Returns the seeding handle so a test can commit
+    a further batch (another physical fragment) through it.
     """
     assert not any(isinstance(v, list) for v in rows[0].values())
     store = LanceDBStore(path)
     store.open(spec or _vec_spec(), [])
-    store.write_rows("t", rows)
+    store.write_rows("t", rows[:1])
+    store.write_rows("t", rows[1:])
     for field in store._tables["t"].schema:
         assert not pa.types.is_fixed_size_list(field.type)
     return store
@@ -337,6 +338,44 @@ def test_fresh_world_first_write_specializes_and_searches(tmp_path) -> None:
     assert vec_type == pa.list_(pa.float32(), 3)
     hits = _fresh.search("t", query_vector=[1.0, 0.0, 0.0], vector_column="vec", limit=1)
     assert [h["cid"] for h in hits] == ["a"]
+
+
+def test_each_column_specializes_from_its_first_vector_in_the_first_batch(tmp_path) -> None:
+    path = str(tmp_path / "later-rows")
+    spec = _vec2_spec()
+    rows = [
+        _row2("a", vec_a=None, vec_b=None, content=_BLOB_A),
+        _row2("b", vec_a=None, vec_b=[1.0, 2.0], content=_BLOB_B),
+        _row2("c", vec_a=[1.0, 2.0, 3.0], vec_b=[3.0, 4.0], content=b"c"),
+    ]
+    later = _row2("d", vec_a=[4.0, 5.0, 6.0], vec_b=[5.0, 6.0], content=b"d", write_gen=2)
+    store = LanceDBStore(path)
+    store.open(spec, [])
+    store.write_rows("t", rows)
+    store.write_rows("t", [later])
+
+    schema = store._tables["t"].schema
+    assert schema.field("vec_a").type == pa.list_(pa.float32(), 3)
+    assert schema.field("vec_b").type == pa.list_(pa.float32(), 2)
+    _assert_rows_preserved(path, [*rows, later], spec)
+    hits = store.search("t", query_vector=[4.0, 5.0, 6.0], vector_column="vec_a", limit=1)
+    assert [hit["cid"] for hit in hits] == ["d"]
+
+
+@pytest.mark.parametrize("stored", [[], [0.1, 0.2]], ids=["empty", "shorter"])
+def test_a_later_vector_leaves_a_column_that_stores_another_length_as_it_is(tmp_path, stored) -> None:
+    path = str(tmp_path / "mixed-lengths")
+    seed = [_row("a", vec=None, content=_BLOB_A), _row("b", vec=stored, content=_BLOB_B)]
+    _seed_committed_rows(path, seed)
+
+    store = LanceDBStore(path)
+    store.open(_vec_spec(), [])
+    batch = [_row("c", vec=None, content=b"c", write_gen=2), _row("d", vec=[1.0, 2.0, 3.0], content=b"d", write_gen=2)]
+    store.write_rows("t", batch)
+
+    _assert_rows_preserved(path, [*seed, *batch])
+    _fresh, _rows, vec_type = _fresh_committed_state(path)
+    assert vec_type == pa.list_(pa.float64())
 
 
 # --- Crash AFTER publish: the trigger-row append fails post-specialization ------

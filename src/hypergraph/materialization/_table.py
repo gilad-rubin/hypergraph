@@ -6,7 +6,7 @@ import hashlib
 import json
 from typing import Any
 
-from hypergraph.materialization._commit import read_newest_rows
+from hypergraph.materialization._commit import _as_predicate, _key_lookups, read_newest_rows
 from hypergraph.materialization._provenance import normalize_value
 from hypergraph.materialization._schema import ColumnSpec, TableSpec, check_public_columns, is_internal_column, python_type_to_arrow
 from hypergraph.materialization._table_store import TableStore
@@ -19,6 +19,24 @@ def _predicate(where: Any) -> list[tuple[str, str, Any]]:
     if isinstance(where, dict):
         return [(name, "eq", value) for name, value in where.items()]
     return list(where)
+
+
+def _column_type(values: list[Any]) -> Any:
+    """The Arrow type of a new column holding ``values``: its first value's, and for lists their first item's.
+
+    Lists of numbers are lists of float when any of them holds one, else lists of int. All None is text.
+    """
+    first = next((value for value in values if value is not None), None)
+    if not isinstance(first, list):
+        return python_type_to_arrow(str if first is None else type(first))
+    lists = [value for value in values if isinstance(value, list)]
+    first_item = next((item for value in lists for item in value if item is not None), None)
+    if isinstance(first_item, bool):
+        return python_type_to_arrow(list[bool])
+    if isinstance(first_item, (int, float)):
+        has_float = any(isinstance(item, float) for value in lists for item in value)
+        return python_type_to_arrow(list[float] if has_float else list[int])
+    return python_type_to_arrow(list)
 
 
 class Table:
@@ -67,43 +85,54 @@ class Table:
             "How to fix: call append(item_id='i-1', ...) or append([{'item_id': 'i-1', ...}])."
         )
 
-    def _evolve(self, item: dict[str, Any]) -> None:
-        additions = self._new_columns(item)
+    def _evolve(self, items: list[dict[str, Any]]) -> None:
+        additions = self._new_columns(items)
         if additions:
             self._store.evolve_schema(self.table_name, additions)
 
-    def _new_columns(self, item: dict[str, Any]) -> dict[str, Any]:
-        known = set(self._store.column_names(self.table_name))
-        return {
-            name: python_type_to_arrow(type(value) if value is not None else str)
-            for name, value in item.items()
-            if name not in known and name != self._identity
-        }
+    def _new_columns(self, items: list[dict[str, Any]]) -> dict[str, Any]:
+        """The type of each column in ``items`` that the table lacks."""
+        known = {self._identity, *self._store.column_names(self.table_name)}
+        values: dict[str, list[Any]] = {}
+        for item in items:
+            for name, value in item.items():
+                if name not in known:
+                    values.setdefault(name, []).append(value)
+        return {name: _column_type(column) for name, column in values.items()}
 
     def append(self, *args: Any, **kwargs: Any) -> RowReceipt | TableReceipt:
-        """Append rows whose identities are absent; existing identities are skipped."""
+        """Append in one write the rows whose identities are absent; one already stored, or earlier in the list, is skipped."""
         items, single = self._items(*args, **kwargs)
-        write_gen = self._store.max_write_gen(self.table_name) + 1
+        present = {
+            row[self._identity]
+            for lookup in _key_lookups(items, (self._identity,))
+            for row in self._store._read_projected(self.table_name, _as_predicate(lookup), columns=[self._identity])
+        }
+        accepted: list[dict[str, Any]] = []
         receipts: list[RowReceipt] = []
         for item in items:
             identity_value = item[self._identity]
-            if self._store.read_one(self.table_name, self._identity, identity_value) is not None:
-                receipts.append(RowReceipt(str(identity_value), WriteOutcome.SKIPPED, RowStatus.COMPLETE))
-                continue
-            self._evolve(item)
-            row = dict(item)
-            payload = json.dumps(item, sort_keys=True, default=repr).encode()
-            row.update(
-                _row_fingerprint=hashlib.sha256(payload).hexdigest(),
-                _write_gen=write_gen,
-                _status="complete",
-                _error=None,
-                _question=None,
-            )
-            self._store.write_rows(self.table_name, [row])
-            receipts.append(RowReceipt(str(identity_value), WriteOutcome.INSERTED, RowStatus.COMPLETE))
-        result = TableReceipt(tuple(receipts))
-        return result.receipts[0] if single else result
+            outcome = WriteOutcome.SKIPPED if identity_value in present else WriteOutcome.INSERTED
+            receipts.append(RowReceipt(str(identity_value), outcome, RowStatus.COMPLETE))
+            if outcome is WriteOutcome.INSERTED:
+                present.add(identity_value)
+                accepted.append(item)
+        if accepted:
+            write_gen = self._store.max_write_gen(self.table_name) + 1
+            rows = []
+            for item in accepted:
+                payload = json.dumps(item, sort_keys=True, default=repr).encode()
+                internal = {
+                    "_row_fingerprint": hashlib.sha256(payload).hexdigest(),
+                    "_write_gen": write_gen,
+                    "_status": "complete",
+                    "_error": None,
+                    "_question": None,
+                }
+                rows.append({**item, **internal})
+            self._evolve(accepted)
+            self._store.write_rows(self.table_name, rows)
+        return receipts[0] if single else TableReceipt(tuple(receipts))
 
     def update(self, identity_value: str, **changes: Any) -> RowReceipt:
         existing = self._store.read_one(self.table_name, self._identity, identity_value)
@@ -113,7 +142,7 @@ class Table:
                 f"Identity: {identity_value!r}\n\n"
                 "How to fix: append the row before updating it, or use an existing identity."
             )
-        self._evolve({self._identity: identity_value, **changes})
+        self._evolve([changes])
         write_gen = self._store.max_write_gen(self.table_name) + 1
         row = {name: normalize_value(value) for name, value in existing.items()}
         row.update(changes)
@@ -135,7 +164,7 @@ class Table:
         if self._identity in changes or any(is_internal_column(name) for name in changes):
             raise ValueError("compare_and_set changes cannot replace the identity or internal columns")
         normalized_changes = {name: normalize_value(value) for name, value in changes.items()}
-        new_columns = self._new_columns({self._identity: identity_value, **normalized_changes})
+        new_columns = self._new_columns([normalized_changes])
         return self._store.compare_and_set(
             self.table_name,
             self._identity,

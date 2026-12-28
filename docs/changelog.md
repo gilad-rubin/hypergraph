@@ -438,6 +438,24 @@ was recreated, so they are not links.
 
 ### Fixed
 
+- **HyperTable: `Table` stores vectors, and lists of whole numbers or bools, on `LanceDBStore`.** Any of them in a new column
+  failed, because the column was created for text. `append`, `update` and `compare_and_set` now type it by its items:
+  - Lists with a float among them make a float32 vector column, which `search()` can use. Lists of another length than the
+    first vector are refused, an empty one too.
+  - Lists of whole numbers make an int64 list column, and lists of bools a bool one. Both keep exact values and any length.
+
+- **HyperTable: `LanceDBStore` no longer cuts a fraction to a whole number.** `0.5` written to an integer column, or to an
+  integer inside a list or a record, was stored as `0`. It now raises `TypeError`, and nothing from that call is
+  written. A float without a fraction, such as `2.0`, is still stored as `2`.
+
+- **HyperTable: `LanceDBStore` finds a column's first vector in any row of a table's first write.** It looked at the first
+  row alone, so when that row had no vector, the vectors in the rows after it were not searchable. A column that already
+  stores a list of another length stays as it is.
+
+- **HyperTable: a new `Table` column takes the type of its first value that is not `None`.** With `None` in the first row
+  of a list, `append` created a text column and then refused the numbers in the next rows. A column that is `None` in
+  every row is still text.
+
 - **Durable Host: `RunQuery(key=..., repeated=...)` counts every rerun in the Run Home.** It looked for reruns only among
   the Runs holding the key, so a Run repeated by one without the key, such as a retry a runner made directly, was still
   listed as the newest.
@@ -937,6 +955,15 @@ was recreated, so they are not links.
   and `client.rerun()` accepts it. (#496)
 
 ### Changed
+
+- **HyperTable: `Table.append([...])` writes the whole list in one commit.** It looks identities up at most 1,000 at a time
+  and writes the new rows together, instead of one read and one commit for each row. The receipts, their order and what is
+  skipped stay the same. Three things to know:
+  - **A refused row refuses the list.** If any row fails validation or encoding, none of the list is written. Before, the
+    rows ahead of it stayed written.
+  - **New columns are a commit of their own**, made before the rows. If the rows are then refused, the empty columns stay.
+  - **The check and the write are not atomic.** The gap between them now spans the whole list, so another writer can add
+    one of its identities in between, and both rows are then stored.
 
 - **Durable Host: one machine, by design.** The planned multi-server Postgres Run Home is dropped, to keep the Host lean.
   One Run Home stays one SQLite file on one machine.

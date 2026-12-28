@@ -5,13 +5,15 @@ from __future__ import annotations
 import json
 import os
 import threading
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 import lancedb
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from hypergraph.materialization._provenance import normalize_value
 from hypergraph.materialization._schema import TableSpec
 from hypergraph.materialization._table_store import RowPredicate, TableStore, _cas_next_row, _physical_columns
 
@@ -90,6 +92,39 @@ def _undeclared_fields(value: Any, arrow_type: pa.DataType, path: str) -> list[s
     if pa.types.is_list(arrow_type) and pa.types.is_nested(arrow_type.value_type) and isinstance(value, list):
         return list(dict.fromkeys(lost for item in value for lost in _undeclared_fields(item, arrow_type.value_type, f"{path}[]")))
     return []
+
+
+def _fractions_in_integers(value: Any, arrow_type: pa.DataType, path: str) -> Iterator[tuple[str, float]]:
+    """Each float in ``value`` that an integer type would cut to a whole number, with its path."""
+    if pa.types.is_integer(arrow_type):
+        number = normalize_value(value)
+        if isinstance(number, float) and not number.is_integer():
+            yield path, number
+    elif pa.types.is_struct(arrow_type) and isinstance(value, dict):
+        for field in arrow_type:
+            yield from _fractions_in_integers(value.get(field.name), field.type, f"{path}.{field.name}")
+    elif pa.types.is_list(arrow_type) and (pa.types.is_integer(arrow_type.value_type) or pa.types.is_nested(arrow_type.value_type)):
+        items = normalize_value(value)
+        for item in items if isinstance(items, (list, tuple)) else ():
+            yield from _fractions_in_integers(item, arrow_type.value_type, f"{path}[]")
+
+
+def _is_vector(value: Any) -> TypeGuard[list[float]]:
+    return isinstance(value, list) and len(value) > 0 and isinstance(value[0], (int, float)) and not isinstance(value[0], bool)
+
+
+def _can_become_vector(arrow_type: pa.DataType) -> bool:
+    return pa.types.is_list(arrow_type) and not (pa.types.is_integer(arrow_type.value_type) or pa.types.is_boolean(arrow_type.value_type))
+
+
+def _first_vectors(rows: list[dict[str, Any]]) -> dict[str, list[float]]:
+    """Each column's first vector across ``rows``, whichever row holds it."""
+    vectors: dict[str, list[float]] = {}
+    for row in rows:
+        for name, value in row.items():
+            if name not in vectors and _is_vector(value):
+                vectors[name] = value
+    return vectors
 
 
 class LanceDBStore(TableStore):
@@ -235,7 +270,7 @@ class LanceDBStore(TableStore):
         schema = tbl.schema
 
         if table_name not in self._vector_dims:
-            self._detect_and_fix_vectors(table_name, rows[0])
+            self._detect_and_fix_vectors(table_name, self._vector_sample(table_name, rows))
             tbl = self._tables[table_name]
             schema = tbl.schema
 
@@ -254,6 +289,12 @@ class LanceDBStore(TableStore):
                         f"Column {field_obj.name!r} was created before the model gained them, and it keeps only the fields it had; "
                         "nothing from this call was written.\n\n"
                         "How to fix: return the new fields from a column of their own, or build the table again under another name=."
+                    )
+                if cut := next(_fractions_in_integers(val, field_obj.type, field_obj.name), None):
+                    raise TypeError(
+                        f"LanceDBStore cannot store float {cut[1]!r} in column {cut[0]!r} of table {table_name!r}.\n\n"
+                        "The column holds whole numbers, so the fraction would be lost; nothing from this call was written.\n\n"
+                        "How to fix: store whole numbers there, or put the values under a new column name, with a float in its first write."
                     )
                 if val is None:
                     arrays.append(pa.array([None], type=field_obj.type))
@@ -436,6 +477,23 @@ class LanceDBStore(TableStore):
     def _build_schema(self, spec: TableSpec) -> pa.Schema:
         return pa.schema([pa.field(name, arrow_type) for name, arrow_type in _physical_columns(spec)])
 
+    def _vector_sample(self, table_name: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
+        """``rows[0]``, with each vector it lacks taken from the first later row that has one.
+
+        A later vector is left out when the column stores a list of another length, which could not be cast to it.
+        """
+        tbl = self._tables[table_name]
+        tbl.checkout_latest()
+        types = {field.name: field.type for field in tbl.schema}
+        sample = dict(rows[0])
+        for name, vector in _first_vectors(rows).items():
+            if _is_vector(rows[0].get(name)) or name not in types or not _can_become_vector(types[name]):
+                continue
+            lengths = (pc.list_value_length(batch.column(name)) for batch in tbl.to_lance().to_batches(columns=[name]))
+            if all(pc.all(pc.equal(length, len(vector))).as_py() is not False for length in lengths):
+                sample[name] = vector
+        return sample
+
     def _detect_and_fix_vectors(self, table_name: str, row: dict[str, Any]) -> None:
         tbl = self._tables[table_name]
         # Advance to the latest committed version first: another connection on
@@ -446,11 +504,9 @@ class LanceDBStore(TableStore):
         upgrades: dict[str, int] = {}
 
         for field_obj in tbl.schema:
-            if pa.types.is_list(field_obj.type) and not (
-                pa.types.is_integer(field_obj.type.value_type) or pa.types.is_boolean(field_obj.type.value_type)
-            ):
+            if _can_become_vector(field_obj.type):
                 val = row.get(field_obj.name)
-                if isinstance(val, list) and len(val) > 0 and isinstance(val[0], (int, float)):
+                if _is_vector(val):
                     upgrades[field_obj.name] = len(val)
 
         if upgrades:
