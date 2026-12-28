@@ -440,7 +440,8 @@ was recreated, so they are not links.
   are refused, an empty one too.
 
 - **HyperTable: `LanceDBStore` finds a column's first vector in any row of a table's first write.** It looked at the first
-  row alone, so when that row had no vector, the vectors in the rows after it were not searchable.
+  row alone, so when that row had no vector, the vectors in the rows after it were not searchable. A column that already
+  stores a list of another length stays as it is.
 
 - **HyperTable: a new `Table` column takes the type of its first value that is not `None`.** With `None` in the first row
   of a list, `append` created a text column and then refused the numbers in the next rows. A column that is `None` in

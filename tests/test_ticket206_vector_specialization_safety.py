@@ -362,6 +362,22 @@ def test_each_column_specializes_from_its_first_vector_in_the_first_batch(tmp_pa
     assert [hit["cid"] for hit in hits] == ["d"]
 
 
+@pytest.mark.parametrize("stored", [[], [0.1, 0.2]], ids=["empty", "shorter"])
+def test_a_later_vector_leaves_a_column_that_stores_another_length_as_it_is(tmp_path, stored) -> None:
+    path = str(tmp_path / "mixed-lengths")
+    seed = [_row("a", vec=None, content=_BLOB_A), _row("b", vec=stored, content=_BLOB_B)]
+    _seed_committed_rows(path, seed)
+
+    store = LanceDBStore(path)
+    store.open(_vec_spec(), [])
+    batch = [_row("c", vec=None, content=b"c", write_gen=2), _row("d", vec=[1.0, 2.0, 3.0], content=b"d", write_gen=2)]
+    store.write_rows("t", batch)
+
+    _assert_rows_preserved(path, [*seed, *batch])
+    _fresh, _rows, vec_type = _fresh_committed_state(path)
+    assert vec_type == pa.list_(pa.float64())
+
+
 # --- Crash AFTER publish: the trigger-row append fails post-specialization ------
 # Historical note: at this ``Table.add`` seam the pre-#206 implementation
 # re-added ALL data to a freshly recreated table and an injected crash hid every
