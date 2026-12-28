@@ -7,6 +7,14 @@ was recreated, so they are not links.
 
 ### Added
 
+- **HyperTable: `Table.update_many({id: {column: value}})` changes many rows in one write.** Each row names its own columns:
+  one left out keeps its value, an explicit `None` clears it, and a new column is added. It returns a `TableReceipt` in the
+  order you gave. If any identity is not stored, one `KeyError` names them all and nothing is written, not even a new column.
+
+- **HyperTable: `TableStore.update_matched()`**, the store method behind `Table.update` and `Table.update_many`. The default
+  works on any store through its own `write_rows` and `delete_rows`; `SqliteTableStore` and `LanceDBStore` update cells
+  directly. `check_store_conformance` now checks it, so a store that overrides it wrongly is told what it broke.
+
 - **Durable Host: `await HostRuntime.open()` opens the Run Home off the event loop.** It returns the client and starts no
   worker, so a server can open, and if needed migrate, a large Run Home at startup and keep answering meanwhile.
   `serving()`, `serving_builder()`, `registering()` and `registering_builder()` now open it the same way, and concurrent
@@ -443,6 +451,11 @@ was recreated, so they are not links.
   - Lists with a float among them make a float32 vector column, which `search()` can use. Lists of another length than the
     first vector are refused, an empty one too.
   - Lists of whole numbers make an int64 list column, and lists of bools a bool one. Both keep exact values and any length.
+
+- **HyperTable: a change can no longer rename a row or overwrite an internal column.** `table.update("a", item_id="b")`
+  renamed row `a` to `b` and hid a stored `b`, and `_write_gen=` or `_status=` replaced the table's own bookkeeping.
+  `Table.update` now raises `ValueError` naming the columns, as `Table.compare_and_set` did, and writes nothing. This
+  includes passing the identity with its current value.
 
 - **HyperTable: `LanceDBStore` no longer cuts a fraction to a whole number.** `0.5` written to an integer column, or to an
   integer inside a list or a record, was stored as `0`. It now raises `TypeError`, and nothing from that call is
@@ -964,6 +977,11 @@ was recreated, so they are not links.
   - **New columns are a commit of their own**, made before the rows. If the rows are then refused, the empty columns stay.
   - **The check and the write are not atomic.** The gap between them now spans the whole list, so another writer can add
     one of its identities in between, and both rows are then stored.
+
+- **HyperTable: `Table.update` changes the row where it is stored.** It used to read the whole row, write it again and
+  delete the old one. On `SqliteTableStore` it now updates only the named cells, in one transaction. On `LanceDBStore` it
+  makes one `merge_insert` and never reads or sends a column you didn't name, such as a vector. The row keeps its
+  `_write_gen`. A store or subclass with its own `write_rows` or `delete_rows` is still written through them.
 
 - **Durable Host: one machine, by design.** The planned multi-server Postgres Run Home is dropped, to keep the Host lean.
   One Run Home stays one SQLite file on one machine.

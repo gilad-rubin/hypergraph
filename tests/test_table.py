@@ -717,6 +717,24 @@ def test_a_lancedb_vector_of_another_length_changes_nothing(tmp_path):
     assert _stored(store) == before
 
 
+@pytest.mark.parametrize("store_kind", ["lancedb", "wrapped-lancedb"])
+def test_a_vector_with_a_nan_is_refused_by_every_write(make_store):
+    store = make_store()
+    table = Table(identity="upload_id", store=store)
+    table.append([{"upload_id": "u1", "emb": [0.1, 0.2]}, {"upload_id": "u2", "emb": [0.3, 0.4]}])
+    before = _stored(store)
+
+    for write in (
+        lambda: table.append(upload_id="u3", emb=[0.5, float("nan")]),
+        lambda: table.update("u1", emb=[0.5, float("nan")]),
+        lambda: table.update_many({"u1": {"emb": [0.5, 0.6]}, "u2": {"emb": np.array([float("nan"), 0.5])}}),
+    ):
+        with pytest.raises(ValueError, match="a vector with a NaN in column 'emb'"):
+            write()
+
+    assert _stored(store) == before
+
+
 @pytest.mark.parametrize("stored", [[], [0.1, 0.2, 0.3], None], ids=["empty", "longer", "none"])
 def test_an_update_specializes_a_declared_vector_column_as_a_write_does(tmp_path, stored):
     """A handle that has written nothing yet meets a ``list[float]`` column no write has fixed the length of."""

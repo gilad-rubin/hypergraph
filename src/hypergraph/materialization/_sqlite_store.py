@@ -9,7 +9,7 @@ import os
 import sqlite3
 import sys
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -548,3 +548,47 @@ class SqliteTableStore(TableStore):
             if clause is not None:
                 db.execute(f"DELETE FROM {_q(table_name)}{clause[0]}", clause[1])
             return True
+
+    def update_matched(
+        self,
+        table_name: str,
+        identity_column: str,
+        changes: Mapping[Any, Mapping[str, Any]],
+        new_columns: Mapping[str, pa.DataType],
+    ) -> list[Any]:
+        """Look up, evolve and update cells in place in one transaction, so a refused value undoes the whole call.
+
+        A subclass that overrides ``write_rows`` or ``delete_rows`` gets the default, which writes through them.
+        """
+        if type(self).write_rows is not SqliteTableStore.write_rows or type(self).delete_rows is not SqliteTableStore.delete_rows:
+            return super().update_matched(table_name, identity_column, changes, new_columns)
+        if not changes:
+            return []
+        with self._writing() as db:
+            kinds = self._columns(db, table_name)
+            clause = None if kinds is None else _where(table_name, kinds, [(identity_column, "in", list(changes))])
+            if db is None or kinds is None or clause is None:
+                return list(changes)
+            sql_where, params = clause
+            rowid = _rowid_alias(table_name, kinds)
+            newest_first = f"{_WRITE_GENERATION} DESC, {rowid}" if "_write_gen" in kinds else rowid
+            newest: dict[str, int] = {}
+            superseded: list[tuple[int]] = []
+            for identity, row_id in db.execute(
+                f"SELECT {_q(identity_column)}, {rowid} FROM {_q(table_name)}{sql_where} ORDER BY {newest_first}", params
+            ):
+                if newest.setdefault(str(identity), row_id) != row_id:
+                    superseded.append((row_id,))
+            missing = [identity for identity in changes if str(identity) not in newest]
+            if missing:
+                return missing
+            kinds = self._add_columns(db, table_name, kinds, dict(new_columns))
+            rowid = _rowid_alias(table_name, kinds)
+            for identity, row_changes in changes.items():
+                names = [name for name in row_changes if name in kinds]
+                if names:
+                    assignments = ", ".join(f"{_q(name)} = ?" for name in names)
+                    cells = [_cell(table_name, name, kinds[name], row_changes[name]) for name in names]
+                    db.execute(f"UPDATE {_q(table_name)} SET {assignments} WHERE {rowid} = ?", [*cells, newest[str(identity)]])
+            db.executemany(f"DELETE FROM {_q(table_name)} WHERE {rowid} = ?", superseded)
+            return []

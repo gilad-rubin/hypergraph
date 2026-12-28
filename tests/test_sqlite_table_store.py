@@ -293,6 +293,20 @@ def test_a_column_named_like_a_rowid_alias_changes_neither_row_order_nor_the_tie
     assert store.read_one("t", "cid", "tie")[name] == "claimed"
 
 
+def test_an_update_that_adds_a_column_named_rowid_still_finds_its_rows(numbers):
+    numbers.write_rows("t", [{"cid": "b", "n": 0, "_write_gen": 0}])
+
+    assert numbers.update_matched("t", "cid", {"b": {"rowid": 4}, "d": {"n": 40, "rowid": 1}}, {"rowid": pa.int64()}) == []
+
+    assert [(row["cid"], row["n"], row["rowid"]) for row in numbers.read_rows("t")] == [
+        ("a", 1, None),
+        ("b", 2, 4),
+        ("c", 3, None),
+        ("d", 40, 1),
+        ("e", 5, None),
+    ]
+
+
 def test_a_table_holding_all_three_rowid_aliases_is_refused(store):
     three = [ColumnSpec(name, role="source", arrow_type=pa.utf8()) for name in ("rowid", "_rowid_", "OID")]
     with pytest.raises(ValueError, match="How to fix:") as caught:

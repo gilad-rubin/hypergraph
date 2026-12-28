@@ -4,11 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from typing import Any
 
 from hypergraph.materialization._commit import _as_predicate, _key_lookups, read_newest_rows
 from hypergraph.materialization._provenance import normalize_value
-from hypergraph.materialization._schema import ColumnSpec, TableSpec, check_public_columns, is_internal_column, python_type_to_arrow
+from hypergraph.materialization._schema import (
+    ColumnSpec,
+    TableSpec,
+    check_public_columns,
+    is_internal_column,
+    python_type_to_arrow,
+    require_public_changes,
+)
 from hypergraph.materialization._table_store import TableStore
 from hypergraph.materialization._types import RowReceipt, RowStatus, TableReceipt, WriteOutcome
 
@@ -135,24 +143,29 @@ class Table:
         return receipts[0] if single else TableReceipt(tuple(receipts))
 
     def update(self, identity_value: str, **changes: Any) -> RowReceipt:
-        existing = self._store.read_one(self.table_name, self._identity, identity_value)
-        if existing is None:
+        """Change the named columns of one stored row; ``KeyError`` when it is not stored."""
+        return self.update_many({identity_value: changes}).receipts[0]
+
+    def update_many(self, changes: Mapping[str, Mapping[str, Any]]) -> TableReceipt:
+        """Change stored rows in one write: ``changes`` maps each identity to that row's new column values.
+
+        A column left out of a row's changes keeps its value, and an explicit ``None`` clears it. When any identity
+        is not stored, one ``KeyError`` names them all and nothing is written.
+        """
+        require_public_changes("A Table update", self._identity, {name for row in changes.values() for name in row})
+        if not changes:
+            return TableReceipt(())
+        normalized = {identity: {name: normalize_value(value) for name, value in row.items()} for identity, row in changes.items()}
+        new_columns = self._new_columns(list(normalized.values()))
+        missing = self._store.update_matched(self.table_name, self._identity, normalized, new_columns)
+        if missing:
             raise KeyError(
                 "Table row does not exist.\n\n"
-                f"Identity: {identity_value!r}\n\n"
+                f"Identity: {', '.join(repr(identity) for identity in missing)}\n\n"
+                "Nothing from this call was written.\n\n"
                 "How to fix: append the row before updating it, or use an existing identity."
             )
-        self._evolve([changes])
-        write_gen = self._store.max_write_gen(self.table_name) + 1
-        row = {name: normalize_value(value) for name, value in existing.items()}
-        row.update(changes)
-        row["_write_gen"] = write_gen
-        self._store.write_rows(self.table_name, [row])
-        self._store.delete_rows(
-            self.table_name,
-            [(self._identity, "eq", identity_value), ("_write_gen", "lt", write_gen)],
-        )
-        return RowReceipt(str(identity_value), WriteOutcome.UPDATED, RowStatus.COMPLETE)
+        return TableReceipt(tuple(RowReceipt(str(identity), WriteOutcome.UPDATED, RowStatus.COMPLETE) for identity in changes))
 
     def compare_and_set(self, identity_value: str, expected: dict[str, Any] | None = None, **changes: Any) -> bool:
         """Atomically apply ``changes`` when the row matches ``expected``.
@@ -161,8 +174,7 @@ class Table:
         section. Unsupported stores therefore fail loudly instead of silently
         degrading to a racy read followed by a write.
         """
-        if self._identity in changes or any(is_internal_column(name) for name in changes):
-            raise ValueError("compare_and_set changes cannot replace the identity or internal columns")
+        require_public_changes("Table.compare_and_set()", self._identity, changes)
         normalized_changes = {name: normalize_value(value) for name, value in changes.items()}
         new_columns = self._new_columns([normalized_changes])
         return self._store.compare_and_set(

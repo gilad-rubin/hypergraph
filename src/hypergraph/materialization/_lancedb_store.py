@@ -5,14 +5,15 @@ from __future__ import annotations
 import json
 import os
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
-from typing import Any, TypeGuard
+from typing import Any, TypeGuard, cast
 
 import lancedb
 import pyarrow as pa
 import pyarrow.compute as pc
 
+from hypergraph.materialization._commit import _key_lookups, dedup_rows
 from hypergraph.materialization._provenance import normalize_value
 from hypergraph.materialization._schema import TableSpec
 from hypergraph.materialization._table_store import RowPredicate, TableStore, _cas_next_row, _physical_columns
@@ -107,6 +108,34 @@ def _fractions_in_integers(value: Any, arrow_type: pa.DataType, path: str) -> It
         items = normalize_value(value)
         for item in items if isinstance(items, (list, tuple)) else ():
             yield from _fractions_in_integers(item, arrow_type.value_type, f"{path}[]")
+
+
+def _cell(table_name: str, column: pa.Field, value: Any) -> pa.Array:
+    """``value`` as a one-item array of the column's type; a vector with a NaN, or a value that would lose a field or a fraction, is refused."""
+    if lost := _undeclared_fields(value, column.type, column.name):
+        raise ValueError(
+            f"LanceDBStore cannot store {', '.join(lost)} in table {table_name!r}.\n\n"
+            f"Column {column.name!r} was created before the model gained them, and it keeps only the fields it had; "
+            "nothing from this call was written.\n\n"
+            "How to fix: return the new fields from a column of their own, or build the table again under another name=."
+        )
+    if cut := next(_fractions_in_integers(value, column.type, column.name), None):
+        raise TypeError(
+            f"LanceDBStore cannot store float {cut[1]!r} in column {cut[0]!r} of table {table_name!r}.\n\n"
+            "The column holds whole numbers, so the fraction would be lost; nothing from this call was written.\n\n"
+            "How to fix: store whole numbers there, or put the values under a new column name, with a float in its first write."
+        )
+    if value is None:
+        return pa.array([None], type=column.type)
+    if pa.types.is_fixed_size_list(column.type) and any(item != item for item in value):
+        raise ValueError(
+            f"LanceDBStore cannot store a vector with a NaN in column {column.name!r} of table {table_name!r}.\n\n"
+            "A vector search cannot measure a distance to it; nothing from this call was written.\n\n"
+            "How to fix: store numbers only, or None for a row without a vector."
+        )
+    if pa.types.is_list(column.type) and not pa.types.is_nested(column.type.value_type) and isinstance(value, list):
+        return pa.array([pa.array(value, type=column.type.value_type)], type=column.type)
+    return pa.array([value], type=column.type)
 
 
 def _is_vector(value: Any) -> TypeGuard[list[float]]:
@@ -280,33 +309,74 @@ class LanceDBStore(TableStore):
                 if field_obj.name not in row:
                     row[field_obj.name] = None
 
-            arrays = []
-            for field_obj in schema:
-                val = row.get(field_obj.name)
-                if lost := _undeclared_fields(val, field_obj.type, field_obj.name):
-                    raise ValueError(
-                        f"LanceDBStore cannot store {', '.join(lost)} in table {table_name!r}.\n\n"
-                        f"Column {field_obj.name!r} was created before the model gained them, and it keeps only the fields it had; "
-                        "nothing from this call was written.\n\n"
-                        "How to fix: return the new fields from a column of their own, or build the table again under another name=."
-                    )
-                if cut := next(_fractions_in_integers(val, field_obj.type, field_obj.name), None):
-                    raise TypeError(
-                        f"LanceDBStore cannot store float {cut[1]!r} in column {cut[0]!r} of table {table_name!r}.\n\n"
-                        "The column holds whole numbers, so the fraction would be lost; nothing from this call was written.\n\n"
-                        "How to fix: store whole numbers there, or put the values under a new column name, with a float in its first write."
-                    )
-                if val is None:
-                    arrays.append(pa.array([None], type=field_obj.type))
-                elif pa.types.is_list(field_obj.type) and not pa.types.is_nested(field_obj.type.value_type) and isinstance(val, list):
-                    inner_type = field_obj.type.value_type
-                    inner_arr = pa.array(val, type=inner_type)
-                    arrays.append(pa.array([inner_arr], type=field_obj.type))
-                else:
-                    arrays.append(pa.array([val], type=field_obj.type))
+            arrays = [_cell(table_name, field_obj, row.get(field_obj.name)) for field_obj in schema]
             record_batches.append(pa.record_batch(arrays, schema=schema))
 
         tbl.add(pa.Table.from_batches(record_batches, schema=schema))
+
+    def update_matched(
+        self,
+        table_name: str,
+        identity_column: str,
+        changes: Mapping[Any, Mapping[str, Any]],
+        new_columns: Mapping[str, pa.DataType],
+    ) -> list[Any]:
+        """Update the named cells with one ``merge_insert``; a column no row names is never read here.
+
+        Every value is converted before the first write, so a refused one leaves the table as it was. A subclass that
+        overrides ``write_rows`` or ``delete_rows`` gets the default, which writes through them.
+        """
+        if type(self).write_rows is not LanceDBStore.write_rows or type(self).delete_rows is not LanceDBStore.delete_rows:
+            return super().update_matched(table_name, identity_column, changes, new_columns)
+        if not changes:
+            return []
+        tbl = self._readable(table_name)
+        if tbl is None:
+            return list(changes)
+
+        types = {field.name: field.type for field in tbl.schema}
+        additions = {name: arrow_type for name, arrow_type in new_columns.items() if name not in types}
+        named = list(dict.fromkeys(name for row_changes in changes.values() for name in row_changes if name in types or name in additions))
+        gap_columns = [name for name in named if name in types and any(name not in row_changes for row_changes in changes.values())]
+
+        dataset = tbl.to_lance()
+        stored: list[dict[str, Any]] = []
+        for lookup in _key_lookups([{identity_column: identity} for identity in changes], (identity_column,)):
+            matches = build_lance_filter(cast(RowPredicate, lookup))
+            stored += dataset.to_table(columns=[identity_column, "_write_gen", *gap_columns], filter=matches, with_row_id=True).to_pylist()
+        newest = {str(row[identity_column]): row for row in dedup_rows(stored, identity_column)}
+        missing = [identity for identity in changes if str(identity) not in newest]
+        if missing:
+            return missing
+
+        rows = []
+        for identity, row_changes in changes.items():
+            existing = newest[str(identity)]
+            rows.append({identity_column: existing[identity_column], **{name: row_changes.get(name, existing.get(name)) for name in named}})
+        vectors = _first_vectors(rows)
+        unspecialized = self._vector_sample(table_name, [{}, *rows]) if vectors and table_name not in self._vector_dims else {}
+        for name, vector in vectors.items():
+            if name in additions and _can_become_vector(additions[name]):
+                additions[name] = pa.list_(pa.float32(), len(vector))
+            elif name in unspecialized:
+                types[name] = pa.list_(pa.float32(), len(vector))
+        types.update(additions)
+        schema = pa.schema([pa.field(name, types[name]) for name in (identity_column, *named)])
+        source = pa.Table.from_batches(
+            [pa.record_batch([_cell(table_name, column, row[column.name]) for column in schema], schema=schema) for row in rows], schema=schema
+        )
+
+        superseded = [str(row["_rowid"]) for row in stored if newest[str(row[identity_column])] is not row]
+        if superseded:
+            tbl.delete(f"_rowid IN ({', '.join(superseded)})")
+        if additions:
+            self.evolve_schema(table_name, additions)
+        if unspecialized:
+            self._detect_and_fix_vectors(table_name, unspecialized)
+            del self._vector_dims[table_name]
+        if named:
+            tbl.merge_insert(identity_column).when_matched_update_all().execute(source)
+        return []
 
     def delete_rows(self, table_name: str, where: RowPredicate) -> int:
         tbl = self._readable(table_name)
