@@ -31,6 +31,7 @@ import pytest
 
 from hypergraph import Graph, GraphConfigError
 from hypergraph.materialization import LanceDBStore, SqliteTableStore, Table
+from hypergraph.materialization._schema import ColumnSpec, TableSpec
 from hypergraph.materialization._types import RowReceipt, RowStatus, TableReceipt, WriteOutcome
 from tests.test_hypertable_rows_columns import LegacyStore
 
@@ -230,23 +231,23 @@ def _outcomes(receipt):
         [{"emb": [0.1, 0.2]}, {}],
         [{}, {"emb": [0.1, 0.2]}],
         [{"emb": None}, {"emb": [0.1, 0.2]}],
-        [{}, {"emb": None}, {"emb": [1, 0]}],
+        [{}, {"emb": None}, {"emb": [1, 0]}, {"emb": [0.3, 0.4]}],
     ],
-    ids=["first-row", "later-row", "after-none", "whole-numbers"],
+    ids=["first-row", "later-row", "after-none", "whole-numbers-first"],
 )
 def test_a_vector_in_any_row_of_a_batch_makes_a_vector_column(store_kind, make_store, batch):
     store = make_store()
     table = Table(identity="upload_id", store=store)
 
     receipt = table.append([{"upload_id": f"u{index}", **row} for index, row in enumerate(batch)])
-    table.append(upload_id="later", emb=[0.3, 0.4])
+    table.append(upload_id="later", emb=[0.9, 0.8])
 
     assert {outcome for _id, outcome in _outcomes(receipt)} == {WriteOutcome.INSERTED}
-    vectors = [*(row.get("emb") for row in batch), [0.3, 0.4]]
+    vectors = [*(row.get("emb") for row in batch), [0.9, 0.8]]
     assert [row["emb"] for row in table.rows()] == [None if vector is None else pytest.approx(vector) for vector in vectors]
     if store_kind == "lancedb":
         assert store._tables["upload"].schema.field("emb").type == pa.list_(pa.float32(), 2)
-        hits = store.search("upload", query_vector=[0.3, 0.4], vector_column="emb", limit=1)
+        hits = store.search("upload", query_vector=[0.9, 0.8], vector_column="emb", limit=1)
         assert [hit["upload_id"] for hit in hits] == ["later"]
 
 
@@ -275,6 +276,63 @@ def test_update_and_compare_and_set_can_add_a_vector_column(table):
     assert table.compare_and_set("u2", summary_emb=[0.5, 1.0, 2.0]) is True
     assert table.get("u1")["emb"] == pytest.approx([0.1, 0.2])
     assert table.get("u2")["summary_emb"] == [0.5, 1.0, 2.0]
+
+
+@pytest.mark.parametrize("one_batch", [True, False])
+def test_lists_of_whole_numbers_keep_their_values_and_lengths(table, one_batch):
+    lists = [[1, 2], [3, 4, 5], [], [100000001, 16777217]]
+    rows = [{"upload_id": f"u{index}", "pages": pages} for index, pages in enumerate(lists)]
+    for batch in [rows] if one_batch else [[row] for row in rows]:
+        table.append(batch)
+    assert table.rows() == rows
+    assert {type(page) for row in table.rows() for page in row["pages"]} == {int}
+
+
+def test_update_can_change_the_length_of_a_list_of_whole_numbers(table):
+    table.append(upload_id="u1")
+    for pages in ([1, 2], [1, 2, 3], []):
+        table.update("u1", pages=pages)
+        assert table.get("u1")["pages"] == pages
+
+
+@pytest.mark.parametrize(("whole", "fraction"), [(5, 0.5), ([1, 2], [3, 0.5])], ids=["number", "list"])
+def test_a_fraction_never_becomes_a_whole_number(store_kind, table, whole, fraction):
+    table.append(upload_id="u1", size=whole)
+    batch = [{"upload_id": "u2", "size": whole}, {"upload_id": "u3", "size": fraction}]
+    if store_kind == "sqlite" and isinstance(whole, list):
+        table.append(batch)
+        assert table.get("u3")["size"] == fraction
+        return
+    for write in (lambda: table.append(batch), lambda: table.update("u1", size=fraction)):
+        with pytest.raises(TypeError, match=r"float 0\.5 in column 'size(\[\])?'"):
+            write()
+    assert table.rows() == [{"upload_id": "u1", "size": whole}]
+
+
+_COUNT = pa.struct([pa.field("n", pa.int64())])
+
+
+@pytest.mark.parametrize(
+    ("arrow_type", "fraction", "whole", "path"),
+    [
+        (pa.int64(), np.float32(0.5), 2.0, "cell"),
+        (pa.list_(pa.int64()), np.array([1.0, 0.5]), np.array([1, 2]), "cell[]"),
+        (pa.list_(pa.list_(pa.int64())), [[1], [2, 0.5]], [[1], [2, 3]], "cell[][]"),
+        (_COUNT, {"n": 0.5}, {"n": 2}, "cell.n"),
+        (pa.list_(_COUNT), [{"n": 1}, {"n": 0.5}], [{"n": 1}, {"n": None}], "cell[].n"),
+    ],
+    ids=["numpy-number", "numpy-array", "nested-list", "record", "list-of-records"],
+)
+def test_lancedb_refuses_a_fraction_wherever_a_column_holds_whole_numbers(tmp_path, arrow_type, fraction, whole, path):
+    store = LanceDBStore(tmp_path)
+    columns = [ColumnSpec("id", role="identity"), ColumnSpec("cell", role="source", arrow_type=arrow_type)]
+    store.open(TableSpec(name="t", identity="id", columns=columns), [])
+    with pytest.raises(TypeError) as refused:
+        store.write_rows("t", [{"id": "a", "cell": whole}, {"id": "b", "cell": fraction}])
+    assert f"float 0.5 in column {path!r}" in str(refused.value)
+    assert store.count("t") == 0
+    store.write_rows("t", [{"id": "a", "cell": whole}])
+    assert store.read_rows("t") == [{"id": "a", "cell": whole.tolist() if isinstance(whole, np.ndarray) else whole}]
 
 
 def test_lists_of_flags_and_of_text_are_not_vectors(table):
