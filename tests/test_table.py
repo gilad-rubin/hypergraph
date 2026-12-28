@@ -20,20 +20,26 @@ The store-independent pins run against both shipped stores, ``LanceDBStore``
 and ``SqliteTableStore``.
 """
 
+import functools
 import hashlib
 import json
 import multiprocessing
 
 import numpy as np
+import pyarrow as pa
 import pytest
 
 from hypergraph import Graph, GraphConfigError
 from hypergraph.materialization import LanceDBStore, SqliteTableStore, Table
+from hypergraph.materialization._types import RowReceipt, RowStatus, TableReceipt, WriteOutcome
+from tests.test_hypertable_rows_columns import LegacyStore
 
 
 def _store_at(kind, location):
     """The store ``kind`` names, at ``location`` (a folder for LanceDB, a file for SQLite)."""
-    return SqliteTableStore(f"{location}.db") if kind == "sqlite" else LanceDBStore(location)
+    if kind == "lancedb":
+        return LanceDBStore(location)
+    return {"sqlite": SqliteTableStore, "legacy": LegacyStore}[kind](f"{location}.db")
 
 
 def _contend_cas_in_process(kind, store_path, barrier, index, queue):
@@ -188,3 +194,176 @@ def test_table_opens_a_store_written_by_the_old_plain_hypertable_shape(tmp_path)
     raw = LanceDBStore(store_path).read_rows("upload")
     assert len(raw) == 1
     assert {"upload_id", "name", "content", "sha256", "_row_fingerprint", "_write_gen", "_status", "_error"} <= set(raw[0].keys())
+
+
+def _record_calls(store, patch):
+    """Every read and write the store answers from here on; a second ``write_rows`` fails at once."""
+    calls = []
+
+    def record(name):
+        original = getattr(store, name)
+
+        @functools.wraps(original)
+        def recorded(*args, **kwargs):
+            assert name != "write_rows" or not _named(calls, "write_rows"), "one append made a second data commit"
+            calls.append((name, args, kwargs))
+            return original(*args, **kwargs)
+
+        patch.setattr(store, name, recorded)
+
+    for name in ("read_rows", "read_one", "write_rows", "evolve_schema"):
+        record(name)
+    return calls
+
+
+def _named(calls, name):
+    return [(args, kwargs) for called, args, kwargs in calls if called == name]
+
+
+def _outcomes(receipt):
+    return [(row.id, row.outcome) for row in receipt.receipts]
+
+
+@pytest.mark.parametrize(
+    "batch",
+    [
+        [{"emb": [0.1, 0.2]}, {}],
+        [{}, {"emb": [0.1, 0.2]}],
+        [{"emb": None}, {"emb": [0.1, 0.2]}],
+        [{}, {"emb": None}, {"emb": [1, 0]}],
+    ],
+    ids=["first-row", "later-row", "after-none", "whole-numbers"],
+)
+def test_a_vector_in_any_row_of_a_batch_makes_a_vector_column(store_kind, make_store, batch):
+    store = make_store()
+    table = Table(identity="upload_id", store=store)
+
+    receipt = table.append([{"upload_id": f"u{index}", **row} for index, row in enumerate(batch)])
+    table.append(upload_id="later", emb=[0.3, 0.4])
+
+    assert {outcome for _id, outcome in _outcomes(receipt)} == {WriteOutcome.INSERTED}
+    vectors = [*(row.get("emb") for row in batch), [0.3, 0.4]]
+    assert [row["emb"] for row in table.rows()] == [None if vector is None else pytest.approx(vector) for vector in vectors]
+    if store_kind == "lancedb":
+        assert store._tables["upload"].schema.field("emb").type == pa.list_(pa.float32(), 2)
+        hits = store.search("upload", query_vector=[0.3, 0.4], vector_column="emb", limit=1)
+        assert [hit["upload_id"] for hit in hits] == ["later"]
+
+
+@pytest.mark.parametrize("other", [[], [0.1, 0.2, 0.3]], ids=["empty", "longer"])
+@pytest.mark.parametrize("vector_first", [True, False])
+def test_lists_of_two_lengths_are_kept_by_sqlite_and_refused_whole_by_lancedb(store_kind, make_store, other, vector_first):
+    table = Table(identity="upload_id", store=make_store())
+    batch = [{"upload_id": "vector", "emb": [0.1, 0.2]}, {"upload_id": "other", "emb": other}]
+    batch = batch if vector_first else batch[::-1]
+
+    if store_kind == "sqlite":
+        table.append(batch)
+        assert table.rows() == batch
+        return
+    with pytest.raises(pa.ArrowInvalid, match="Length of item not correct"):
+        table.append(batch)
+    assert table.count() == 0
+    valid = next(row for row in batch if row["emb"])
+    table.append([{"upload_id": "none", "emb": None}, valid])
+    assert table.get(valid["upload_id"])["emb"] == pytest.approx(valid["emb"])
+
+
+def test_update_and_compare_and_set_can_add_a_vector_column(table):
+    table.append([{"upload_id": "u1"}, {"upload_id": "u2"}])
+    table.update("u1", emb=[0.1, 0.2])
+    assert table.compare_and_set("u2", summary_emb=[0.5, 1.0, 2.0]) is True
+    assert table.get("u1")["emb"] == pytest.approx([0.1, 0.2])
+    assert table.get("u2")["summary_emb"] == [0.5, 1.0, 2.0]
+
+
+def test_lists_of_flags_and_of_text_are_not_vectors(table):
+    table.append([{"upload_id": "u1", "tags": []}, {"upload_id": "u2", "flags": [True, False], "tags": ["a", "b"]}])
+    table.append(upload_id="u3", flags=[False], tags=["c"])
+    assert [row["flags"] for row in table.rows()] == [None, [True, False], [False]]
+    assert {type(flag) for row in table.rows() for flag in row["flags"] or []} == {bool}
+    assert [row["tags"] for row in table.rows()] == [[], ["a", "b"], ["c"]]
+
+
+def test_a_new_column_takes_the_type_of_its_first_value(table):
+    table.append([{"upload_id": "u1", "size": None, "note": None}, {"upload_id": "u2", "size": 5, "note": None}])
+    table.append(upload_id="u3", size=7, note="text")
+    assert table.rows(columns=["size", "note"]) == [{"size": None, "note": None}, {"size": 5, "note": None}, {"size": 7, "note": "text"}]
+
+
+def test_a_batch_skips_stored_and_repeated_identities_and_their_columns(make_store):
+    store = make_store()
+    table = Table(identity="upload_id", store=store)
+    table.append(upload_id="u1", name="stored")
+
+    receipt = table.append(
+        [
+            {"upload_id": "u2", "name": "first"},
+            {"upload_id": "u1", "name": "again", "size": "skipped", "only_stored": 1},
+            {"upload_id": "u2", "name": "second", "size": "skipped", "only_repeated": 1},
+            {"upload_id": "u3", "name": "third", "size": 3},
+        ]
+    )
+
+    assert _outcomes(receipt) == [
+        ("u2", WriteOutcome.INSERTED),
+        ("u1", WriteOutcome.SKIPPED),
+        ("u2", WriteOutcome.SKIPPED),
+        ("u3", WriteOutcome.INSERTED),
+    ]
+    assert table.rows() == [
+        {"upload_id": "u1", "name": "stored", "size": None},
+        {"upload_id": "u2", "name": "first", "size": None},
+        {"upload_id": "u3", "name": "third", "size": 3},
+    ]
+    assert not {"only_stored", "only_repeated"} & set(store.column_names("upload"))
+    before = store.column_names("upload")
+    assert _outcomes(table.append([{"upload_id": "u1", "brand_new": 1}])) == [("u1", WriteOutcome.SKIPPED)]
+    assert store.column_names("upload") == before
+
+
+@pytest.mark.parametrize("store_kind", ["lancedb", "sqlite", "legacy"])
+def test_a_large_batch_looks_identities_up_in_bounded_lists_and_commits_once(store_kind, make_store, monkeypatch):
+    store = make_store()
+    table = Table(identity="upload_id", store=store)
+    stored = ["u0007", "u1100"]
+    table.append([{"upload_id": identity} for identity in stored])
+    calls = _record_calls(store, monkeypatch)
+
+    receipt = table.append([{"upload_id": f"u{index:04d}", "size": index} for index in range(1_200)])
+
+    reads = _named(calls, "read_rows")
+    assert [[(column, op, len(values)) for column, op, values in args[1]] for args, _kwargs in reads] == [
+        [("upload_id", "in", 1_000)],
+        [("upload_id", "in", 200)],
+    ]
+    assert [kwargs.get("columns") for _args, kwargs in reads] == [None if store_kind == "legacy" else ["upload_id"]] * 2
+    assert [len(_named(calls, name)) for name in ("read_one", "evolve_schema", "write_rows")] == [0, 1, 1]
+    assert [identity for identity, outcome in _outcomes(receipt) if outcome is WriteOutcome.SKIPPED] == stored
+    monkeypatch.undo()
+    assert table.count() == 1_200
+    assert len(store.read_rows("upload", [("_write_gen", "eq", 2)])) == 1_198
+
+
+def test_an_empty_batch_writes_nothing(make_store, monkeypatch):
+    store = make_store()
+    table = Table(identity="upload_id", store=store)
+    calls = _record_calls(store, monkeypatch)
+    assert table.append([]) == TableReceipt(())
+    assert not _named(calls, "write_rows") and not _named(calls, "evolve_schema")
+
+
+def test_one_keyword_row_returns_its_own_receipt(table):
+    assert table.append(upload_id="u1", name="a.pdf") == RowReceipt("u1", WriteOutcome.INSERTED, RowStatus.COMPLETE)
+    assert table.append(upload_id="u1", name="b.pdf") == RowReceipt("u1", WriteOutcome.SKIPPED, RowStatus.COMPLETE)
+    assert table.rows() == [{"upload_id": "u1", "name": "a.pdf"}]
+
+
+@pytest.mark.parametrize("bad", [{"upload_id": "u2", "size": "not a number"}, {"size": 2}], ids=["wrong-type", "no-identity"])
+def test_a_batch_with_one_bad_row_writes_none_of_it(table, bad):
+    good = [{"upload_id": "u1", "size": 1}, {"upload_id": "u3", "size": 3}]
+    with pytest.raises((TypeError, ValueError, KeyError)):
+        table.append([good[0], bad, good[1]])
+    assert table.count() == 0
+    table.append(good)
+    assert table.rows() == good
