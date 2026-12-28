@@ -169,6 +169,21 @@ class TestUpdate:
 
         assert table.get("d1") == before
 
+    @pytest.mark.parametrize("column", ["doc_id", "_row_fingerprint", "_status", "_recipe_fingerprint"])
+    @pytest.mark.parametrize("verb", ["update", "set"])
+    def test_no_change_replaces_the_identity_or_an_internal_column(self, store, verb, column):
+        table = Graph([clean, count_words]).as_table(identity="doc_id", store=store, runner=SyncRunner())
+        table.insert([{"doc_id": "d1", "text": "hello", "title": "one"}, {"doc_id": "d2", "text": "world", "title": "two"}])
+        before = sorted(store.read_rows("doc"), key=repr)
+
+        with pytest.raises(ValueError, match=f"(?s)HyperTable.{verb}.*identity or internal columns.*Columns: {column}\n"):
+            if verb == "update":
+                table.update("d1", title="changed", **{column: "d2"})
+            else:
+                table.set({"doc_id": "d1"}, title="changed", **{column: "d2"})
+
+        assert sorted(store.read_rows("doc"), key=repr) == before
+
     def test_an_override_column_keeps_a_correction_through_a_rederive(self, store):
         @node(output_name="shown_text")
         def show(clean_text: str, clean_text_override: str) -> str:
