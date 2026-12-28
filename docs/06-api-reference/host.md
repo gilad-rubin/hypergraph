@@ -1803,6 +1803,7 @@ stuck = await client.list(RunQuery(waiting=WaitingCondition.RECOVERY_EXHAUSTED))
 old = await client.list(RunQuery(older_than=timedelta(hours=1)))
 failed = await client.list(RunQuery(definition="refund", status=WorkflowStatus.FAILED))
 held = await client.list(RunQuery(key="review:doc-41"))   # one subject's runs
+named = await client.list(RunQuery(run_ids=["refund-7", "refund-9"]))   # these Runs
 ```
 
 Every field is a typed value — never a free string: `definition` matches
@@ -1828,13 +1829,36 @@ failed source that a completed rerun repeated is still left out of
 `RunQuery(status=WorkflowStatus.FAILED, repeated=False)`. A source rerun
 twice has two newest repeats, and both are kept.
 
-`key` is the one filter the **store** answers rather than Python: it narrows
-the read to one [`exclusive_key`](#one-live-run-per-subject) through
+`key` and `run_ids` are the filters the **store** answers rather than Python.
+`key` narrows the read to one [`exclusive_key`](#one-live-run-per-subject) through
 `idx_host_submissions_key` — an index SEARCH rather than a table scan
 filtered afterwards — and bare Tier-0 runs, which hold no key, drop out
 entirely. Every run ever
 submitted under the key matches, newest first, so the live holder (at most
 one) is the first row.
+
+`run_ids` lists only the Runs you name, by workflow id, through the primary
+keys, so the read costs what the named Runs cost however many the Home holds:
+
+```python
+ids = ["refund-7", "refund-9"]
+views = await client.list(RunQuery(run_ids=ids, limit=max(len(ids), 1)))
+```
+
+- It combines with every other field: a Run must match all of them. Results
+  stay newest first, whatever order the ids came in.
+- `limit` still applies, 100 by default. Pass `limit=max(len(ids), 1)` to list
+  every named Run; `limit=0` is refused, hence the `max`.
+- A repeated id counts once and an unknown id matches nothing. An empty
+  sequence lists nothing and reads nothing; `None` restricts nothing.
+- Anything but a sequence of strings is a `TypeError` and a blank id a
+  `ValueError`, both raised when the `RunQuery` is built.
+- A bare Tier-0 run or a nested run is listed when you name it.
+  [`node_timings(run_ids=...)`](#what-did-the-work-cost) differs: it selects only
+  Runs that have a submission, so such an id selects nothing there.
+- With `repeated`, a named Run counts as repeated even when the rerun that
+  names it is not among `run_ids`. That check reads the lineage of every
+  submission in the Home, so its cost grows with the Home.
 
 `RunView.created_at` and `RunView.completed_at` expose the Run ledger's own
 timestamps (`None` until the corresponding runs-row event exists). Read the

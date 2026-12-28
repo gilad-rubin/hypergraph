@@ -7,12 +7,14 @@ condition — it is never a ``WorkflowStatus`` and never enters the run row.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any
 
 from hypergraph.checkpointers.types import WorkflowStatus
+from hypergraph.host._attempt_census import validate_run_ids
 from hypergraph.host.definition import DefinitionId
 from hypergraph.host.refs import BatchRef, RunRef
 
@@ -261,9 +263,9 @@ class RunQuery:
         key: Restrict to work submitted under one ``exclusive_key`` — the
             subject, not the submission. Every run ever submitted under it
             matches, newest first, so the live holder (at most one) is the
-            first row. Unlike every other field this one is answered by the
-            store, through ``idx_host_submissions_key``; Tier-0 runs, which
-            carry no submission row, can never match.
+            first row. Answered by the store, through
+            ``idx_host_submissions_key``; Tier-0 runs, which carry no
+            submission row, can never match.
         repeated: Restrict by whether a rerun has repeated the Run — whether
             some other Run in the Home names it as its ``retry_of``.
             ``False`` keeps only the newest repeat of each lineage (a Run
@@ -273,6 +275,14 @@ class RunQuery:
             filter, so a failed source a completed rerun repeated is still
             repeated when the query asks only for failed Runs. A source rerun
             twice has two newest repeats, and both are kept.
+        run_ids: Restrict to the Runs named by workflow id, answered by the
+            store's primary keys. Stored as a tuple, each id once. ``None``
+            restricts nothing, an empty sequence lists nothing without a
+            read, and an unknown id matches nothing. ``limit`` still applies:
+            pass ``limit=max(len(ids), 1)`` to list every named Run. A bare
+            Tier-0 run or a nested run is listed when named, unlike
+            ``RunHomeReadModel.node_timings(run_ids=...)``, which selects
+            only Runs that have a submission.
     """
 
     definition: str | None = None
@@ -283,6 +293,15 @@ class RunQuery:
     batch: BatchRef | str | None = None
     key: str | None = None
     repeated: bool | None = None
+    run_ids: Sequence[str] | None = None
+
+    def __post_init__(self) -> None:
+        validate_run_ids(self.run_ids, verb="RunQuery")
+        if self.run_ids is None:
+            return
+        if any(not run_id.strip() for run_id in self.run_ids):
+            raise ValueError("RunQuery.run_ids must not contain a blank run id; omit run_ids to list every run.")
+        object.__setattr__(self, "run_ids", tuple(dict.fromkeys(self.run_ids)))
 
 
 # THE Batch-level outcome name for a child parked by the recovery brake.

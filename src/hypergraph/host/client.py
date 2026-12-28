@@ -906,14 +906,19 @@ def _filter_list_rows(
     query: RunQuery,
     *,
     admission_full: bool = False,
+    repeated_ids: set[str] | None = None,
 ) -> list[RunView]:
-    """Build views for joined rows and apply the RunQuery filters, newest first."""
+    """Build views for joined rows and apply the RunQuery filters, newest first.
+
+    ``repeated_ids`` is the store's answer for rows it narrowed; without it ``rows`` are the whole Home.
+    """
     cutoff = datetime.now(timezone.utc) - query.older_than if query.older_than is not None else None
     batch_id = _query_batch_id(query)
     views = [_build_view(home_uri, _row_run_id(submission, run), submission, run, admission_full=admission_full) for submission, run in rows]
     # Which Runs a rerun repeated, read off EVERY view before any filter
     # drops the rerun that names them.
-    repeated_ids = {view.retry_of for view in views if view is not None and view.retry_of is not None}
+    if repeated_ids is None:
+        repeated_ids = {view.retry_of for view in views if view is not None and view.retry_of is not None}
     matched: list[tuple[datetime, RunView]] = []
     for (submission, run), view in zip(rows, views, strict=True):
         if view is None:  # pragma: no cover - rows always carry one side
@@ -1494,21 +1499,47 @@ class RunHomeClient:
         creation time, and ``limit`` caps the result after newest-first
         ordering.
 
-        ``key`` is the one filter the store answers: it narrows the read to
-        one ``exclusive_key`` in SQL instead of reading every row and
-        discarding most of them, and drops bare Tier-0 runs, which hold no
-        key. ``RunQuery(key=...)`` is therefore how a submitter finds the
-        live holder of a subject.
+        ``key`` and ``run_ids`` are the filters the store answers: they
+        narrow the read in SQL instead of reading every row and discarding
+        most of them. ``key`` also drops bare Tier-0 runs, which hold no key,
+        so ``RunQuery(key=...)`` is how a submitter finds the live holder of
+        a subject. ``run_ids`` lists the named Runs, bare and nested ones
+        included, still capped by ``limit``.
         """
-        _validate_query(query)
-        rows = await self._home._list_run_rows(exclusive_key=query.key)
-        return _filter_list_rows(self._home.uri, rows, query, admission_full=await self._home._admission_is_full())
+        _, views = await self._matching_rows(query)
+        return views
 
     def list_sync(self, query: RunQuery) -> builtins.list[RunView]:
         """Sync mirror of ``list``."""
+        _, views = self._matching_rows_sync(query)
+        return views
+
+    async def _matching_rows(self, query: RunQuery) -> tuple[builtins.list[tuple[dict[str, Any] | None, Run | None]], builtins.list[RunView]]:
+        """The joined rows the store selected for ``query``, and the views that match it.
+
+        Repeats are read first: a rerun accepted in between then adds a row and never hides its source.
+        """
         _validate_query(query)
-        rows = self._home._list_run_rows_sync(exclusive_key=query.key)
-        return _filter_list_rows(self._home.uri, rows, query, admission_full=self._home._admission_is_full_sync())
+        if query.run_ids is not None and not query.run_ids:
+            return [], []
+        repeated_ids = None
+        if query.repeated is not None and (query.key is not None or query.run_ids is not None):
+            repeated_ids = await self._home._repeated_run_ids(exclusive_key=query.key, run_ids=query.run_ids)
+        rows = await self._home._list_run_rows(exclusive_key=query.key, run_ids=query.run_ids)
+        admission_full = await self._home._admission_is_full()
+        return rows, _filter_list_rows(self._home.uri, rows, query, admission_full=admission_full, repeated_ids=repeated_ids)
+
+    def _matching_rows_sync(self, query: RunQuery) -> tuple[builtins.list[tuple[dict[str, Any] | None, Run | None]], builtins.list[RunView]]:
+        """Sync mirror of ``_matching_rows``."""
+        _validate_query(query)
+        if query.run_ids is not None and not query.run_ids:
+            return [], []
+        repeated_ids = None
+        if query.repeated is not None and (query.key is not None or query.run_ids is not None):
+            repeated_ids = self._home._repeated_run_ids_sync(exclusive_key=query.key, run_ids=query.run_ids)
+        rows = self._home._list_run_rows_sync(exclusive_key=query.key, run_ids=query.run_ids)
+        admission_full = self._home._admission_is_full_sync()
+        return rows, _filter_list_rows(self._home.uri, rows, query, admission_full=admission_full, repeated_ids=repeated_ids)
 
     async def _list_batch_views(self, definition: str | None, limit: int) -> builtins.list[tuple[BatchView, datetime]]:
         """Recent Batch views with their acceptance time, newest first.
@@ -1645,9 +1676,9 @@ class RunHomeClient:
 
     async def _list_read_model_snapshots(self, query: RunQuery) -> builtins.list[_RunReadSnapshot]:
         """Joined facts used by ``RunHomeReadModel`` for a filtered Run list."""
-        _validate_query(query)
-        rows = await self._home._list_run_rows(exclusive_key=query.key)
-        views = _filter_list_rows(self._home.uri, rows, query, admission_full=await self._home._admission_is_full())
+        rows, views = await self._matching_rows(query)
+        if not views:
+            return []
         by_id: dict[str, tuple[dict[str, Any] | None, Run | None]] = {}
         for submission, run in rows:
             if submission is not None:
@@ -1674,9 +1705,9 @@ class RunHomeClient:
 
     def _list_read_model_snapshots_sync(self, query: RunQuery) -> builtins.list[_RunReadSnapshot]:
         """Sync mirror of ``_list_read_model_snapshots``."""
-        _validate_query(query)
-        rows = self._home._list_run_rows_sync(exclusive_key=query.key)
-        views = _filter_list_rows(self._home.uri, rows, query, admission_full=self._home._admission_is_full_sync())
+        rows, views = self._matching_rows_sync(query)
+        if not views:
+            return []
         by_id: dict[str, tuple[dict[str, Any] | None, Run | None]] = {}
         for submission, run in rows:
             if submission is not None:
