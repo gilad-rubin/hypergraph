@@ -845,10 +845,11 @@ def _repeated_ids_query(exclusive_key: str | None, run_ids: Sequence[str] | None
 
     As in ``_build_view``, a submission's lineage counts only while its runs row records none.
     """
+    selected = "SELECT workflow_id FROM host_submissions WHERE exclusive_key = ?"
+    param = exclusive_key
     if run_ids is not None:
-        selected, param = "SELECT value FROM json_each(?)", json.dumps(list(run_ids))
-    else:
-        selected, param = "SELECT workflow_id FROM host_submissions WHERE exclusive_key = ?", exclusive_key
+        selected = "SELECT value FROM json_each(?)"
+        param = json.dumps(list(run_ids))
     return (
         f"SELECT retry_of FROM runs WHERE retry_of IN ({selected}) "
         "UNION SELECT s.retry_of FROM host_submissions s LEFT JOIN runs r ON r.id = s.workflow_id "

@@ -203,7 +203,7 @@ async def test_ids_intersect_with_every_other_filter(home, listed):
         ({"waiting": WaitingCondition.SCHEDULED}, {"later"}),
         ({"older_than": timedelta(days=30)}, {"aged"}),
         ({"batch": batch.batch_ref}, {"sweep:d1"}),
-        ({"batch": "sweep"}, {"sweep:d1"}),
+        ({"batch": batch.batch_ref.batch_id}, {"sweep:d1"}),
         ({"key": "review:doc"}, {"held"}),
         ({"repeated": False}, set(named)),
         ({"definition": "review", "status": WorkflowStatus.COMPLETED}, {"held"}),
