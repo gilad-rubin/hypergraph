@@ -15,6 +15,7 @@ from hypergraph.runners._shared.state_restore import graphnode_child_workflow_id
 if TYPE_CHECKING:
     from hypergraph.checkpointers.types import Checkpoint
     from hypergraph.graph import Graph
+    from hypergraph.nodes.base import HyperNode
     from hypergraph.runners._shared.state import GraphState, NodeExecution
 
 
@@ -88,6 +89,8 @@ def build_superstep_records(
         elif execution is not None:
             is_fresh = _is_fresh(name, execution, prev_sequences)
             if is_fresh:
+                if stopped and _left_row_unfinished(graph._nodes.get(name), execution):
+                    continue
                 record = StepRecord(
                     run_id=workflow_id,
                     superstep=superstep_idx,
@@ -144,6 +147,13 @@ def build_superstep_records(
         step_counter += 1
 
     return records, step_counter
+
+
+def _left_row_unfinished(node: HyperNode | None, execution: NodeExecution) -> bool:
+    """Whether a table step saved its row unfinished, so a resume of the stopped run has to run the step again."""
+    from hypergraph.materialization._node import MaterializationNode
+
+    return isinstance(node, MaterializationNode) and not any(receipt.completed or receipt.paused for receipt in execution.outputs.values())
 
 
 def _is_fresh(name: str, execution: NodeExecution, prev_sequences: dict[str, int]) -> bool:

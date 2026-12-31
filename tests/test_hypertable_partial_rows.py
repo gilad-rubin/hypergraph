@@ -10,7 +10,7 @@ from typing import Any, ClassVar, TypedDict
 import pytest
 from pydantic import BaseModel
 
-from hypergraph import Graph, NodeContext, SqliteCheckpointer, ifelse, interrupt, node
+from hypergraph import END, Graph, NodeContext, SqliteCheckpointer, ifelse, interrupt, node, route
 from hypergraph.materialization import ChangeReason, LanceDBStore, RowStatus, SqliteTableStore, WriteOutcome
 from hypergraph.runners import AsyncRunner, SyncRunner
 from tests.test_hypertable_on_error import MemoryStore
@@ -1140,6 +1140,52 @@ def test_a_stop_inside_the_fan_out_leaves_no_child_or_parent_complete_with_a_hol
     assert (control.calls["title"], control.calls["split"], control.calls["clean one"]) == (1, 1, 1), "finished work is not paid for twice"
 
 
+def test_a_stop_among_concurrent_child_rows_leaves_none_complete_with_a_hole(durable_store) -> None:
+    """Sixteen child runs are in flight when the stop comes, and the rest have not started."""
+
+    async def scenario() -> None:
+        runner = AsyncRunner()
+        started = 0
+
+        @node(output_name="clean")
+        async def clean(page_text: str) -> str:
+            nonlocal started
+            started += 1
+            await asyncio.sleep(0)
+            if started >= 20:
+                runner.stop("ingest")
+            return page_text.upper()
+
+        @node(output_name="tag")
+        async def tag(clean: str) -> str:
+            return f"#{clean}"
+
+        @node(output_name="pages")
+        def split(text: str) -> list[Page]:
+            return [Page(page_id=f"p{i}", page_text=word) for i, word in enumerate(text.split())]
+
+        steps = Graph([clean, tag], name="page_steps").as_node(name="page_steps").map_over("pages", identity="page_id")
+        table = Graph([split, steps], name="document").as_table(identity="doc_id", store=durable_store, runner=AsyncRunner())
+        text = " ".join(f"w{i}" for i in range(40))
+        save = Graph([table.as_node(name="save")])
+        pages = table.child("page")
+
+        stopped = await runner.run(save, {"doc_id": "d1", "text": text}, workflow_id="ingest")
+
+        assert stopped["receipt"].status is RowStatus.PARTIAL
+        assert pages.count() == 40
+        unfinished = {error.id for error in pages.errors()}
+        assert unfinished and unfinished == {row["page_id"] for row in pages.rows() if row["tag"] is None}
+
+        receipt = await table.insert(doc_id="d1", text=text)
+
+        assert receipt.status is RowStatus.COMPLETE
+        assert sorted(row["tag"] for row in pages.rows()) == sorted(f"#W{i}" for i in range(40))
+        assert durable_store.count("page") == 40, "no superseded child row is left behind"
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("on_error", ["store", "raise"])
 def test_a_stop_before_the_fan_out_does_not_delete_the_stored_child_rows(control, durable_store, on_error) -> None:
     table = _paged_table(control, durable_store, on_error=on_error)
@@ -1233,6 +1279,34 @@ def test_a_step_that_can_see_the_stop_is_run_again_not_stored_cut_short(control,
 
     assert table.get("e1")["answer"] == "Answer to q1"
     assert table.get("e1")["verdict"] == "pass: Answer to q1"
+
+
+def test_a_loop_cut_by_a_stop_does_not_store_its_unfinished_draft(control, durable_store) -> None:
+    @node(output_name="draft")
+    def write(question: str, feedback: str = "") -> str:
+        control.step("write")
+        return question + feedback
+
+    @node(output_name="feedback")
+    def critique(draft: str) -> str:
+        control.step("critique")
+        return "!" * (draft.count("!") + 1)
+
+    @route(targets=["write", END])
+    def again(feedback: str = "") -> str:
+        return END if len(feedback) >= 3 else "write"
+
+    table = Graph([write, critique, again], entrypoint="write").as_table(identity="example_id", store=durable_store, runner=control.table_runner())
+    control.call(lambda: table.insert(example_id="whole", question="q"))
+    finished = table.get("whole")["draft"]
+
+    receipt = control.stop("critique", lambda: table.insert(example_id="e1", question="q"))
+    assert receipt.status is not RowStatus.COMPLETE
+
+    control.call(lambda: table.insert(example_id="e1", question="q"))
+
+    assert table.get("e1")["draft"] == finished
+    assert table.status().is_fresh
 
 
 class Loud(BaseModel):

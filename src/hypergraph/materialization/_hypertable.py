@@ -882,10 +882,11 @@ class HyperTable:
     def partial(self) -> tuple[PartialRow, ...]:
         """Return rows that kept some derived columns and nulled the rest.
 
-        Written only under ``on_error="store"``. Each row carries one
+        Written under ``on_error="store"``, and under either policy when a run
+        was stopped before the row was finished. Each row carries one
         ``ColumnChange`` per nulled column naming the column, the node, and
-        why it holds no value — plus one per fan-out whose boundary raised,
-        naming its ``map_over`` input, which is not a key of ``row``.
+        why it holds no value — plus one per fan-out whose boundary raised or
+        that a stop cut short, naming its ``map_over`` input, which is not a key of ``row``.
         ``status()`` counts these rows as needing heal and the next ``sync()``
         re-derives exactly the nulled columns and re-runs any failed boundary.
         """

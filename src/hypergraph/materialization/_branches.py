@@ -35,7 +35,7 @@ from hypergraph.materialization._schema import (
 )
 from hypergraph.materialization._types import RowReceipt, RowStatus, TableReceipt, TableStatus, WriteOutcome
 from hypergraph.materialization._write_actions import RunGraph, WriteOperation
-from hypergraph.materialization._writes import normalize_to_dict
+from hypergraph.materialization._writes import normalize_to_dict, read_stop, stopped_receipt
 
 if TYPE_CHECKING:
     from hypergraph.materialization._hypertable import HyperTable
@@ -456,7 +456,8 @@ class MaterializationBranch:
         grain_key: str,
         existing: Mapping[str, Any],
         values: dict[str, Any],
-    ) -> Generator[RunGraph, Any, dict[str, Any]]:
+    ) -> Generator[RunGraph, Any, tuple[dict[str, Any], bool]]:
+        """The changes that bring a row's columns up to date, and whether a stop ended them early."""
         changes: dict[str, Any] = {}
         records = self._layout.provenance.record_columns(grain.spec)
         for node in self._layout.provenance.nodes_in_dependency_order(grain.spec):
@@ -478,10 +479,10 @@ class MaterializationBranch:
                 for column in columns:
                     values[column.name] = normalize_value(existing[self._physical_name(grain_key, column.name)])
                 continue
-            result = yield RunGraph(
-                self._layout.provenance.column_graph(node),
-                self._layout.provenance.node_inputs(node, values),
-            )
+            graph = self._layout.provenance.column_graph(node)
+            result = yield RunGraph(graph, self._layout.provenance.node_inputs(node, values))
+            if read_stop(graph, result) is not None:
+                return changes, True
             outputs = recorded_values(_run_values(result), records)
             for column in columns:
                 if column.name not in outputs:
@@ -492,7 +493,7 @@ class MaterializationBranch:
                 changes[physical] = value
                 changes[f"{PROVENANCE_PREFIX}{physical}"] = provenance
             self._record_recipe(node)
-        return changes
+        return changes, False
 
     def _physical_spec(self, grain: _LogicalGrain, grain_key: str) -> TableSpec:
         plan = self._record.grains[grain_key]
@@ -572,7 +573,8 @@ class MaterializationBranch:
         item: dict[str, Any],
         parent_id: Any,
         write_gen: int,
-    ) -> Generator[RunGraph, Any, bool]:
+    ) -> Generator[RunGraph, Any, tuple[bool, bool]]:
+        """Bring one child row up to date: whether it was written, and whether a stop left it as it was."""
         plan = self._record.grains[grain.key]
         table_name = plan.physical_table
         identity = grain.spec.identity
@@ -585,9 +587,9 @@ class MaterializationBranch:
         logical_values = dict(item)
         if existing is not None:
             logical_values.update(self._logical_values(grain, grain.key, existing))
-        changes = yield from self._converge_columns(grain, grain.key, existing or {}, logical_values)
-        if not changes and existing is not None:
-            return False
+        changes, stopped = yield from self._converge_columns(grain, grain.key, existing or {}, logical_values)
+        if stopped or (not changes and existing is not None):
+            return False, stopped
         if existing is None:
             row: dict[str, Any] = {
                 identity: identity_value,
@@ -618,7 +620,7 @@ class MaterializationBranch:
                 ("_write_gen", "lt", write_gen),
             ],
         )
-        return True
+        return True, False
 
     def _sync_plan(self) -> WriteOperation:
         self._ensure_storage()
@@ -631,12 +633,15 @@ class MaterializationBranch:
         for root_row in root_rows:
             parent_id = root_row[self._root._identity]
             values = self._logical_values(root_grain, "root", root_row)
-            changes = yield from self._converge_columns(root_grain, "root", root_row, values)
+            changes, stopped = yield from self._converge_columns(root_grain, "root", root_row, values)
             wrote = bool(changes)
+            boundary_stamps: dict[str, dict[str, str]] = {}
             selected: list[tuple[_LogicalGrain, str, list[dict[str, Any]], list[dict[str, Any]]]] = []
             for grain in self._layout.grains:
                 if grain.key == "root":
                     continue
+                if stopped:
+                    break
                 plan = self._record.grains[grain.key]
                 table_name = plan.physical_table
                 child_rows = dedup_child_rows(
@@ -653,30 +658,37 @@ class MaterializationBranch:
                 else:
                     boundary_input = grain.spec.map_input
                     assert boundary_input is not None
-                    result = yield RunGraph(
-                        self._layout.provenance.column_graph(grain.boundary_node),
-                        self._layout.provenance.node_inputs(grain.boundary_node, values),
-                    )
+                    boundary_graph = self._layout.provenance.column_graph(grain.boundary_node)
+                    result = yield RunGraph(boundary_graph, self._layout.provenance.node_inputs(grain.boundary_node, values))
+                    stopped = read_stop(boundary_graph, result) is not None
+                    if stopped:
+                        break
                     raw_items = _run_values(result).get(boundary_input)
                     items = [normalize_to_dict(item) for item in raw_items] if isinstance(raw_items, list) else []
-                    changes[f"{PROVENANCE_PREFIX}{plan.boundary_physical}"] = self._layout.provenance.boundary_provenance_value(
-                        provenance,
-                        items,
-                        grain.spec.identity,
-                    )
+                    stamp = self._layout.provenance.boundary_provenance_value(provenance, items, grain.spec.identity)
+                    boundary_stamps[grain.key] = {f"{PROVENANCE_PREFIX}{plan.boundary_physical}": stamp}
                     self._record_recipe(grain.boundary_node)
-                    wrote = True
                 selected.append((grain, table_name, child_rows, items))
             # Every grain's item list is checked before the first child write,
             # so a colliding child identity leaves this root row untouched (#499).
             for grain, _table_name, _child_rows, items in selected:
                 refuse_colliding_identities(items, grain.spec.identity, table=grain.spec.name, parent=parent_id)
             for grain, table_name, child_rows, items in selected:
+                if stopped:
+                    break
                 child_gen = child_gens.setdefault(table_name, self._root._store.max_write_gen(table_name) + 1)
                 incoming_ids: set[str] = set()
                 for item in items:
                     incoming_ids.add(str(item.get(grain.spec.identity, "")))
-                    wrote = (yield from self._converge_child(grain, item, parent_id, child_gen)) or wrote
+                    child_wrote, stopped = yield from self._converge_child(grain, item, parent_id, child_gen)
+                    wrote = child_wrote or wrote
+                    if stopped:
+                        break
+                stamps = boundary_stamps.get(grain.key, {})
+                if stopped:
+                    changes.update(dict.fromkeys(stamps))
+                    break
+                changes.update(stamps)
                 for row in child_rows:
                     if str(row.get(grain.spec.identity, "")) not in incoming_ids:
                         generations = self._root._store.delete_rows(
@@ -690,13 +702,8 @@ class MaterializationBranch:
                         wrote = True
             if changes:
                 self._write_root(root_row, changes, root_gen)
-            receipts.append(
-                RowReceipt(
-                    str(parent_id),
-                    WriteOutcome.UPDATED if wrote else WriteOutcome.SKIPPED,
-                    RowStatus.COMPLETE,
-                )
-            )
+            outcome = WriteOutcome.UPDATED if wrote or changes else WriteOutcome.SKIPPED
+            receipts.append(stopped_receipt(parent_id, outcome) if stopped else RowReceipt(str(parent_id), outcome, RowStatus.COMPLETE))
         return TableReceipt(tuple(receipts), deleted=deleted)
 
     def sync(self) -> TableReceipt | Awaitable[TableReceipt]:

@@ -217,6 +217,27 @@ no column-scoped heal would run again. A node with no output that fails inside
 a mounted graph leaves a partial row, because the heal re-runs that mounted
 graph whole.
 
+A run that is [stopped](../05-how-to/control-background-execution.md) before a row
+is finished also leaves it `PARTIAL`, under either `on_error`. The steps that
+finished keep their values, the others are `NOT_RUN` in `partial()`, and the next
+`insert()` or `sync()` of the row runs only what is left. The row is `ERROR`
+instead when no step had finished, or when a step with no output was left. In
+detail:
+
+- A step the stop overlapped is kept only if it could not see the stop. One that
+  takes a `NodeContext`, and a mounted graph, may have returned early, so it runs
+  again.
+- A child row the stop cut short is an `ERROR` row, and its parent is `PARTIAL`
+  with an entry for the `map_over` input. The next write derives those child rows
+  without running the fan-out step again.
+- `update()` keeps the old value of each column it did not reach until the next
+  write replaces it.
+- `rederive()` leaves the rows it did not reach as they were, and reports them
+  `SKIPPED`.
+- Resuming the stopped workflow runs an `as_node()` step again when its row was
+  left unfinished. A table step inside a mounted graph is not run again by a
+  resume; the next write of the row finishes it.
+
 ### `RowReceipt`
 
 ```python
@@ -239,7 +260,8 @@ class RowReceipt:
 ```
 
 `pause` is present only for `WAITING`; `error` is present for `ERROR` and for
-`PARTIAL`, where it carries the first failure the run could attribute.
+`PARTIAL`, where it carries the first failure the run could attribute, or says
+that the run was stopped.
 The three boolean properties deliberately match `RunResult` serving code.
 
 ### `MaterializationReceipt`
@@ -518,15 +540,17 @@ class ChangeReason(Enum):
     NOT_RUN = "not_run"
 ```
 
-Rows stored with `on_error="store"` that kept some derived columns and nulled
-the rest. One `ColumnChange` per nulled column, plus one per fan-out whose
-boundary raised, and the reason is the true one:
+Rows that kept some derived columns and nulled the rest, after a step failed
+under `on_error="store"` or the run was stopped. One `ColumnChange` per nulled
+column, plus one per fan-out whose boundary raised or that a stop cut short, and
+the reason is the true one:
 
 - `NODE_ERROR` — this column's own producer raised; `error` carries its text.
 - `UPSTREAM_ERROR` — a failed node reaches this producer through the graph, so
   its inputs never arrived.
-- `NOT_RUN` — nothing on this column's own path failed; the run ended before
-  its producer was scheduled. Retrying may well derive it.
+- `NOT_RUN` — nothing on this column's own path failed; the run ended, by a
+  failure elsewhere or a stop, before its producer finished. Retrying may well
+  derive it.
 
 A column whose producer ran and returned `None` gets no entry at all: that is a
 value, not a failure, and it is stored with its provenance like any other.
@@ -534,8 +558,8 @@ value, not a failure, and it is stored with its provenance like any other.
 A fan-out entry names the `map_over` input (`"words"` for
 `map_over("words", ...)`), not a stored column, so it is not a key of `row`.
 There is one per input, however many child tables map over it. Its reason is
-always `NODE_ERROR`, and `node` names the boundary that raised (`stage/split`
-when the boundary sits inside a mounted graph). The next `sync()` re-runs only
+`NODE_ERROR`, or `NOT_RUN` after a stop, and `node` names the boundary (`stage/split`
+when the one that raised sits inside a mounted graph). The next `sync()` re-runs only
 that boundary and rebuilds the child rows from it; a boundary that also
 produces a stored parent column makes the whole graph run again for the row.
 
@@ -545,8 +569,8 @@ keep their provenance stamps, so the column-scoped reconcile path reuses them
 and the expensive earlier stages are not paid twice. A retry that fails again
 keeps the columns the first attempt saved.
 
-A partial row does not touch its child rows: the fan-out is not run, and child
-rows written by an earlier generation are left exactly as they are — neither
+A row left partial by a failure, or by a stop before its fan-out, does not touch
+its child rows: the fan-out is not run, and child rows written by an earlier generation are left exactly as they are — neither
 re-derived nor deleted, so a child table can read fresh under a parent that is
 not. The heal that completes the parent converges them.
 

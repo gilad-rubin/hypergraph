@@ -446,6 +446,14 @@ was recreated, so they are not links.
 
 ### Fixed
 
+- **HyperTable: a stopped run no longer saves unfinished rows as complete.** Stopping a run while rows were being derived
+  stored each one `COMPLETE` with its later columns empty, so no later run filled them in. If the stop came before a
+  fan-out, the stored child rows were deleted as well. Such a row is now `PARTIAL`: it keeps what was finished,
+  `partial()` lists the rest as `NOT_RUN`, and the next `insert()` or `sync()` derives only that. It is `ERROR`, and
+  derived again whole, when nothing was finished. The same holds for `update`, `rederive`, `rederive_row`, child rows,
+  Materialization Branches, and a workflow that is resumed after a stop, whichever `on_error` the table uses. Rows an
+  earlier version saved this way still read as complete: fill one in with `rederive(column, missing_only=True)`.
+
 - **HyperTable: `Table` stores vectors, and lists of whole numbers or bools, on `LanceDBStore`.** Any of them in a new column
   failed, because the column was created for text. `append`, `update` and `compare_and_set` now type it by its items:
   - Lists with a float among them make a float32 vector column, which `search()` can use. Lists of another length than the
