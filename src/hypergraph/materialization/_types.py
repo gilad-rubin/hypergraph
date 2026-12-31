@@ -23,8 +23,8 @@ class RowStatus(Enum):
     """Some derived columns are stored, others are null with a recorded reason.
 
     Written under ``on_error="store"`` when the runner could attribute the
-    failure to the node that produces a column, and under either policy when
-    the run was stopped before the row was finished. The row stays
+    failure to the node that produces a column, or the run was stopped
+    before the row was finished. The row stays
     queryable, counts as needing heal in ``status()``, and the next ``sync()``
     re-derives exactly the null columns.
     """

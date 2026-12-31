@@ -894,8 +894,8 @@ class HyperTable:
     def partial(self) -> tuple[PartialRow, ...]:
         """Return rows that kept some derived columns and nulled the rest.
 
-        Written under ``on_error="store"``, and under either policy when a run
-        was stopped before the row was finished. Each row carries one
+        Written under ``on_error="store"``, after a failure or when a run was
+        stopped before the row was finished. Each row carries one
         ``ColumnChange`` per nulled column naming the column, the node, and
         why it holds no value — plus one per fan-out whose boundary raised or
         that a stop cut short, naming its ``map_over`` input, which is not a key of ``row``.

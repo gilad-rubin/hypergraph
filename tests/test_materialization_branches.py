@@ -503,7 +503,7 @@ def _stoppable_recipe(control: StopControl, *, separator: str = " ", model: str 
 @pytest.mark.parametrize("kind", ["sync", "async"])
 def test_a_stopped_branch_sync_is_finished_by_the_next_one(store: LanceDBStore, kind: str) -> None:
     control = StopControl(kind)
-    table = _stoppable_recipe(control).as_table(identity="doc_id", store=store, runner=control.table_runner(), name="documents")
+    table = _stoppable_recipe(control).as_table(identity="doc_id", store=store, runner=control.table_runner(), on_error="store", name="documents")
     control.call(lambda: table.insert(DOCUMENTS))
     candidate = attach(table, "candidate", _stoppable_recipe(control, model="bb"))
 
@@ -523,7 +523,7 @@ def test_a_stopped_branch_sync_is_finished_by_the_next_one(store: LanceDBStore, 
 @pytest.mark.parametrize("kind", ["sync", "async"])
 def test_a_branch_sync_stopped_before_its_fan_out_deletes_no_child_row(store: LanceDBStore, kind: str) -> None:
     control = StopControl(kind)
-    table = _stoppable_recipe(control).as_table(identity="doc_id", store=store, runner=control.table_runner(), name="documents")
+    table = _stoppable_recipe(control).as_table(identity="doc_id", store=store, runner=control.table_runner(), on_error="store", name="documents")
     control.call(lambda: table.insert(DOCUMENTS))
     candidate = attach(table, "segments", _stoppable_recipe(control, separator="|"))
     control.call(candidate.sync)
@@ -544,4 +544,29 @@ def test_a_branch_sync_stopped_before_its_fan_out_deletes_no_child_row(store: La
     control.call(candidate.sync)
 
     assert chunk_ids() == [("d-1", "c-0"), ("d-1", "c-1"), ("d-1", "c-2"), ("d-2", "c-0"), ("d-2", "c-1")]
+    assert candidate.status().is_fresh
+
+
+@pytest.mark.parametrize("kind", ["sync", "async"])
+@pytest.mark.parametrize(("changed", "at"), [({"model": "bb"}, "embed bb"), ({"separator": "|"}, "embed a"), ({"separator": "|"}, "start")])
+def test_under_raise_a_stopped_branch_sync_saves_nothing_of_the_row_it_cut_short(store: LanceDBStore, kind: str, changed, at) -> None:
+    control = StopControl(kind)
+    table = _stoppable_recipe(control).as_table(identity="doc_id", store=store, runner=control.table_runner(), on_error="raise", name="documents")
+    control.call(lambda: table.insert(DOCUMENTS))
+    candidate = attach(table, "candidate", _stoppable_recipe(control, **changed))
+    chunks = candidate.output("vector").table
+
+    def stored() -> list[list[str]]:
+        rows = (store.read_rows(name) for name in ("documents", chunks))
+        return [sorted(repr(sorted((key, value) for key, value in row.items() if value is not None)) for row in table_rows) for table_rows in rows]
+
+    before = stored()
+
+    receipt = control.stop(at, candidate.sync)
+
+    assert not receipt.completed
+    assert receipt.skipped == len(receipt.receipts)
+    assert stored() == before
+
+    assert control.call(candidate.sync).completed
     assert candidate.status().is_fresh

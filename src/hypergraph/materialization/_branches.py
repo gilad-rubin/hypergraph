@@ -33,6 +33,7 @@ from hypergraph.materialization._schema import (
     TableSpec,
     analyze_table,
 )
+from hypergraph.materialization._table_store import RowPredicate
 from hypergraph.materialization._types import RowReceipt, RowStatus, TableReceipt, TableStatus, WriteOutcome
 from hypergraph.materialization._write_actions import RunGraph, WriteOperation
 from hypergraph.materialization._writes import normalize_to_dict, read_stop, stopped_receipt
@@ -575,8 +576,11 @@ class MaterializationBranch:
         item: dict[str, Any],
         parent_id: Any,
         write_gen: int,
+        superseded: list[tuple[str, RowPredicate]],
     ) -> Generator[RunGraph, Any, tuple[bool, bool]]:
-        """Bring one child row up to date: whether it was written, and whether a stop left it as it was."""
+        """Bring one child row up to date: whether it was written, and whether a stop left it as it was.
+
+        The generations it replaces are added to ``superseded`` for the caller to delete once the root row is done."""
         plan = self._record.grains[grain.key]
         table_name = plan.physical_table
         identity = grain.spec.identity
@@ -586,6 +590,8 @@ class MaterializationBranch:
             [(PARENT_LINK_COLUMN, "eq", parent_id), (identity, "eq", identity_value)],
         )
         existing = max(rows, key=write_generation) if rows else None
+        if existing is not None and len(rows) > 1:
+            superseded.append((table_name, self._older_generations(parent_id, identity, identity_value, write_generation(existing))))
         logical_values = dict(item)
         if existing is not None:
             logical_values.update(self._logical_values(grain, grain.key, existing))
@@ -614,15 +620,12 @@ class MaterializationBranch:
         row.update(changes)
         row["_write_gen"] = write_gen
         self._root._store.write_rows(table_name, [row])
-        self._root._store.delete_rows(
-            table_name,
-            [
-                (PARENT_LINK_COLUMN, "eq", parent_id),
-                (identity, "eq", identity_value),
-                ("_write_gen", "lt", write_gen),
-            ],
-        )
+        superseded.append((table_name, self._older_generations(parent_id, identity, identity_value, write_gen)))
         return True, False
+
+    @staticmethod
+    def _older_generations(parent_id: Any, identity: str, identity_value: Any, write_gen: int) -> RowPredicate:
+        return [(PARENT_LINK_COLUMN, "eq", parent_id), (identity, "eq", identity_value), ("_write_gen", "lt", write_gen)]
 
     def _sync_plan(self) -> WriteOperation:
         self._ensure_storage()
@@ -675,6 +678,8 @@ class MaterializationBranch:
             # so a colliding child identity leaves this root row untouched (#499).
             for grain, _table_name, _child_rows, items in selected:
                 refuse_colliding_identities(items, grain.spec.identity, table=grain.spec.name, parent=parent_id)
+            superseded: list[tuple[str, RowPredicate]] = []
+            retired: list[tuple[str, RowPredicate]] = []
             for grain, table_name, child_rows, items in selected:
                 if stopped:
                     break
@@ -682,7 +687,7 @@ class MaterializationBranch:
                 incoming_ids: set[str] = set()
                 for item in items:
                     incoming_ids.add(str(item.get(grain.spec.identity, "")))
-                    child_wrote, stopped = yield from self._converge_child(grain, item, parent_id, child_gen)
+                    child_wrote, stopped = yield from self._converge_child(grain, item, parent_id, child_gen, superseded)
                     wrote = child_wrote or wrote
                     if stopped:
                         break
@@ -693,15 +698,18 @@ class MaterializationBranch:
                 changes.update(stamps)
                 for row in child_rows:
                     if str(row.get(grain.spec.identity, "")) not in incoming_ids:
-                        generations = self._root._store.delete_rows(
-                            table_name,
-                            [
-                                (PARENT_LINK_COLUMN, "eq", parent_id),
-                                (grain.spec.identity, "eq", row[grain.spec.identity]),
-                            ],
-                        )
-                        deleted += generations > 0
+                        retired.append((table_name, [(PARENT_LINK_COLUMN, "eq", parent_id), (grain.spec.identity, "eq", row[grain.spec.identity])]))
                         wrote = True
+            if stopped and self._root._on_error == "raise":
+                for _grain, table_name, _child_rows, _items in selected:
+                    if table_name in child_gens:
+                        written: RowPredicate = [(PARENT_LINK_COLUMN, "eq", parent_id), ("_write_gen", "eq", child_gens[table_name])]
+                        self._root._store.delete_rows(table_name, written)
+                receipts.append(stopped_receipt(parent_id, WriteOutcome.SKIPPED))
+                continue
+            for table_name, older in superseded:
+                self._root._store.delete_rows(table_name, older)
+            deleted += sum(self._root._store.delete_rows(table_name, gone) > 0 for table_name, gone in retired)
             if changes:
                 self._write_root(root_row, changes, root_gen)
             outcome = WriteOutcome.UPDATED if wrote or changes else WriteOutcome.SKIPPED

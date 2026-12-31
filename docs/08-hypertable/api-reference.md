@@ -228,9 +228,21 @@ no column-scoped heal would run again. A node with no output that fails inside
 a mounted graph leaves a partial row, because the heal re-runs that mounted
 graph whole.
 
-A run that is [stopped](../05-how-to/control-background-execution.md) before a row
-is finished also leaves it `PARTIAL`, under either `on_error`. The steps that
-finished keep their values, the others are `NOT_RUN` in `partial()`, and the next
+#### When a run is stopped
+
+`on_error` also decides what a [stopped](../05-how-to/control-background-execution.md)
+run saves of a row it did not finish. Rows that were finished before the stop are
+saved either way.
+
+With the default `on_error="raise"`, nothing of the row is saved. A new row is not
+stored, and a stored row and its child rows stay exactly as they were. The receipt
+is `SKIPPED` and not `completed`, and its `error` says the run was stopped.
+Nothing is raised, so the outer run ends as stopped, not failed. The next write of
+the row derives all of it, and an answer given to the stopped write has to be
+given again.
+
+With `on_error="store"`, the row is saved as `PARTIAL`. The steps that finished
+keep their values, the others are `NOT_RUN` in `partial()`, and the next
 `insert()` or `sync()` of the row runs only what is left. The row is `ERROR`
 instead when no step had finished, or when a step with no output was left. In
 detail:
@@ -245,9 +257,10 @@ detail:
   write replaces it.
 - `rederive()` leaves the rows it did not reach as they were, and reports them
   `SKIPPED`.
-- Resuming the stopped workflow runs an `as_node()` step again when its row was
-  left unfinished. A table step inside a mounted graph is not run again by a
-  resume; the next write of the row finishes it.
+
+Under either policy, resuming the stopped workflow runs an `as_node()` step again
+when its row was left unfinished. A table step inside a mounted graph is not run again
+by a resume; the next write of the row finishes it.
 
 ### `RowReceipt`
 
@@ -551,8 +564,8 @@ class ChangeReason(Enum):
     NOT_RUN = "not_run"
 ```
 
-Rows that kept some derived columns and nulled the rest, after a step failed
-under `on_error="store"` or the run was stopped. One `ColumnChange` per nulled
+Rows that kept some derived columns and nulled the rest, after a step failed or
+the run was stopped under `on_error="store"`. One `ColumnChange` per nulled
 column, plus one per fan-out whose boundary raised or that a stop cut short, and
 the reason is the true one:
 

@@ -228,7 +228,7 @@ def read_stop(graph: Any, result: Any) -> _Degradation | None:
 
 
 def stopped_receipt(identity_value: Any, outcome: WriteOutcome) -> RowReceipt:
-    """The receipt of a row a stop left ``PARTIAL``."""
+    """The receipt of a row a stop left unfinished. ``SKIPPED`` says nothing of it was stored."""
     error = RunStopped()
     return RowReceipt(str(identity_value), outcome, RowStatus.PARTIAL, error=f"{type(error).__name__}: {error}")
 
@@ -594,6 +594,8 @@ class WritePlanner:
             )
 
         def leave_unfinished() -> None:
+            if not self._degrade():
+                return
             if unchanged:
                 child_gens.keep(child_spec.name, child_identity)
                 return
@@ -717,6 +719,8 @@ class WritePlanner:
         provenances: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
         """The parent row after its fan-outs: ``COMPLETE``, or ``PARTIAL`` when a stop left one of them unfinished."""
+        if unfinished and not self._degrade():
+            raise RunStopped()
         self._rows.evolve_for_metadata(item)
         row = self._rows.parent_row(item, source_inputs, outputs, write_gen, RowStatus.COMPLETE, provenances=provenances)
         return self._rows.unfinished_fan_out(row, RunStopped(), self._fan_outs_not_run(unfinished)) if unfinished else row
@@ -825,7 +829,7 @@ class WritePlanner:
         return RowReceipt(str(identity_value), outcome, RowStatus.WAITING, pause=pause)
 
     def _degrade(self) -> bool:
-        """Whether a node failure should keep the columns that succeeded."""
+        """Whether a row that a failure or a stop left unfinished is stored with the columns that succeeded."""
         return self._on_error == "store"
 
     @staticmethod
@@ -943,7 +947,9 @@ class WritePlanner:
         it whole.) A failed fan-out boundary
         is named by its ``map_over`` input, so it stays PARTIAL. A stop blames no
         node: it falls back when no derived column stands, or when it left out a
-        step that owns no column."""
+        step that owns no column. Under ``on_error="raise"`` a stop stores nothing."""
+        if degradation.stopped and not self._degrade():
+            raise RunStopped()
         kept_values = self._provenance.stored_values(kept) if kept is not None else {}
         outputs, changes = self._partial_columns(
             degradation.values,
@@ -1134,6 +1140,9 @@ class WritePlanner:
                     fresh=fresh,
                 )
             )
+        except RunStopped:
+            self._commit.discard_children(identity_value, child_gens)
+            return stopped_receipt(identity_value, WriteOutcome.SKIPPED)
         except DuplicateChildIdentityError as error:
             # Every arm refuses a colliding item list before its first child
             # write, so nothing below this parent was touched. The refusal is
@@ -1524,6 +1533,9 @@ class WritePlanner:
                 if reconciled.degradation.stopped and not reconciled.derived:
                     receipts.append(self._receipt_for_row(existing[self._identity], WriteOutcome.SKIPPED, existing))
                     continue
+                if reconciled.degradation.stopped and not self._degrade():
+                    receipts.append(stopped_receipt(existing[self._identity], WriteOutcome.SKIPPED))
+                    continue
                 receipts.append(
                     self._degraded_parent(
                         item,
@@ -1569,6 +1581,10 @@ class WritePlanner:
                     write_gen,
                     child_gens,
                 )
+            except RunStopped:
+                self._commit.discard_children(existing[self._identity], child_gens)
+                receipts.append(stopped_receipt(existing[self._identity], WriteOutcome.SKIPPED))
+                continue
             except DuplicateChildIdentityError as error:
                 if self._on_error == "raise":
                     raise

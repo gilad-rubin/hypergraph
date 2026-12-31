@@ -341,6 +341,10 @@ class ChildGenerations:
         """A child row this mutation left where it was: its inputs matched, so it is not written again."""
         self._kept.setdefault(table_name, set()).add(str(identity))
 
+    def allocated(self) -> Mapping[str, int]:
+        """The generation this mutation writes at in each child table it reached."""
+        return self._allocated
+
     def kept(self, table_name: str) -> frozenset[str]:
         """The identities kept in ``table_name``, keyed as text like ``dedup_child_rows``."""
         return frozenset(self._kept.get(table_name, ()))
@@ -457,6 +461,11 @@ class TableCommitter:
             doomed = {str(row[child_spec.identity]): row[child_spec.identity] for row in rows if str(row[child_spec.identity]) not in kept}
             if doomed:
                 self.delete_rows(child_spec.name, [*older, (child_spec.identity, "in", list(doomed.values()))])
+
+    def discard_children(self, identity_value: Any, child_gens: ChildGenerations) -> None:
+        """Delete the child rows a mutation wrote below one parent. Those they would replace are deleted only by its cleanup."""
+        for table, write_gen in child_gens.allocated().items():
+            self.delete_rows(table, [(PARENT_LINK_COLUMN, "eq", identity_value), ("_write_gen", "eq", write_gen)])
 
     def cleanup_child_row(self, child_spec: TableSpec, identity_value: Any, parent_id: Any, write_gen: int) -> None:
         self.delete_rows(

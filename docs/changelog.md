@@ -448,11 +448,13 @@ was recreated, so they are not links.
 
 - **HyperTable: a stopped run no longer saves unfinished rows as complete.** Stopping a run while rows were being derived
   stored each one `COMPLETE` with its later columns empty, so no later run filled them in. If the stop came before a
-  fan-out, the stored child rows were deleted as well. Such a row is now `PARTIAL`: it keeps what was finished,
-  `partial()` lists the rest as `NOT_RUN`, and the next `insert()` or `sync()` derives only that. It is `ERROR`, and
-  derived again whole, when nothing was finished. The same holds for `update`, `rederive`, `rederive_row`, child rows,
-  Materialization Branches, and a workflow that is resumed after a stop, whichever `on_error` the table uses. Rows an
-  earlier version saved this way still read as complete: fill one in with `rederive(column, missing_only=True)`.
+  fan-out, the stored child rows were deleted as well. Now `on_error` decides. With the default `"raise"`, a stop saves
+  nothing of a row it did not finish: a new row is not stored, a stored row and its child rows stay as they were, and the
+  receipt is `SKIPPED` and not `completed`. With `"store"`, the row is `PARTIAL`: it keeps what was finished, `partial()`
+  lists the rest as `NOT_RUN`, and the next `insert()` or `sync()` derives only that. It is `ERROR`, and derived again
+  whole, when nothing was finished. The same holds for `update`, `rederive`, `rederive_row`, child rows, Materialization
+  Branches, and a workflow that is resumed after a stop. Rows an earlier version saved as complete still read as complete:
+  fill one in with `rederive(column, missing_only=True)`.
 
 - **HyperTable: a value derived from other inputs no longer counts as fresh.** A row could end `COMPLETE` with a step's
   result beside an input it was not derived from. It happened when a stop, a failure or a second question ended a write
