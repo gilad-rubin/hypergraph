@@ -383,7 +383,9 @@ Derive a list without deleting identities not present in that list.
 ### `update(id, **changes) -> RowReceipt`
 
 - source changes re-derive affected downstream columns;
-- answer changes answer an interrupt and continue downstream;
+- answer changes answer an interrupt and continue downstream. A column, a
+  question or a child row beside them that the row still lacks, or that was
+  derived from older inputs or code, is brought up to date in the same write;
 - metadata-only changes persist without derivation and report `UPDATED`
   (the row is rewritten, so the receipt does not claim a skip);
 - a column a node computes is refused with `ValueError`, and nothing is
