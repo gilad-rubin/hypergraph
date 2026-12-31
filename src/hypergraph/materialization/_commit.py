@@ -172,37 +172,54 @@ def drop_superseded_hits(store: TableStore, table: str, key: tuple[str, ...], hi
 
 
 def normalize_to_dict(item: Any) -> dict[str, Any]:
-    """Convert a mapped child item to a plain dict if it is not one already."""
-    if isinstance(item, dict):
-        return item
+    """A mapped child item as a plain dict; ``TypeError`` without named fields, where ``dict()`` takes ``""`` as empty and ``["ab"]`` as a pair."""
     if hasattr(item, "model_dump"):
         return item.model_dump(mode="python")
     if hasattr(item, "__dataclass_fields__"):
         from dataclasses import asdict
 
         return asdict(item)
-    return dict(item)
+    if not hasattr(item, "keys"):
+        raise TypeError(f"{type(item).__name__} has no named fields")
+    fields = item if isinstance(item, dict) else dict(item)
+    if not all(isinstance(name, str) for name in fields):
+        raise TypeError(f"{type(item).__name__} has a field whose name is not a str")
+    return fields
+
+
+def _stored_key_type(store: TableStore, table: str, column: str) -> str | None:
+    """The Python type name a table declares for an identity column, ``None`` before it exists.
+    A store that does not report column types is asked for a stored key instead."""
+    import pyarrow as pa
+
+    declared = store.column_type(table, column)
+    if declared is not None:
+        is_text = pa.types.is_string(declared) or pa.types.is_large_string(declared)
+        return "str" if is_text else "int" if pa.types.is_integer(declared) else str(declared)
+    stored = store._read_projected(table, limit=1, columns=[column])
+    return type(stored[0][column]).__name__ if stored and stored[0][column] is not None else None
 
 
 def require_stored_key_type(store: TableStore, table: str, child_spec: TableSpec, parent: object, checked: set[str]) -> None:
-    """Refuse a fan-out whose keys have another type than the identities ``table`` already stores. Each table is asked until it is in ``checked``.
+    """Refuse a fan-out whose keys have another type than ``table`` holds its identities in. Each table is asked until it is in ``checked``.
 
     SQLite matches the key ``1`` to a stored ``"1"`` and would keep the text, so the child graph would get a ``str`` where it asked for an ``int``.
     """
     if table in checked:
         return
-    stored = store._read_projected(table, limit=1, columns=[child_spec.identity])
-    if not stored or stored[0][child_spec.identity] is None:
+    identity = child_spec.identity
+    held, wanted = _stored_key_type(store, table, identity), child_spec.key_type.__name__
+    if held is None:
         return
-    if isinstance(stored[0][child_spec.identity], str) is not (child_spec.key_type is str):
-        identity, held, returned = child_spec.identity, type(stored[0][child_spec.identity]).__name__, child_spec.key_type.__name__
-        raise ChildItemsError(
-            table=child_spec.name,
-            identity=identity,
-            parent=str(parent),
-            problem=f"stores {identity} as {held}, and the step returns {returned} keys",
-            fix=f"return {held} keys (dict[{held}, Item]), or give the child rows another identity name, which starts a new child table.",
-        )
+    if (held == "str") is not (wanted == "str"):
+        other_name = "or give the child rows another identity name, which starts a new child table."
+        if child_spec.from_source:
+            problem = f"stores {identity} as {held}, and {child_spec.map_input!r} takes {wanted} keys"
+            fix = f"pass {held} keys and declare {identity}: {held} in the child graph, {other_name}"
+        else:
+            problem = f"stores {identity} as {held}, and the step returns {wanted} keys"
+            fix = f"return {held} keys (dict[{held}, Item]), {other_name}"
+        raise ChildItemsError(table=child_spec.name, identity=identity, parent=str(parent), problem=problem, fix=fix)
     checked.add(table)
 
 

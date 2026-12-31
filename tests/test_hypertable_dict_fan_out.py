@@ -191,6 +191,18 @@ def test_numpy_keys_are_stored_as_the_plain_type(store):
     assert _pages(table) == {0: "int 0: one", 1: "int 1: two"}
 
 
+def test_numpy_text_keys_are_stored_as_the_plain_type(store):
+    numpy = pytest.importorskip("numpy")
+
+    @node(output_name="pages")
+    def split(text: str) -> dict[str, Page]:
+        return {numpy.str_(f"p{number}"): Page(text=part) for number, part in enumerate(text.split("|"))}
+
+    table = _table(store, split)
+    table.insert(doc_id="d1", text="one|two")
+    assert _pages(table) == {"p0": "str 'p0': one", "p1": "str 'p1': two"}
+
+
 def test_an_item_may_repeat_its_key(store):
     class NumberedPage(BaseModel):
         page_number: int
@@ -297,6 +309,10 @@ REFUSED = [
     pytest.param({1: NumberedPage(page_number="1", text="a")}, "got an item whose page_number is '1' under the key 1", id="other-type"),
     pytest.param({1: {"page_number": None, "text": "a"}}, "got an item whose page_number is None under the key 1", id="no-number"),
     pytest.param({1: Page("a"), 2: "b"}, "got a str as the item of page_number=2", id="item-without-fields"),
+    pytest.param({1: Page("a"), 2: ""}, "got a str as the item of page_number=2", id="empty-str-item"),
+    pytest.param({1: Page("a"), 2: []}, "got a list as the item of page_number=2", id="empty-list-item"),
+    pytest.param({1: Page("a"), 2: ()}, "got a tuple as the item of page_number=2", id="empty-tuple-item"),
+    pytest.param({1: Page("a"), 2: ["ab"]}, "got a list as the item of page_number=2", id="list-item-read-as-pairs"),
 ]
 
 
@@ -389,6 +405,37 @@ def test_a_child_table_of_text_identities_refuses_int_keys_instead_of_mixing_the
     assert _stored(store, "page_number") == children
 
 
+@pytest.mark.parametrize("on_error", ["raise", "store"])
+@pytest.mark.parametrize("emptied_by", ["a document without pages", "delete", "update"])
+def test_a_text_child_table_without_rows_refuses_int_keys_before_a_child_runs(store, runner, on_error, emptied_by):
+    first = _table(store, name_pages, runner=runner)
+    _settle(first.insert(doc_id="d1", text="" if emptied_by == "a document without pages" else "one|two"))
+    if emptied_by == "delete":
+        first.child("page_number").delete(None)
+    elif emptied_by == "update":
+        _settle(first.update("d1", text=""))
+    assert store.count("page_number") == 0
+    RUNS.clear()
+
+    table = _table(store, number_pages, runner=runner, on_error=on_error)
+    for write in (lambda: table.insert([{"doc_id": "d2", "text": "three"}]), lambda: table.sync([{"doc_id": "d1", "text": "four"}])):
+        if on_error == "raise":
+            with pytest.raises(ValueError, match="stores page_number as str, and the step returns int keys"):
+                _settle(write())
+        else:
+            receipt = _settle(write()).receipts[0]
+            assert receipt.status is RowStatus.ERROR
+            assert "stores page_number as str, and the step returns int keys" in receipt.error
+    assert (RUNS["draw"], RUNS["shout"], store.count("page_number")) == (0, 0, 0)
+
+
+@pytest.mark.parametrize(("split", "keys"), [(number_pages, {1, 2}), (name_pages, {"p1", "p2"})])
+def test_a_child_table_without_rows_still_takes_the_keys_it_was_made_for(store, runner, split, keys):
+    _settle(_table(store, split, runner=runner).insert(doc_id="d1", text=""))
+    assert _settle(_table(store, split, runner=runner).insert(doc_id="d2", text="one|two")).status is RowStatus.COMPLETE
+    assert _pages(_table(store, split, runner=runner)).keys() == keys
+
+
 def test_a_stored_empty_identity_stays_readable(store):
     """A row an earlier version stored for an item with no identity field."""
     table = _table(store, name_pages)
@@ -430,9 +477,14 @@ def list_titles(text: str) -> dict[int, Page]:
             id="two-names",
         ),
         pytest.param(
-            lambda child: child.map_over("sheets", identity="page_number"),
-            "HyperTable cannot fill the child table of map_over('sheets')",
-            id="no-such-output",
+            lambda child: child.map_over("doc_id", identity="page_number"),
+            "'doc_id' is the identity of the table's own rows",
+            id="the-root-identity",
+        ),
+        pytest.param(
+            lambda child: child.map_over("loud", identity="page_number"),
+            "Only step 'shout_pages' makes 'loud'",
+            id="made-per-child-row",
         ),
     ],
 )
@@ -491,6 +543,48 @@ def test_an_update_of_a_row_that_is_not_stored_names_it(store, identity):
     for write in (lambda: table.update(identity, text="x"), lambda: table.rederive_row(identity)):
         with pytest.raises(KeyError, match=f"doc_id={identity!r}"):
             write()
+
+
+ITERATORS = [pytest.param(lambda rows: (row for row in rows), id="generator"), pytest.param(lambda rows: map(dict, rows), id="map")]
+
+
+@pytest.mark.parametrize("as_iterator", ITERATORS)
+def test_a_sync_of_an_iterator_is_the_sync_of_its_rows(store, runner, as_iterator):
+    table = _table(store, number_pages, runner=runner)
+    rows = [{"doc_id": "d1", "text": "one"}, {"doc_id": "d2", "text": "two"}]
+    _settle(table.insert(rows))
+
+    receipt = _settle(table.sync(as_iterator(rows)))
+    assert ([one.outcome for one in receipt.receipts], receipt.deleted) == ([WriteOutcome.SKIPPED, WriteOutcome.SKIPPED], 0)
+
+    receipt = _settle(table.sync(as_iterator([{"doc_id": "d1", "text": "ONE"}, {"doc_id": "d3", "text": "three"}])))
+    assert ([one.outcome for one in receipt.receipts], receipt.deleted) == ([WriteOutcome.UPDATED, WriteOutcome.INSERTED], 1)
+    assert sorted(row["text"] for row in table.rows()) == ["ONE", "three"]
+
+    with pytest.raises(ValueError, match="needs 'doc_id' for each row"):
+        _settle(table.sync(as_iterator([{"doc_id": "d1", "text": "ONE"}, {"text": "four"}])))
+    assert table.count() == 2
+
+
+@pytest.mark.parametrize("as_iterator", ITERATORS)
+def test_insert_and_append_still_take_a_list_and_refuse_an_iterator(store, runner, as_iterator):
+    table = _table(store, number_pages, runner=runner)
+    facts = Table(identity="item_id", store=store)
+    with pytest.raises(ValueError, match="requires one keyword row or a list of row dictionaries"):
+        _settle(table.insert(as_iterator([{"doc_id": "d1", "text": "one"}])))
+    with pytest.raises(ValueError, match="requires one keyword row or a list of row dictionaries"):
+        facts.append(as_iterator([{"item_id": "i1"}]))
+    assert len(_settle(table.insert([{"doc_id": "d1", "text": "one"}, {"doc_id": "d2", "text": "two"}])).receipts) == 2
+    assert len(facts.append([{"item_id": "i1"}, {"item_id": "i2"}]).receipts) == 2
+
+
+def test_an_iterator_of_column_names_is_read_once(store):
+    table, facts = _table(store, number_pages), Table(identity="item_id", store=store)
+    table.insert(doc_id="d1", text="one")
+    facts.append(item_id="i1", note="a")
+    assert table.rows(columns=iter(["text"])) == [{"text": "one"}]
+    assert table.child("page_number").rows(columns=iter(["text"])) == [{"text": "one"}]
+    assert facts.rows(columns=iter(["note"])) == [{"note": "a"}]
 
 
 # --- a value of another type than its column ------------------------------------

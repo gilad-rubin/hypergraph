@@ -7,6 +7,15 @@ was recreated, so they are not links.
 
 ### Added
 
+- **HyperTable: a row can bring the dict that `map_over(..., identity=...)` maps over.** When no step returns `pages`,
+  `table.insert(doc_id="d1", pages={1: Page(...)})` makes the child rows from it. The dict is kept in the child rows, never
+  in a column of the parent. `update("d1", pages=...)` adds, changes and retires child rows by key, and a write that leaves
+  `pages` out keeps them. A step of the table's own graph may read the dict, `as_node()` takes it as an input, and a branch
+  derives from the stored child rows. `Graph.describe()` lists it as a required input.
+
+- **HyperTable: `TableStore.column_type(table, column)`** reports the Arrow type a stored column is declared with.
+  `SqliteTableStore` and `LanceDBStore` answer it; the default returns `None`.
+
 - **HyperTable: `Table.update_many({id: {column: value}})` changes many rows in one write.** Each row names its own columns:
   one left out keeps its value, an explicit `None` clears it, and a new column is added. It returns a `TableReceipt` in the
   order you gave. If any identity is not stored, one `KeyError` names them all and nothing is written, not even a new column.
@@ -449,13 +458,27 @@ was recreated, so they are not links.
 - **HyperTable: a fan-out step that returns a wrong value no longer empties the child table.** A tuple, a set, `None` or any
   other value that was not a list counted as "no items": the write reported success and deleted the child rows the parent
   had. It is now refused with `ChildItemsError`, a `ValueError`, before any child graph runs, and the stored child rows stay.
-  Refused the same way are a `None` or empty key, a key of another type than the column, and an item whose own identity field
-  differs from its key. `DuplicateChildIdentityError` is now a `ChildItemsError`.
+  Refused the same way are a `None` or empty key, a key of another type than the column, an item without named fields (an
+  empty `str` or list included), and an item whose own identity field differs from its key. `DuplicateChildIdentityError` is
+  now a `ChildItemsError`.
+
+- **HyperTable: `sync()` of a generator no longer deletes the table.** The check that each row names its identity read the
+  iterator to its end, so the sync saw no rows and deleted every stored one. `sync()` now reads its rows once, into a list.
+  `rows(columns=...)` lost the names of an iterator the same way.
+
+- **HyperTable: a child table without rows keeps its key type.** With text identities and no rows, `int` keys ran the child
+  graph and then failed in the store, past `on_error="store"`. The column's declared type is now checked before any child runs.
+
+- **HyperTable: a changed child item that leaves out an optional field gets the step's default.** The child step was given the
+  value of the row's last item instead, so a caption that was removed still showed in what the step made.
+
+- **HyperTable: `status()` no longer calls an unchanged child row stale** when its item left out an optional field, or when
+  the store keeps a value in another form than it was given, such as a vector in fewer digits.
 
 - **HyperTable: `as_table()` refuses a `map_over` step that cannot make a child table.** Without `identity=` the mapped results
-  were stored as one list, or failed in the store. With two names only the first was used. With a name no step returns the
-  child table stayed empty. Each is now a `GraphConfigError` that says how to fix it. A `map_over` inside a mounted graph is
-  unchanged.
+  were stored as one list, or failed in the store. With two names only the first was used. With the name of what another
+  `map_over` makes, or of the table's identity, the child table stayed empty. Each is now a `GraphConfigError` that says how
+  to fix it. A `map_over` inside a mounted graph is unchanged.
 
 - **HyperTable: a row without its identity is refused by name.** `insert()`, `sync()` and `Table.append()` raised a bare
   `KeyError: 'doc_id'`, and stored a row nothing could read back when the identity was `None`. They now raise a `ValueError`

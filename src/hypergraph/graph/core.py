@@ -1747,6 +1747,12 @@ class Graph:
         takers = [(node, _item_inputs(node, self._nodes.values())) for node in active_nodes.values()]
         return frozenset(param for param in self.inputs.all if all(param in items for node, items in takers if param in node.inputs))
 
+    def _row_supplied_dicts(self, active_nodes: dict[str, HyperNode]) -> tuple[str, ...]:
+        """The names ``map_over(identity=...)`` steps map over that no step returns: each row of a table brings that dict."""
+        configs = [getattr(node, "map_execution_config", None) for node in active_nodes.values()]
+        names = dict.fromkeys(name for config in configs if config is not None and config.identity for name in config.params)
+        return tuple(name for name in names if all(name not in node.outputs for node in self._nodes.values()))
+
     def describe(self, *, show_types: bool = True) -> str:
         """Return a compact human-readable summary of the configured graph."""
         active_nodes, active_subgraph = _compute_active_scope(
@@ -1760,8 +1766,9 @@ class Graph:
         bound_in_scope = tuple(name for name in self.inputs.bound if name in active_input_names)
         bound_names = set(bound_in_scope)
 
-        item_supplied = self._item_supplied_inputs()
-        required_inputs = tuple(param for param in self.inputs.required if param not in item_supplied)
+        row_supplied = self._row_supplied_dicts(active_nodes)
+        item_supplied = self._item_supplied_inputs() | set(row_supplied)
+        required_inputs = (*(param for param in self.inputs.required if param not in item_supplied), *row_supplied)
         if required_inputs:
             formatted = ", ".join(self._describe_input(param, active_nodes, show_types=show_types) for param in required_inputs)
             lines.append(f"    required: {formatted}")

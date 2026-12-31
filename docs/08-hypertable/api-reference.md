@@ -51,7 +51,8 @@ to invoke private analysis methods.
 
 Every `map_over` step of the graph itself makes a child table, so `as_table()`
 refuses, with a `GraphConfigError`, one that cannot: it has no `identity=`, it
-maps over more than one name, or no step returns the name it maps over. To keep
+maps over more than one name, or no row can bring the name it maps over (see
+[A dict that each row brings](#a-dict-that-each-row-brings)). To keep
 only what a later step makes of the mapped results, put the map and that step in
 one graph and add it with `as_node()`; a `map_over` inside such a graph needs no
 identity.
@@ -472,9 +473,10 @@ rejected too, because the next derivation would overwrite the value.
 ### `rederive(column, *, missing_only=False) -> TableReceipt`
 
 Derive one column across every row, or only rows whose value is missing. A step
-that reads the dict a `map_over` maps over cannot run on its own, because no row
+that reads the dict another step returns for a `map_over` cannot run on its own, because no row
 stores the dict: that raises `RuntimeError`, and `rederive_row()` runs it. So does a row
-where two gates that lead to one step both have to run again.
+where two gates that lead to one step both have to run again. A dict that each row brings is read back from
+the child rows instead.
 
 ### `rederive_row(identity_value, **sources) -> RowReceipt`
 
@@ -694,18 +696,59 @@ assert page == {"page_number": 2, "text": "Results", "heading": "Page 2: Results
   index, a primary key — not from content that can repeat.
 - A `map_over` in a graph that is not a table still takes lists.
 
+#### A dict that each row brings
+
+When no step returns the name that `map_over` maps over, it is a source of the
+table: each row brings the dict, and everything above holds for it too.
+
+```python
+scans = Graph([draw_pages]).as_table(identity="doc_id", store=SqliteTableStore())
+scans.insert(doc_id="d1", pages={1: Page("Intro"), 2: Page("Results")})
+scans.update("d1", pages={1: Page("Intro"), 3: Page("Notes")})
+
+assert [(page["page_number"], page["heading"]) for page in scans.child("page_number").rows()] == [
+    (1, "Page 1: Intro"),
+    (3, "Page 3: Notes"),
+]
+```
+
+- The dict is kept in the child rows. The document's own row has no `pages`
+  column, only an internal fingerprint of the dict, so an unchanged `sync()` runs nothing.
+- `update("d1", pages=...)` adds, changes and retires child rows by key. A write
+  that leaves `pages` out keeps them: `update("d1", title=...)`, `rederive_row("d1")`,
+  the answer to a question. `pages={}` retires them all. A new row without `pages`
+  is refused, because that is not the same as no pages.
+- The key type is the one the child graph declares for the identity
+  (`page_number: int`), or a step of the table's own graph for the dict
+  (`pages: dict[int, Page]`), and text when neither says. When they disagree,
+  the table is refused with a `GraphConfigError`.
+- A step of the table's own graph may read the dict. When a write leaves it out,
+  the step gets it back from the child rows, which hold only the item fields the
+  child graph reads. If the items had other fields, or a child row was deleted,
+  the write is refused with `ChildItemsError`: pass `pages` again.
+- Its child rows are derived also when a step of the document fails under
+  `on_error="store"`, or asks a question, because nothing else keeps the dict.
+- `as_node()` takes the dict as an input. `attach()` works when the branch graph
+  maps over the same name with the same identity and reads only item fields that
+  the table's own child graph reads.
+- The name cannot be the table's identity, a value bound on the graph, or
+  something that another `map_over` makes.
+
+#### What is refused
+
 Anything that cannot become child rows is refused with a `ChildItemsError`, a
 `ValueError` exported from `hypergraph` that carries `table`, `identity` and
 `parent`:
 
 - a value that is no dict, such as a list, or `None` from a step that ran;
 - a key that is `None` or `""`, or of another type than the identity column;
-- an item without named fields, such as a plain `str`;
+- an item without named fields, such as a plain `str` or a list, empty ones included;
 - an item that has the identity field itself, with another value than its key;
 - two keys with the same text, such as `1` and `"1"`: a child row is keyed by
   the text of its identity, so they would share one row. This one is a
   `DuplicateChildIdentityError`, a `ChildItemsError` that also carries `value`;
-- keys of another type than the identities the child table already stores.
+- keys of another type than the child table's identity column, also when the table has no rows;
+- a new row that leaves out a dict it has to bring.
 
 It is raised before any child graph runs and before any child row of that parent
 is written, restamped or retired, and every child table of the row is checked
@@ -727,6 +770,8 @@ stays `SKIPPED`. If it also predates the recipe stamp, `sync()` refreshes that
 stamp before it probes the children, which re-stamps the stored child rows and
 retires an older duplicate copy of one; only then does the refusal store the
 `ERROR` row, so on that path child rows are restamped and retired after all.
+
+#### Continuing the rows of an earlier version
 
 A new parent row makes all-new child rows: every step of every child runs, even
 when the parent is a new version of a document whose pages barely changed.

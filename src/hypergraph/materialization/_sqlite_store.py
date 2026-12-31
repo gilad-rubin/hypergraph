@@ -368,6 +368,14 @@ class SqliteTableStore(TableStore):
         with self._reading() as db:
             return list(self._columns(db, table_name) or ())
 
+    def column_type(self, table_name: str, column: str) -> pa.DataType | None:
+        import pyarrow as pa
+
+        with self._reading() as db:
+            kind = (self._columns(db, table_name) or {}).get(column, "any")
+        declared = {"text": pa.utf8(), "int": pa.int64(), "real": pa.float64(), "bool": pa.bool_(), "blob": pa.large_binary()}
+        return declared.get(kind)
+
     def evolve_schema(self, table_name: str, new_columns: dict[str, pa.DataType]) -> list[str]:
         with self._writing() as db:
             kinds = self._columns(db, table_name)

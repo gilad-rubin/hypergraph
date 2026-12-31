@@ -1192,6 +1192,45 @@ def test_a_stop_before_the_fan_out_does_not_delete_the_stored_child_rows(control
     assert table.status().is_fresh
 
 
+@pytest.mark.parametrize("on_error", ["store", "raise"])
+@pytest.mark.parametrize("at", ["title", "clean two"])
+def test_a_stop_does_not_lose_a_dict_that_the_row_brought(control, durable_store, at, on_error) -> None:
+    @node(output_name="title")
+    def name_document(text: str) -> str:
+        control.step("title")
+        return text.title()
+
+    @node(output_name="first_word")
+    def first_word(title: str) -> str:
+        return title.split()[0]
+
+    @node(output_name="clean")
+    def clean(page_text: str) -> str:
+        control.step(f"clean {page_text}")
+        return page_text.upper()
+
+    pages = Graph([clean], name="page_steps").as_node(name="page_steps").map_over("pages", identity="page_id")
+    table = Graph([name_document, first_word, pages], name="document").as_table(
+        identity="doc_id", store=durable_store, runner=control.table_runner(), on_error=on_error, page_max_concurrency=1
+    )
+    control.call(lambda: table.insert(doc_id="d1", text="old", pages={"p0": Page(page_text="zero")}))
+
+    brought = {f"p{number}": Page(page_text=word) for number, word in enumerate(["one", "two", "three"], start=1)}
+    receipt = control.stop(at, lambda: table.update("d1", text="new", pages=brought))
+    assert receipt.status is RowStatus.PARTIAL
+    if on_error == "raise":
+        assert [row["clean"] for row in table.child("page").rows()] == ["ZERO"]
+        return
+    (partial,) = table.partial()
+    assert ("pages", ChangeReason.NOT_RUN, "page_steps") in [(change.column, change.reason, change.node) for change in partial.changes]
+
+    receipt = control.call(lambda: table.update("d1", text="newer"))
+
+    assert receipt.status is RowStatus.COMPLETE
+    assert sorted(row["clean"] for row in table.child("page").rows()) == ["ONE", "THREE", "TWO"]
+    assert table.status().is_fresh
+
+
 def test_a_repair_of_a_child_row_that_was_stopped_does_not_claim_the_parent_is_healed(control, durable_store) -> None:
     table = _paged_table(control, durable_store)
     control.stop("clean two", lambda: table.insert(doc_id="d1", text="one two three"))

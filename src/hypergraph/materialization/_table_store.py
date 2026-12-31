@@ -254,6 +254,11 @@ class TableStore(ABC):
         """
         return []
 
+    def column_type(self, table_name: str, column: str) -> pa.DataType | None:
+        """The Arrow type a stored column is declared with, rows or none. ``None``: no such table or column, or, as this
+        default says, the store does not know. HyperTable asks it how a child table keeps its identities."""
+        return None
+
     def search(
         self,
         table_name: str,

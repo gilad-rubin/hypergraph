@@ -139,7 +139,7 @@ def _build_layout(graph: Graph, identity: str, root_name: str) -> _Layout:
             f"Graph: {graph.name or 'unnamed'}\n\n"
             "How to fix: pass the complete configured search-index recipe Graph."
         )
-    mapped = table_fan_outs(graph)
+    mapped = table_fan_outs(graph, identity)
     if mapped:
         root_graph = Graph([node for node in graph_nodes if node not in mapped], name=graph.name)
         root_bindings = {key: value for key, value in components.items() if key in set(root_graph.inputs.all)}
@@ -165,13 +165,17 @@ def _build_layout(graph: Graph, identity: str, root_name: str) -> _Layout:
     grains = [root_grain]
     for child_spec in spec.children:
         boundary = provenance.boundary_node(child_spec)
-        if boundary is None or child_spec.map_input is None:
+        if child_spec.map_input is None or (boundary is None and not child_spec.from_source):
             raise GraphConfigError(
                 "HyperTable.attach() could not resolve a child-grain boundary.\n\n"
                 f"Child table: {child_spec.name!r}\n\n"
                 "How to fix: produce the dict of mapped items from one named graph node before map_over()."
             )
-        boundary_lineage = _node_lineage(provenance, boundary, root_lineages, child_spec.map_input)
+        boundary_lineage = (
+            _digest("root-source", root_name, child_spec.map_input)
+            if boundary is None
+            else _node_lineage(provenance, boundary, root_lineages, child_spec.map_input)
+        )
         grain_lineage = _digest("child-grain", root_grain.lineage, boundary_lineage, child_spec.identity)
         child_seed = {
             child_spec.identity: _digest("child-identity", grain_lineage, child_spec.identity),
@@ -225,6 +229,24 @@ def _artifact_catalog(
             for column in grain.columns.values():
                 artifacts.setdefault((grain.lineage, column.lineage), (column, grain.physical_table))
     return artifacts, grains
+
+
+def _require_stored_items(layout: _Layout, base: Mapping[str, GrainRecord]) -> None:
+    """Refuse a branch fan-out over a dict that no step returns when the table's child rows do not hold its items."""
+    held = {grain.lineage: grain.columns for grain in base.values()}
+    for grain in layout.grains:
+        if not grain.spec.from_source:
+            continue
+        columns = held.get(grain.lineage)
+        missing = [] if columns is None else [column.name for column in grain.spec.columns if column.role == "source" and column.name not in columns]
+        if columns is not None and not missing:
+            continue
+        reason = "it has none from that dict under that identity" if columns is None else f"they hold no {', '.join(missing)}"
+        raise GraphConfigError(
+            f"HyperTable.attach() has no stored items for map_over({grain.spec.map_input!r}, identity={grain.spec.identity!r}).\n\n"
+            f"No step of the branch graph returns {grain.spec.map_input!r}, so its items come from the table's child rows, and {reason}.\n\n"
+            "How to fix: map over the same name with the same identity as the table's own graph, and read only item fields that its child graph reads."
+        )
 
 
 def _allocate_name(logical: str, attachment_id: str, used: set[str]) -> str:
@@ -338,6 +360,7 @@ class BranchPolicy:
         layout = _build_layout(graph, self._root._identity, self._root.table_name)
         base_layout = _build_layout(self._root.graph, self._root._identity, self._root.table_name)
         base = _base_plan(base_layout)
+        _require_stored_items(layout, base)
         branches = load_branch_records(self._root._store, self._root.table_name)
         candidate = _new_branch_record(layout, name, outputs, base, branches)
         existing = branches.get(name)
@@ -446,7 +469,7 @@ class MaterializationBranch:
             physical = self._physical_name(grain_key, logical)
             if physical in row and row[physical] is not None:
                 values[logical] = normalize_value(row[physical])
-        return values
+        return {**values, **self._root._provenance_policy.recorded_fan_outs(row)} if grain_key == "root" else values
 
     def _record_recipe(self, node: Any) -> None:
         for entry in self._layout.provenance.recipe_entries(node):
@@ -482,7 +505,8 @@ class MaterializationBranch:
                     "How to fix: keep every required recipe input as a source or derived column in the branch graph."
                 )
             graph = self._layout.provenance.column_graph(node)
-            result = yield RunGraph(graph, self._layout.provenance.node_inputs(node, values))
+            inputs = self._root._write_planner.run_inputs(graph, self._layout.provenance.node_inputs(node, values), values.get(self._root._identity))
+            result = yield RunGraph(graph, inputs)
             if read_stop(graph, result) is not None:
                 return changes, True
             outputs = recorded_values(_run_values(result), records)
@@ -655,18 +679,19 @@ class MaterializationBranch:
                     self._root._store.read_rows(table_name, [(PARENT_LINK_COLUMN, "eq", parent_id)]),
                     grain.spec.identity,
                 )
-                provenance = self._layout.provenance.node_provenance(grain.boundary_node, values)
-                if provenance is None:
-                    raise RuntimeError(f"Materialization Branch boundary {grain.spec.map_input!r} is missing stored inputs")
+                provenance = None if grain.spec.from_source else self._layout.provenance.node_provenance(grain.boundary_node, values)
                 stored = root_row.get(f"{PROVENANCE_PREFIX}{plan.boundary_physical}")
                 stored_provenance, stored_count = split_boundary_provenance(stored)
-                if stored_provenance == provenance and stored_count == len(child_rows):
+                if grain.spec.from_source or (stored_provenance == provenance and stored_count == len(child_rows)):
                     items = [self._source_item(grain, grain.key, self._record, row) for row in child_rows]
-                elif self._layout.provenance.lacks_fan_out_list(self._layout.provenance.node_params(grain.boundary_node), values):
+                elif provenance is None or self._layout.provenance.lacks_fan_out_list(
+                    self._layout.provenance.node_params(grain.boundary_node), values
+                ):
                     raise RuntimeError(f"Materialization Branch boundary {grain.spec.map_input!r} is missing stored inputs")
                 else:
                     boundary_graph = self._layout.provenance.column_graph(grain.boundary_node)
-                    result = yield RunGraph(boundary_graph, self._layout.provenance.node_inputs(grain.boundary_node, values))
+                    boundary_inputs = self._layout.provenance.node_inputs(grain.boundary_node, values)
+                    result = yield RunGraph(boundary_graph, self._root._write_planner.run_inputs(boundary_graph, boundary_inputs, parent_id))
                     stopped = read_stop(boundary_graph, result) is not None
                     if stopped:
                         break
@@ -783,8 +808,8 @@ class MaterializationBranch:
                 if grain.key == "root":
                     continue
                 plan = self._record.grains[grain.key]
-                provenance = self._layout.provenance.node_provenance(grain.boundary_node, values)
                 stored_provenance, stored_count = split_boundary_provenance(row.get(f"{PROVENANCE_PREFIX}{plan.boundary_physical}"))
+                provenance = stored_provenance if grain.spec.from_source else self._layout.provenance.node_provenance(grain.boundary_node, values)
                 child_count = len(
                     dedup_child_rows(
                         self._root._store.read_rows(plan.physical_table, [(PARENT_LINK_COLUMN, "eq", row[self._root._identity])]),

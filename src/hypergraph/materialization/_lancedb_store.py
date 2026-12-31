@@ -563,6 +563,10 @@ class LanceDBStore(TableStore):
             return []
         return [f.name for f in tbl.schema]
 
+    def column_type(self, table_name: str, column: str) -> pa.DataType | None:
+        tbl = self._readable(table_name)
+        return None if tbl is None else next((field.type for field in tbl.schema if field.name == column), None)
+
     def evolve_schema(self, table_name: str, new_columns: dict[str, pa.DataType]) -> list[str]:
         # Advance to the latest committed version first: another connection on the
         # same folder may have added a column since this handle was opened. Reading

@@ -394,6 +394,10 @@ def split_pages(text: str) -> dict[str, Page]:
     return {f"p-{number}": Page(text=page) for number, page in enumerate(text.split("\f"), start=1)}
 ```
 
+The pages can also come with the document. When no step returns `pages`, pass the dict
+with each row: `documents.insert(document_id="d-1", pages={"p-1": Page(text="...")})`.
+A later write that leaves `pages` out keeps the stored pages.
+
 A child row is keyed by its parent's identity plus its own. The key's type in
 the annotation (`dict[str, Page]`, `dict[int, Page]`) is the column's type.
 `{}` means no pages. A list, or a key that names no row, is refused with

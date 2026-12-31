@@ -9,9 +9,10 @@ results back into the immutable reconcile state, and apply writes elsewhere.
 from __future__ import annotations
 
 import inspect
+import json
 import sys
 from collections.abc import Collection, Iterator, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import Any, Literal
 
@@ -28,6 +29,7 @@ from hypergraph.materialization._fingerprint import (
     combine_recipe_fingerprints,
     compute_child_fingerprint,
     compute_column_provenance,
+    compute_fan_out_fingerprint,
     compute_node_definition_hash,
     compute_payload_hash,
     compute_recipe_fingerprint,
@@ -80,7 +82,7 @@ def normalize_value(value: Any) -> Any:
 
     if isinstance(value, np.ndarray):
         return value.tolist()
-    if isinstance(value, (np.floating, np.integer)):
+    if isinstance(value, (np.floating, np.integer, np.str_)):
         return value.item()
     return value
 
@@ -96,24 +98,53 @@ def split_boundary_provenance(value: Any) -> tuple[str | None, int | None]:
         return None, None
 
 
-def normalize_child_items(outputs: Mapping[str, object], child_spec: TableSpec, *, parent: object) -> tuple[dict[str, object], ...]:
-    """The child items in a run's ``outputs``, in the dict's order, each holding its key under the child identity.
+@dataclass(frozen=True, slots=True)
+class FanOutSource:
+    """The dict a row brings for ``map_over`` when no step returns it. Child rows keep it; the row keeps its ``stamp``,
+    a fingerprint and a count. ``value`` and ``items`` (by child table) are ``None`` and empty when a write left it out."""
 
-    Every path from a step's value to child rows goes through here before its first child run or child write. A step
-    that did not run left no output, so it has no items; every value a step returned has to be a dict of items.
-    Two keys are one when their text is, as ``dedup_child_rows`` compares stored rows.
-    """
+    stamp: str
+    value: Mapping[object, object] | None = None
+    items: Mapping[str, tuple[dict[str, object], ...]] = field(default_factory=dict)
+
+    @property
+    def fingerprint(self) -> str:
+        return self.stamp.rpartition("#")[0]
+
+    @property
+    def count(self) -> int:
+        return int(self.stamp.rpartition("#")[2])
+
+    def beside_child_rows(self) -> tuple[list[int], list[str]] | None:
+        """The key order and the item fields its child rows do not hold; ``None`` when a step made the dict, which records neither."""
+        _, separator, beside = self.fingerprint.partition(":")
+        if not separator:
+            return None
+        order, unstored = json.loads(beside)
+        return order, unstored
+
+
+def normalize_child_items(values: Mapping[str, object], child_spec: TableSpec, *, parent: object) -> tuple[dict[str, object], ...]:
+    """The child items in a run's outputs, or in the row that brings the dict, in the dict's order, each holding its key.
+
+    Every path from such a dict to child rows goes through here before its first child run or write."""
     identity, name = child_spec.identity, child_spec.map_input
+    from_source = child_spec.from_source
 
     def refusal(problem: str, fix: str) -> ChildItemsError:
         return ChildItemsError(table=child_spec.name, identity=identity, parent=str(parent), problem=problem, fix=fix)
 
-    value = {} if name is None else outputs.get(name, {})
+    give_dict = (
+        f"pass {name}={{{identity}: item, ...}} with the row, or {name}={{}} when it has no items."
+        if from_source
+        else f"return {{{identity}: item, ...}} from that step, or {{}} when it has no items."
+    )
+    if from_source and name not in values:
+        raise refusal(f"got no {name!r}, which no step returns,", give_dict)
+    value = {} if name is None else values.get(name, {})
     if not isinstance(value, dict):
-        raise refusal(
-            f"got a {type(value).__name__}, not a dict, from the step that returns {name!r}",
-            f"return {{{identity}: item, ...}} from that step, or {{}} when it has no items.",
-        )
+        origin = f"as {name!r}" if from_source else f"from the step that returns {name!r}"
+        raise refusal(f"got a {type(value).__name__}, not a dict, {origin}", give_dict)
     keys = [normalize_value(key) for key in value]
     texts: set[str] = set()
     for key in keys:
@@ -125,10 +156,12 @@ def normalize_child_items(outputs: Mapping[str, object], child_spec: TableSpec, 
     items: list[dict[str, object]] = []
     for key, item in zip(keys, value.values(), strict=True):
         if type(key) is not child_spec.key_type:
-            held, returned = child_spec.key_type.__name__, type(key).__name__
+            held, given = child_spec.key_type.__name__, type(key).__name__
             raise refusal(
-                f"got the {returned} key {key!r} for {identity}, a column of {held},",
-                f"return {held} keys, or annotate the step's return type with the type its keys have: dict[int, Item] or dict[str, Item].",
+                f"got the {given} key {key!r} for {identity}, a column of {held},",
+                f"pass {held} keys, or declare the type the keys have where a step of the child graph takes them: {identity}: int or {identity}: str."
+                if from_source
+                else f"return {held} keys, or annotate the step's return type with the type its keys have: dict[int, Item] or dict[str, Item].",
             )
         try:
             fields = normalize_to_dict(item)
@@ -143,6 +176,8 @@ def normalize_child_items(outputs: Mapping[str, object], child_spec: TableSpec, 
                 f"got an item whose {identity} is {own!r} under the key {key!r}",
                 f"make the two the same, or leave {identity} out of the item: the key already names the row.",
             )
+        if from_source:
+            fields = {field_name: normalize_value(field_value) for field_name, field_value in fields.items()}
         items.append({**fields, identity: key})
     return tuple(items)
 
@@ -189,7 +224,15 @@ class DerivedChildren:
     items: tuple[dict[str, object], ...]
 
 
-ChildSelection = RebuildChildren | DerivedChildren
+@dataclass(frozen=True, slots=True)
+class GivenChildren:
+    """Use the items this write brought: no step returns them, so none ran for them."""
+
+    spec: TableSpec
+    items: tuple[dict[str, object], ...]
+
+
+ChildSelection = RebuildChildren | DerivedChildren | GivenChildren
 
 
 @dataclass(frozen=True, slots=True)
@@ -451,7 +494,10 @@ class Provenance:
             if name in bound:
                 continue
             producer = self.fan_out_lists(spec).get(name)
-            if producer is not None:
+            value = values.get(name)
+            if isinstance(value, FanOutSource):
+                inputs[name] = value.fingerprint
+            elif producer is not None:
                 upstream = self.node_provenance(producer, values)
                 if upstream is None:
                     return None
@@ -465,7 +511,7 @@ class Provenance:
 
     def fan_out_lists(self, spec: TableSpec | None = None) -> Mapping[str, Any]:
         """The dicts ``map_over`` maps over, which no row stores, each with the step whose provenance stands for it.
-        ``None``: no step returns it, or several can."""
+        ``None``: no step returns it, so the row brings it (``FanOutSource``), or several can."""
         return self._root_fan_out_lists if spec is None or spec is self.spec else {}
 
     @cached_property
@@ -481,9 +527,10 @@ class Provenance:
         return any(name in self.fan_out_lists(spec) and name not in values for name in names)
 
     def run_input_names(self, graph: Any, spec: TableSpec | None = None) -> set[str]:
-        """What a run of ``graph`` takes from a row: its required inputs, and the row's identity even where it has a default."""
+        """What a run of ``graph`` takes from a row: its required inputs, and, even where they have a default, its identity and the dicts it brings."""
+        target = spec or self.spec
         open_names = set(graph.inputs.all) - set(graph.inputs.bound)
-        return input_names(graph.inputs.required) | ({(spec or self.spec).identity} & open_names)
+        return input_names(graph.inputs.required) | ({target.identity, *target.source_fan_outs} & open_names)
 
     def node_recipe(self, node: Any) -> str:
         params = self.node_params(node)
@@ -807,9 +854,48 @@ class Provenance:
             return isinstance(decision, bool) and name == (gate.when_true if decision else gate.when_false)
         return name in decision if isinstance(decision, list) else name == decision
 
-    @staticmethod
-    def stored_values(row: Mapping[str, Any]) -> dict[str, Any]:
-        return {name: normalize_value(value) for name, value in row.items() if not is_internal_column(name)}
+    def stored_values(self, row: Mapping[str, object], spec: TableSpec | None = None) -> dict[str, object]:
+        """A stored row's public values, and the dicts a root row was stored with."""
+        values = {name: normalize_value(value) for name, value in row.items() if not is_internal_column(name)}
+        return {**values, **self.recorded_fan_outs(row)} if spec is None or spec is self.spec else values
+
+    def recorded_fan_outs(self, row: Mapping[str, object]) -> dict[str, FanOutSource]:
+        """The dicts a stored root row brought, by their stamps alone. A row whose dict was refused has none."""
+        stamps = {name: row.get(f"{PROVENANCE_PREFIX}{name}") for name in self.spec.source_fan_outs}
+        return {
+            name: FanOutSource(stamp) for name, stamp in stamps.items() if isinstance(stamp, str) and split_boundary_provenance(stamp)[1] is not None
+        }
+
+    def fan_out_sources(self, item: Mapping[str, object], existing: Mapping[str, object] | None, *, parent: object) -> dict[str, FanOutSource]:
+        """The dict each row has to bring: the one in ``item``, else the one ``existing`` was stored with.
+        ``ChildItemsError`` when there is neither, or when it cannot become child rows."""
+        recorded = {} if existing is None else self.recorded_fan_outs(existing)
+        sources: dict[str, FanOutSource] = {}
+        for name in self.spec.source_fan_outs:
+            brought = item.get(name)
+            if isinstance(brought, FanOutSource):
+                sources[name] = brought
+            elif name not in item and name in recorded:
+                sources[name] = recorded[name]
+            else:
+                sources[name] = self._read_fan_out(name, item, parent)
+        return sources
+
+    def fan_out_specs(self, name: str) -> list[TableSpec]:
+        """The child tables of a dict that each row brings."""
+        return [child for child in self.spec.children if child.from_source and child.map_input == name]
+
+    def _read_fan_out(self, name: str, item: Mapping[str, object], parent: object) -> FanOutSource:
+        specs = self.fan_out_specs(name)
+        items = {spec.name: normalize_child_items(item, spec, parent=parent) for spec in specs}
+        first, identities = specs[0], {spec.identity for spec in specs}
+        contents = {
+            child[first.identity]: {field_name: value for field_name, value in child.items() if field_name not in identities}
+            for child in items[first.name]
+        }
+        stored = {column.name for spec in specs for column in spec.columns if column.role == "source"}
+        stamp = self.boundary_provenance_value(compute_fan_out_fingerprint(contents, stored), len(contents))
+        return FanOutSource(stamp, dict(zip(contents, item[name].values(), strict=True)), items)
 
     def node_is_fresh(self, node: Any, provenance: str, existing: Mapping[str, Any], spec: TableSpec | None = None) -> bool:
         return all(
@@ -833,7 +919,7 @@ class Provenance:
             existing.get(f"{PROVENANCE_PREFIX}{column.name}") is not None or self.column_is_null(existing.get(column.name)) for column in columns
         ):
             return False
-        return self.node_provenance(node, self.stored_values(existing), spec) == provenance
+        return self.node_provenance(node, self.stored_values(existing, spec), spec) == provenance
 
     def recorded_under_today(self, spec: TableSpec, existing: Mapping[str, Any]) -> bool:
         """Whether a CHILD row carries today's child recipe stamp; a root row never qualifies."""
@@ -858,8 +944,9 @@ class Provenance:
         }
 
     def source_inputs(self, row: Mapping[str, Any]) -> dict[str, Any]:
-        """Reconstruct root graph inputs from stored source columns."""
-        return {column.name: normalize_value(row[column.name]) for column in self.spec.columns if column.role == "source" and column.name in row}
+        """Reconstruct what a root row was derived from: its source columns, and the fingerprint of each dict it brought."""
+        columns = {column.name: normalize_value(row[column.name]) for column in self.spec.columns if column.role == "source" and column.name in row}
+        return {**columns, **{name: source.fingerprint for name, source in self.recorded_fan_outs(row).items()}}
 
     @staticmethod
     def column_is_null(value: Any) -> bool:
@@ -885,7 +972,13 @@ class Provenance:
         *,
         graph: Any,
     ) -> ReconcileState:
-        values = self.stored_values(existing)
+        """The start of a row's reconcile, from its stored values and the incoming ones. A child item is whole, so a source
+        field it leaves out is absent and takes the step's default, not the stored row's value."""
+        values = self.stored_values(existing, spec)
+        if spec.parent_link is not None:
+            for column in spec.columns:
+                if column.role == "source":
+                    values.pop(column.name, None)
         values.update(incoming_values)
         return ReconcileState(
             spec=spec,
@@ -945,6 +1038,9 @@ class Provenance:
 
         while current.boundary_index < len(current.spec.children):
             child_spec = current.spec.children[current.boundary_index]
+            if child_spec.from_source:
+                current = self._settle_source(current, child_spec)
+                continue
             boundary = self.boundary_node(child_spec)
             if boundary is None or any(boundary in self.column_producers(column) for column in self.derived_columns()):
                 return current, ReconcileUnavailable()
@@ -988,6 +1084,18 @@ class Provenance:
             )
         )
 
+    @staticmethod
+    def _settle_source(state: ReconcileState, child_spec: TableSpec) -> ReconcileState:
+        """The child rows of a dict the row brings: from this write's dict, or the stored ones when the write left it out."""
+        source = _thaw(state.values)[child_spec.map_input]
+        children = RebuildChildren(child_spec) if source.value is None else GivenChildren(child_spec, source.items[child_spec.name])
+        return replace(
+            state,
+            provenances=(*state.provenances, (child_spec.map_input, source.stamp)),
+            boundary_index=state.boundary_index + 1,
+            children=(*state.children, children),
+        )
+
     def _takes_answer(self, state: ReconcileState, node: HyperNode, provenance: str) -> bool:
         """Whether this write answers ``node``'s question. A reply to the question the row waits for does not count
         when a step before it has returned something else since: that question is asked again."""
@@ -995,7 +1103,7 @@ class Provenance:
         if not node.is_interrupt or not columns or any(column.name not in state.incoming_names for column in columns):
             return False
         existing, values = _thaw(state.existing), _thaw(state.values)
-        asked = {**self.stored_values(existing), **{name: values[name] for name in state.incoming_names}}
+        asked = {**self.stored_values(existing, state.spec), **{name: values[name] for name in state.incoming_names}}
         return not any(
             existing.get(f"{PROVENANCE_PREFIX}{column.name}") != provenance and self._is_pending(column, asked, existing) for column in columns
         )

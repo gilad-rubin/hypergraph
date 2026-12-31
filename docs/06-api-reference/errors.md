@@ -209,11 +209,12 @@ series.
 from hypergraph import ChildItemsError
 ```
 
-Raised by a HyperTable write when the value a step returned for
-`map_over(..., identity=...)` cannot become child rows. The step returns a dict
-of child identity to item. Refused are a value that is no dict, a key that is
-missing, empty or of another type than the identity column, an item without
-named fields, and an item whose own identity field differs from its key. The
+Raised by a HyperTable write when the value that `map_over(..., identity=...)`
+maps over cannot become child rows. That value is a dict of child identity to
+item, which a step returns or each row brings. Refused are a value that is no
+dict, a key that is missing, empty or of another type than the identity column,
+an item without named fields, an item whose own identity field differs from its
+key, and a row without the dict it has to bring. The
 write is refused before any child graph runs and before any child row of that
 parent is written, so the rows it already has stay as they are.
 

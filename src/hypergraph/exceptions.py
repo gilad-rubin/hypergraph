@@ -608,7 +608,7 @@ class WorkflowAlreadyRunningError(Exception):
 
 
 class ChildItemsError(ValueError):
-    """The value a step returned for ``map_over(..., identity=...)`` cannot become child rows.
+    """The value ``map_over(..., identity=...)`` maps over, from a step or from the row itself, cannot become child rows.
 
     A HyperTable fan-out takes a dict: each key names a child row, each value is
     that row's item. Any other value is refused, and so is a key that is
