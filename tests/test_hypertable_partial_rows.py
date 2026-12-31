@@ -1521,248 +1521,17 @@ def test_a_changed_answer_that_takes_another_branch_leaves_no_value_of_the_first
 
 
 # ---------------------------------------------------------------------------
-# An answer completes a row only when everything it does not re-run is current
+# An answer never passes a value the row kept off as current
 # ---------------------------------------------------------------------------
 
 
-def _reviewed_table(control: StopControl, store, *steps, on_error: str = "store", tag_version: str = ""):
+def _reviewed_table(control: StopControl, store, *steps):
     """A question about ``text``, beside two steps that never read its answer."""
 
     @interrupt(answer_name="decision")
     def review(text: str) -> ReviewQuestion:
         control.step("review")
         return ReviewQuestion(prompt=f"File {text}?")
-
-    @node(output_name="label")
-    def tag(note: str, version: str) -> str:
-        control.step("tag")
-        return f"{note.upper()}{version}"
-
-    @node(output_name="loud")
-    def shout(label: str) -> str:
-        control.step("shout")
-        return f"{label}!"
-
-    graph = Graph([review, tag, shout, *steps], name="doc").bind(version=tag_version)
-    return graph.as_table(identity="doc_id", store=store, runner=AsyncRunner(), on_error=on_error)
-
-
-def test_an_answer_does_not_carry_an_approval_of_the_old_text_over_to_the_new(durable_store) -> None:
-    control = StopControl("async")
-
-    @interrupt(answer_name="decision")
-    def review(text: str) -> ReviewQuestion:
-        control.step("review")
-        return ReviewQuestion(prompt=f"File {text}?")
-
-    @interrupt(answer_name="confirmation")
-    def confirm(decision: str) -> ReviewQuestion:
-        return ReviewQuestion(prompt=f"Sure about {decision}?")
-
-    @node(output_name="filed")
-    def file(decision: str, confirmation: str) -> str:
-        return f"{decision}, {confirmation}"
-
-    table = Graph([review, confirm, file]).as_table(identity="doc_id", store=durable_store, runner=AsyncRunner(), on_error="store")
-    control.call(lambda: table.insert(doc_id="d1", text="old"))
-    control.call(lambda: table.update("d1", decision="yes"))
-    assert control.call(lambda: table.update("d1", confirmation="ok")).status is RowStatus.COMPLETE
-    assert control.stop("start", lambda: table.update("d1", text="new")).status is RowStatus.PARTIAL
-
-    receipt = control.call(lambda: table.update("d1", confirmation="certain"))
-
-    assert receipt.paused
-    assert receipt.pause.value.prompt == "File new?"
-    assert table.get("d1") == {"doc_id": "d1", "text": "new", "decision": None, "confirmation": None, "filed": None}
-
-    assert control.call(lambda: table.update("d1", decision="no")).pause.value.prompt == "Sure about no?"
-    assert control.call(lambda: table.update("d1", confirmation="sure")).status is RowStatus.COMPLETE
-    assert table.get("d1")["filed"] == "no, sure"
-    assert table.status().is_fresh
-
-
-def test_an_answer_finishes_the_steps_a_stop_left_behind(durable_store) -> None:
-    control = StopControl("async")
-    announced: list[str] = []
-
-    @node
-    def announce(decision: str) -> None:
-        announced.append(decision)
-
-    table = _reviewed_table(control, durable_store, announce)
-    control.call(lambda: table.insert(doc_id="d1", text="draft", note="a", decision="yes"))
-    assert control.stop("tag", lambda: table.update("d1", note="b")).status is RowStatus.PARTIAL
-    assert (table.get("d1")["label"], table.get("d1")["loud"]) == ("B", "A!")
-    asked = dict(control.calls)
-
-    receipt = control.call(lambda: table.update("d1", decision="no"))
-
-    assert receipt.status is RowStatus.COMPLETE
-    assert table.get("d1") == {"doc_id": "d1", "text": "draft", "note": "b", "decision": "no", "label": "B", "loud": "B!"}
-    assert table.status().is_fresh
-    assert announced == ["yes", "no"], "a step without a column still hears the new answer"
-    assert control.calls["tag"] == asked["tag"], "the finished step is not paid for twice"
-
-
-@pytest.mark.parametrize("ended_by", ["stop", "failure"])
-def test_an_answer_to_a_row_with_nothing_derived_derives_all_of_it(durable_store, ended_by) -> None:
-    control = StopControl("async")
-    broken = ended_by == "failure"
-
-    @node(output_name="prepared")
-    def prepare(text: str) -> str:
-        if broken:
-            raise RuntimeError("no reader")
-        return text.upper()
-
-    @node(output_name="filed")
-    def file(decision: str) -> str:
-        return f"filed {decision}"
-
-    table = _reviewed_table(control, durable_store, prepare, file)
-    write = lambda: table.insert(doc_id="d1", text="draft", note="a")  # noqa: E731
-    receipt = control.call(write) if broken else control.stop("start", write)
-    assert receipt.status is not RowStatus.COMPLETE
-    broken = False
-
-    assert control.call(lambda: table.update("d1", decision="yes")).status is RowStatus.COMPLETE
-
-    row = table.get("d1")
-    assert (row["prepared"], row["loud"], row["filed"]) == ("DRAFT", "A!", "filed yes")
-    assert table.status().is_fresh
-
-
-def test_an_answer_derives_the_steps_the_question_kept_from_running(durable_store) -> None:
-    control = StopControl("async")
-
-    @node(output_name="echoed")
-    def echo(loud: str) -> str:
-        return f"{loud} {loud}"
-
-    table = _reviewed_table(control, durable_store, echo)
-    assert control.call(lambda: table.insert(doc_id="d1", text="draft", note="a")).paused
-    assert table.get("d1")["echoed"] is None
-
-    assert control.call(lambda: table.update("d1", decision="yes")).status is RowStatus.COMPLETE
-
-    assert table.get("d1")["echoed"] == "A! A!"
-    assert table.status().is_fresh
-    assert control.calls["review"] == 1
-
-    assert control.call(lambda: table.update("d1", text="final")).paused
-    assert control.call(lambda: table.update("d1", decision="no")).status is RowStatus.COMPLETE
-
-    assert table.get("d1") == {
-        "doc_id": "d1",
-        "text": "final",
-        "note": "a",
-        "decision": "no",
-        "label": "A",
-        "loud": "A!",
-        "echoed": "A! A!",
-    }
-
-
-@pytest.mark.parametrize("answers", [("decision", "price"), ("price", "decision")])
-def test_a_second_question_beside_the_answered_one_is_asked_too(durable_store, answers) -> None:
-    control = StopControl("async")
-
-    @interrupt(answer_name="price")
-    def appraise(text: str) -> ReviewQuestion:
-        return ReviewQuestion(prompt=f"What is {text} worth?")
-
-    @node(output_name="filed")
-    def file(price: str) -> str:
-        return f"filed at {price}"
-
-    table = _reviewed_table(control, durable_store, appraise, file)
-    assert control.call(lambda: table.insert(doc_id="d1", text="draft", note="a")).paused
-
-    replies = {"decision": "yes", "price": "10"}
-    for name in (*answers, *answers):
-        if table.waiting():
-            control.call(lambda name=name: table.update("d1", **{name: replies[name]}))
-
-    row = table.get("d1")
-    assert (row["decision"], row["price"], row["filed"]) == ("yes", "10", "filed at 10")
-    assert table.waiting() == ()
-    assert table.status().is_fresh
-
-
-@pytest.mark.parametrize("answered", ["waiting", "complete"])
-def test_an_answer_does_not_stamp_a_value_of_an_older_recipe_as_current(durable_store, answered) -> None:
-    control = StopControl("async")
-    old = _reviewed_table(control, durable_store)
-    control.call(lambda: old.insert(doc_id="d1", text="draft", note="a"))
-    if answered == "complete":
-        assert control.call(lambda: old.update("d1", decision="yes")).completed
-
-    table = _reviewed_table(control, durable_store, tag_version=" v2")
-    assert control.call(lambda: table.update("d1", decision="no")).completed
-
-    assert (table.get("d1")["label"], table.get("d1")["loud"]) == ("A v2", "A v2!")
-    assert table.status().is_fresh
-
-
-def test_an_answer_keeps_the_child_rows_it_has_nothing_to_do_with(durable_store) -> None:
-    control = StopControl("async")
-
-    @node(output_name="pages")
-    def split(text: str) -> list[Page]:
-        control.step("split")
-        return [Page(page_id=f"p{i}", page_text=word) for i, word in enumerate(text.split())]
-
-    @node(output_name="clean")
-    def clean(page_text: str) -> str:
-        control.step("clean")
-        return page_text.upper()
-
-    pages = Graph([clean], name="page_steps").as_node(name="page_steps").map_over("pages", identity="page_id")
-    table = _reviewed_table(control, durable_store, split, pages)
-    assert control.call(lambda: table.insert(doc_id="d1", text="one two", note="a")).paused
-
-    assert control.call(lambda: table.update("d1", decision="yes")).completed
-    assert sorted(row["clean"] for row in table.child("page").rows()) == ["ONE", "TWO"]
-    paid = {name: control.calls[name] for name in ("split", "clean")}
-
-    assert control.call(lambda: table.update("d1", decision="no")).completed
-
-    assert sorted(row["clean"] for row in table.child("page").rows()) == ["ONE", "TWO"]
-    assert {name: control.calls[name] for name in ("split", "clean")} == paid
-    assert control.call(lambda: table.insert(doc_id="d1", text="one two", note="a")).outcome is WriteOutcome.SKIPPED
-
-
-def _gated_review_table(control: StopControl, store):
-    """A gate decides between two questions in a row and a step that needs none."""
-
-    @node(output_name="size")
-    def measure(text: str) -> int:
-        control.step("measure")
-        return len(text)
-
-    @ifelse(when_true="review", when_false="approve")
-    def is_long(size: int) -> bool:
-        control.step("gate")
-        return size > 5
-
-    @interrupt(answer_name="decision")
-    def review(text: str) -> ReviewQuestion:
-        control.step("review")
-        return ReviewQuestion(prompt=f"File {text}?")
-
-    @interrupt(answer_name="confirmation")
-    def confirm(decision: str) -> ReviewQuestion:
-        control.step("confirm")
-        return ReviewQuestion(prompt=f"Sure about {decision}?")
-
-    @node(output_name="filed")
-    def file(decision: str, confirmation: str) -> str:
-        return f"{decision}, {confirmation}"
-
-    @node(output_name="approval")
-    def approve(size: int) -> str:
-        control.step("approve")
-        return f"approved at {size}"
 
     @node(output_name="label")
     def tag(note: str) -> str:
@@ -1774,110 +1543,53 @@ def _gated_review_table(control: StopControl, store):
         control.step("shout")
         return f"{label}!"
 
-    return Graph([measure, is_long, review, confirm, file, approve, tag, shout]).as_table(
-        identity="doc_id", store=store, runner=AsyncRunner(), on_error="store"
-    )
+    return Graph([review, tag, shout, *steps], name="doc").as_table(identity="doc_id", store=store, runner=AsyncRunner(), on_error="store")
 
 
-def test_an_answer_below_a_gate_is_taken_the_first_time(durable_store) -> None:
+@interrupt(answer_name="confirmation")
+def confirm(decision: str) -> ReviewQuestion:
+    return ReviewQuestion(prompt=f"Sure about {decision}?")
+
+
+@node(output_name="filed")
+def file_confirmed(decision: str, confirmation: str) -> str:
+    return f"{decision}, {confirmation}"
+
+
+def test_an_answer_does_not_carry_an_approval_of_the_old_text_over_to_the_new(durable_store) -> None:
     control = StopControl("async")
-    table = _gated_review_table(control, durable_store)
-    assert control.call(lambda: table.insert(doc_id="d1", text="long draft", note="a")).pause.response_key == "decision"
-
-    assert control.call(lambda: table.update("d1", decision="yes")).pause.response_key == "confirmation"
-    assert control.call(lambda: table.update("d1", confirmation="ok")).completed
-
+    table = _reviewed_table(control, durable_store, confirm, file_confirmed)
+    control.call(lambda: table.insert(doc_id="d1", text="old", note="a", decision="yes", confirmation="ok"))
     assert table.get("d1")["filed"] == "yes, ok"
-    assert table.get("d1")["loud"] == "A!"
-    assert (control.calls["measure"], control.calls["gate"], control.calls["review"], control.calls.get("approve")) == (1, 1, 1, None)
+    assert control.stop("start", lambda: table.update("d1", text="new")).status is RowStatus.PARTIAL
+    assert table.get("d1")["decision"] == "yes"
 
-    assert control.stop("start", lambda: table.update("d1", confirmation="sure")).status is RowStatus.PARTIAL
-    assert control.call(lambda: table.update("d1", confirmation="certain")).completed
+    receipt = control.call(lambda: table.update("d1", confirmation="ok"))
 
-    assert (table.get("d1")["filed"], table.get("d1")["loud"], table.get("d1")["approval"]) == ("yes, certain", "A!", None)
-    assert control.calls["review"] == 1
+    assert receipt.paused
+    assert receipt.pause.value.prompt == "File new?"
+    assert (table.get("d1")["decision"], table.get("d1")["filed"]) == (None, None)
+
+    assert control.call(lambda: table.update("d1", decision="no")).pause.value.prompt == "Sure about no?"
+    assert control.call(lambda: table.update("d1", confirmation="sure")).completed
+    assert table.get("d1")["filed"] == "no, sure"
 
 
-def test_an_answer_does_not_hold_a_row_on_a_branch_its_new_text_does_not_take(durable_store) -> None:
+def test_an_answer_finishes_the_steps_a_stop_left_behind(durable_store) -> None:
     control = StopControl("async")
-    table = _gated_review_table(control, durable_store)
-    control.call(lambda: table.insert(doc_id="d1", text="long draft", note="a"))
-    control.call(lambda: table.update("d1", decision="yes"))
-    assert control.call(lambda: table.update("d1", confirmation="ok")).completed
-    assert control.stop("start", lambda: table.update("d1", text="tiny")).status is RowStatus.PARTIAL
-
-    assert control.call(lambda: table.update("d1", confirmation="certain")).completed
-
-    row = table.get("d1")
-    assert (row["size"], row["approval"], row["decision"], row["filed"]) == (4, "approved at 4", None, None)
-
-
-def test_an_answer_asks_nothing_on_a_branch_the_row_did_not_take(durable_store) -> None:
-    control = StopControl("async")
-    table = _gated_review_table(control, durable_store)
-    assert control.call(lambda: table.insert(doc_id="d1", text="tiny", note="a")).completed
-
-    assert control.call(lambda: table.update("d1", note="b")).completed
-
-    @interrupt(answer_name="price")
-    def appraise(text: str) -> ReviewQuestion:
-        return ReviewQuestion(prompt=f"What is {text} worth?")
-
-    wider = Graph([*table.graph.nodes.values(), appraise]).as_table(
-        name=table.table_name, identity="doc_id", store=durable_store, runner=AsyncRunner(), on_error="store"
-    )
-    assert control.call(lambda: wider.update("d1", price="10")).completed
-
-    row = wider.get("d1")
-    assert (row["price"], row["approval"], row.get("decision"), row["loud"]) == ("10", "approved at 4", None, "B!")
-    assert control.calls.get("review") is None
-
-
-def test_a_step_after_the_answer_reads_the_stored_value_of_an_input_with_a_default(durable_store) -> None:
-    control = StopControl("async")
-
-    @node(output_name="filed")
-    def file(decision: str, loud: str = "quiet") -> str:
-        return f"{decision} {loud}"
-
-    table = _reviewed_table(control, durable_store, file)
-    assert control.call(lambda: table.insert(doc_id="d1", text="draft", note="a", decision="yes")).completed
-    assert table.get("d1")["filed"] == "yes A!"
+    table = _reviewed_table(control, durable_store)
+    control.call(lambda: table.insert(doc_id="d1", text="draft", note="a", decision="yes"))
+    assert control.stop("tag", lambda: table.update("d1", note="b")).status is RowStatus.PARTIAL
+    assert (table.get("d1")["label"], table.get("d1")["loud"]) == ("B", "A!")
+    control.calls.clear()
 
     assert control.call(lambda: table.update("d1", decision="no")).completed
 
-    assert table.get("d1")["filed"] == "no A!"
+    assert table.get("d1") == {"doc_id": "d1", "text": "draft", "note": "b", "decision": "no", "label": "B", "loud": "B!"}
+    assert control.calls == {"shout": 1}, "the finished step is not paid for twice"
 
 
-def test_a_step_that_fails_again_does_not_cost_the_row_its_answer(durable_store) -> None:
-    control = StopControl("async")
-    broken = True
-
-    @node(output_name="vector")
-    def embed(label: str) -> str:
-        if broken:
-            raise RuntimeError("no embedder")
-        return f"vec({label})"
-
-    @node(output_name="filed")
-    def file(decision: str) -> str:
-        return f"filed {decision}"
-
-    table = _reviewed_table(control, durable_store, embed, file)
-    assert control.call(lambda: table.insert(doc_id="d1", text="draft", note="a", decision="yes")).status is RowStatus.PARTIAL
-
-    assert control.call(lambda: table.update("d1", decision="no")).status is RowStatus.PARTIAL
-    assert (table.get("d1")["decision"], table.get("d1")["label"], table.get("d1")["vector"]) == ("no", "A", None)
-
-    broken = False
-    assert control.call(lambda: table.sync([{"doc_id": "d1", "text": "draft", "note": "a"}])).completed
-    row = table.get("d1")
-    assert (row["decision"], row["vector"], row["filed"]) == ("no", "vec(A)", "filed no")
-    assert control.calls.get("review") is None
-
-
-@pytest.mark.parametrize("beside", ["current", "outdated"])
-def test_a_step_after_an_answer_that_fails_is_still_an_error_row(durable_store, beside) -> None:
+def test_an_answer_to_an_error_row_derives_all_of_it(durable_store) -> None:
     control = StopControl("async")
 
     @node(output_name="filed")
@@ -1887,52 +1599,133 @@ def test_a_step_after_an_answer_that_fails_is_still_an_error_row(durable_store, 
         return f"filed {decision}"
 
     table = _reviewed_table(control, durable_store, file)
-    assert control.call(lambda: table.insert(doc_id="d1", text="draft", note="a", decision="yes")).completed
-    if beside == "outdated":
-        assert control.stop("tag", lambda: table.update("d1", note="b")).status is RowStatus.PARTIAL
+    control.call(lambda: table.insert(doc_id="d1", text="draft", note="a", decision="yes"))
+    assert control.call(lambda: table.update("d1", decision="burn")).status is RowStatus.ERROR
+    assert table.get("d1")["loud"] is None
 
-    receipt = control.call(lambda: table.update("d1", decision="burn"))
-
-    assert (receipt.status, receipt.error) == (RowStatus.ERROR, "RuntimeError: no fire")
     assert control.call(lambda: table.update("d1", decision="no")).completed
-    assert (table.get("d1")["filed"], table.get("d1")["loud"]) == ("filed no", "A!" if beside == "current" else "B!")
+
+    row = table.get("d1")
+    assert (row["decision"], row["filed"], row["label"], row["loud"]) == ("no", "filed no", "A", "A!")
 
 
 @pytest.mark.parametrize("answered", ["waiting", "complete"])
-def test_an_answer_to_a_current_row_runs_only_what_reads_it(durable_store, answered) -> None:
+@pytest.mark.parametrize("then", ["settles", "asks again"])
+def test_an_answer_leaves_a_kept_value_the_stamp_it_was_derived_under(durable_store, answered, then) -> None:
     control = StopControl("async")
 
-    @node(output_name="filed")
-    def file(decision: str, loud: str) -> str:
-        control.step("file")
-        return f"{decision} {loud}"
+    @node(output_name="label")
+    def tag(note: str, version: str) -> str:
+        return f"{note.upper()}{version}"
 
     @interrupt(answer_name="decision")
-    def review(text: str, loud: str) -> ReviewQuestion:
-        control.step("review")
-        return ReviewQuestion(prompt=f"File {text} {loud}?")
+    def review(label: str) -> ReviewQuestion:
+        return ReviewQuestion(prompt=f"File {label}?")
+
+    @node(output_name="numbered")
+    def number(page: int) -> str:
+        return f"page {page}"
+
+    def table_of(version: str):
+        steps = [tag, review, number] if then == "settles" else [tag, review, number, confirm, file_confirmed]
+        graph = Graph(steps, name="doc").bind(version=version)
+        return graph.as_table(identity="doc_id", store=durable_store, runner=AsyncRunner(), on_error="store")
+
+    answers = {"decision": "yes"} if then == "settles" else {"decision": "yes", "confirmation": "ok"}
+    old = table_of("")
+    control.call(lambda: old.insert(doc_id="d1", note="a", page=1, **(answers if answered == "complete" else {})))
+    (before,) = durable_store.read_rows(old.table_name)
+    assert (before["_status"], before["label"]) == (answered, "A")
+
+    table = table_of(" v2")
+    receipt = control.call(lambda: table.update("d1", decision="no"))
+
+    assert receipt.status is (RowStatus.COMPLETE if then == "settles" else RowStatus.WAITING)
+    (after,) = durable_store.read_rows(table.table_name)
+    assert (after["label"], after["_provenance_label"]) == ("A", before["_provenance_label"])
+
+    control.call(lambda: table.update("d1", page=2))
+    assert table.get("d1")["label"] == "A v2", "the next write still sees that the value is of the old recipe"
+
+
+def test_an_answer_below_a_gate_publishes_the_draft_that_was_approved(durable_store) -> None:
+    control = StopControl("async")
+
+    @ifelse(when_true="draft", when_false=END)
+    def triage(text: str) -> bool:
+        return bool(text)
+
+    @node(output_name="d")
+    def draft(text: str) -> str:
+        control.step("draft")
+        return f"draft v{control.calls['draft']}"
+
+    @interrupt(answer_name="approval")
+    def approve(d: str) -> ReviewQuestion:
+        return ReviewQuestion(prompt=f"Publish {d}?")
+
+    @node(output_name="published")
+    def publish(d: str, approval: str) -> str:
+        return f"{d}: {approval}"
+
+    @node(output_name="grade")
+    def score(d: str) -> str:
+        return f"graded {d}"
+
+    table = Graph([triage, draft, approve, publish, score]).as_table(identity="doc_id", store=durable_store, runner=AsyncRunner(), on_error="store")
+    assert control.call(lambda: table.insert(doc_id="d1", text="news")).pause.value.prompt == "Publish draft v1?"
+
+    assert control.call(lambda: table.update("d1", approval="yes")).completed
+
+    assert (table.get("d1")["d"], table.get("d1")["published"]) == ("draft v1", "draft v1: yes")
+    assert control.calls["draft"] == 1
+
+
+@pytest.mark.parametrize(
+    "write",
+    [lambda table: table.update("d1", approval="yes"), lambda table: table.insert(doc_id="d1", text="news", note="a")],
+    ids=["answer", "insert"],
+)
+def test_an_approval_of_one_draft_never_counts_for_the_next(durable_store, write) -> None:
+    control = StopControl("async")
+    broken = True
+
+    @ifelse(when_true="draft", when_false=END)
+    def triage(text: str) -> bool:
+        return bool(text)
+
+    @node(output_name="d")
+    def draft(text: str) -> str:
+        control.step("draft")
+        return f"draft v{control.calls['draft']}"
+
+    @node(output_name="clean")
+    def polish(d: str) -> str:
+        return d.title()
+
+    @interrupt(answer_name="approval")
+    def approve(clean: str) -> ReviewQuestion:
+        return ReviewQuestion(prompt=f"Publish {clean}?")
+
+    @node(output_name="grade")
+    def score(d: str) -> str:
+        if broken:
+            raise RuntimeError("no grader")
+        return f"graded {d}"
 
     @node(output_name="label")
     def tag(note: str) -> str:
-        control.step("tag")
         return note.upper()
 
-    @node(output_name="loud")
-    def shout(label: str) -> str:
-        control.step("shout")
-        return f"{label}!"
+    graph = Graph([triage, draft, polish, approve, score, tag])
+    table = graph.as_table(identity="doc_id", store=durable_store, runner=AsyncRunner(), on_error="store")
+    assert control.call(lambda: table.insert(doc_id="d1", text="news", note="a", approval="yes")).status is RowStatus.PARTIAL
+    broken = False
 
-    table = Graph([tag, shout, review, file]).as_table(identity="doc_id", store=durable_store, runner=AsyncRunner(), on_error="store")
-    assert control.call(lambda: table.insert(doc_id="d1", text="draft", note="a")).paused
-    if answered == "complete":
-        assert control.call(lambda: table.update("d1", decision="yes")).completed
-    control.calls.clear()
+    assert control.call(lambda: write(table)).pause.value.prompt == "Publish Draft V2?"
+    assert table.get("d1")["approval"] is None
 
-    assert control.call(lambda: table.update("d1", decision="no")).completed
-
-    assert control.calls == {"file": 1}
-    assert (table.get("d1")["loud"], table.get("d1")["filed"]) == ("A!", "no A!")
-    assert table.status().is_fresh
+    assert control.call(lambda: table.update("d1", note="b")).paused, "a write that answers nothing approves nothing"
 
 
 # ---------------------------------------------------------------------------

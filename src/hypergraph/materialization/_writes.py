@@ -104,7 +104,7 @@ class SkipWrite:
 
 @dataclass(frozen=True, slots=True)
 class ResumeAnswers:
-    """Only answers arrived: run their questions and whatever is not current, reusing the other stored columns."""
+    """Only answers arrived: run the interrupt slice, reusing stored columns."""
 
     row: dict[str, Any]
     answers: frozenset[str]
@@ -322,10 +322,16 @@ class WritePlanner:
         accepted = required | accepted_answers
         return {key: value for key, value in item.items() if key != self._identity and key in accepted}
 
-    def _answer_inputs(self, graph: Graph, values: Mapping[str, Any]) -> dict[str, Any]:
-        """What a slice reads from the row: its required inputs, and a stored column an input with a default takes."""
-        stored = {column.name for column in self._provenance.derived_columns() if not self._provenance.column_is_null(values.get(column.name))}
-        accepted = input_names(graph.inputs.required) | (input_names(graph.inputs.optional) & stored)
+    def _answer_inputs(
+        self,
+        graph: Graph,
+        item: Mapping[str, Any],
+        existing: Mapping[str, Any],
+        answer_names: set[str],
+    ) -> dict[str, Any]:
+        values = self._provenance.stored_values(existing)
+        values.update(item)
+        accepted = input_names(graph.inputs.required) | answer_names
         return {name: values[name] for name in accepted if name in values}
 
     def _source_inputs(self, item: Mapping[str, Any]) -> dict[str, Any]:
@@ -365,11 +371,11 @@ class WritePlanner:
         parent_skipped = unchanged and status is RowStatus.COMPLETE and not provided_answers
         if parent_skipped and not self._spec.children:
             return SkipWrite(existing, refresh_stamps=self._provenance.row_missing_stamp(existing, RECIPE_COLUMN))
-        if status is RowStatus.ERROR:
-            return FullDerive(existing, parent_skipped)
-        if provided_answers and not source_provided:
+        if provided_answers and not source_provided and status in (RowStatus.COMPLETE, RowStatus.WAITING):
             return ResumeAnswers(existing, frozenset(provided_answers))
-        return ReconcileColumns(existing, parent_skipped)
+        if status is not RowStatus.ERROR:
+            return ReconcileColumns(existing, parent_skipped)
+        return FullDerive(existing, parent_skipped)
 
     # -- receipts ------------------------------------------------------------
 
@@ -456,7 +462,7 @@ class WritePlanner:
                     provenances.update(self._rows.provenances_for_values({**dict(state.values), **run_outputs}, pause, executed, target))
                     return _PausedConvergence(
                         pause=pause,
-                        outputs={**dict(state.outputs), **run_outputs},
+                        outputs={name: value for name, value in {**dict(state.outputs), **run_outputs}.items() if name != pause.response_key},
                         provenances=provenances,
                         provenance=_pause_provenance(provenances, pause, routed=True),
                     )
@@ -711,17 +717,12 @@ class WritePlanner:
         write_gen: int,
         unfinished: Collection[TableSpec],
         provenances: Mapping[str, str] | None = None,
-        *,
-        recorded: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
-        """The parent row after its fan-outs: ``COMPLETE``, or ``PARTIAL`` when a stop left one of them unfinished.
-
-        ``recorded`` holds the stamps of what this write did not derive."""
+        """The parent row after its fan-outs: ``COMPLETE``, or ``PARTIAL`` when a stop left one of them unfinished."""
         if unfinished and not self._degrade():
             raise RunStopped()
         self._rows.evolve_for_metadata(item)
         row = self._rows.parent_row(item, source_inputs, outputs, write_gen, RowStatus.COMPLETE, provenances=provenances)
-        row.update({f"{PROVENANCE_PREFIX}{name}": stamp for name, stamp in (recorded or {}).items()})
         return self._rows.unfinished_fan_out(row, RunStopped(), self._fan_outs_not_run(unfinished)) if unfinished else row
 
     def _parent_stamps_stale(self, existing: Mapping[str, Any], provenances: Mapping[str, str | None]) -> bool:
@@ -1010,20 +1011,6 @@ class WritePlanner:
         if existing is not None:
             self._commit.cleanup_parent(item[self._identity], write_gen)
 
-    def _outdated_fan_outs(self, existing: Mapping[str, Any], values: Mapping[str, Any], children: Mapping[str, list[dict[str, Any]]]) -> set[str]:
-        """Fan-out boundaries whose stored child rows are not all there, healthy and of the items ``values`` give today."""
-        outdated: set[str] = set()
-        for child_spec in self._spec.children:
-            boundary = self._provenance.boundary_node(child_spec)
-            if boundary is None:
-                continue
-            recorded, count = split_boundary_provenance(existing.get(f"{PROVENANCE_PREFIX}{child_spec.map_input}"))
-            rows = children[child_spec.name]
-            healthy = len(rows) == count and all(RowStatus.of_stored(row) is not RowStatus.ERROR for row in rows)
-            if recorded is None or not healthy or recorded != self._provenance.node_provenance(boundary, values):
-                outdated.add(boundary.name)
-        return outdated
-
     def _resume_answer(
         self,
         item: dict[str, Any],
@@ -1032,60 +1019,14 @@ class WritePlanner:
         answer_names: set[str],
         write_gen: int,
         child_gens: ChildGenerations,
-    ) -> Generator[RunGraph, Any, RowReceipt | None]:
-        """Run the answered questions, what is outdated beside them, and all that follows; the rest stays as recorded.
-
-        ``None`` when stored values cannot start that: the caller derives the whole graph."""
+    ) -> Generator[RunGraph, Any, RowReceipt]:
         identity_value = item[self._identity]
-        values = {**self._provenance.stored_values(existing), **item}
-        children = {
-            child_spec.name: dedup_child_rows(
-                self._commit.read_rows(
-                    child_spec.name,
-                    (("_parent_id", "eq", identity_value),),
-                    columns=(child_spec.identity, "_parent_id", "_write_gen", "_status"),
-                ),
-                child_spec.identity,
-            )
-            for child_spec in self._spec.children
-        }
-        derived_as_stored = RowStatus.of_stored(existing) is not RowStatus.PARTIAL and self._row_unchanged(item, existing)
-        questions = self._provenance.question_nodes(answer_names)
-        outdated = self._provenance.outdated_nodes(
-            existing,
-            values,
-            skipped=self._provenance.branches_not_taken(questions) if derived_as_stored else (),
-        )
-        outdated |= self._outdated_fan_outs(existing, values, children)
-        resumed = self._provenance.answer_slice(answer_names, outdated)
-        if resumed is None:
-            return None
-
-        graph = resumed.graph
-        rerun = {output for node in graph.nodes.values() for output in node.data_outputs}
-        answers = {name: item[name] for name in resumed.answers if name in item}
-        inputs = {**self._answer_inputs(graph, values), **answers}
-        if not input_names(graph.inputs.required) <= inputs.keys():
-            return None
-        item = {name: value for name, value in item.items() if name not in rerun}
-        reused_columns = [column.name for column in self._provenance.derived_columns() if column.name not in rerun]
-        reused_fan_outs = [child_spec for child_spec in self._spec.children if child_spec.map_input not in rerun]
-        for child_spec in reused_fan_outs:
-            for row in children[child_spec.name]:
-                child_gens.keep(child_spec.name, row[child_spec.identity])
-        recorded = {
-            name: stamp
-            for name in (*reused_columns, *(child_spec.map_input for child_spec in reused_fan_outs))
-            if (stamp := existing.get(f"{PROVENANCE_PREFIX}{name}")) is not None
-        }
-        outputs = {name: values[name] for name in reused_columns if not self._provenance.column_is_null(values.get(name))}
-        degrade = self._degrade() and not graph.nodes.keys() <= resumed.following
+        graph = self._provenance.answer_graph(answer_names)
         try:
-            result = yield RunGraph(graph, inputs, degrade=degrade)
-            degradation = self._run_degradation(graph, result)
-            failed = {name.split("/", 1)[0] for name in degradation.failures} if degradation is not None else set()
-            if degradation is not None and degradation.error is not None and failed & resumed.following:
-                raise degradation.error
+            result = yield RunGraph(
+                graph,
+                self._answer_inputs(graph, item, existing, answer_names),
+            )
         except Exception as error:
             if self._on_error == "raise":
                 raise
@@ -1097,24 +1038,32 @@ class WritePlanner:
                 error=f"{type(error).__name__}: {error}",
             )
 
-        pause = _run_pause(result)
-        run_outputs = self._merge_answers(degradation.values if degradation is not None else _run_values(result), answers, {**item, **outputs})
-        outputs.update(run_outputs)
-        item.update({name: run_outputs[name] for name in answers if name in run_outputs})
-        if degradation is not None:
-            stamps = self._rows.provenances_for_values({**item, **outputs})
+        rerun = {output for node in graph.nodes.values() for output in node.data_outputs}
+        outputs = {
+            column.name: normalize_value(existing[column.name])
+            for column in self._provenance.derived_columns()
+            if column.name not in rerun and column.name in existing and not self._provenance.column_is_null(existing[column.name])
+        }
+        stop = read_stop(graph, result)
+        if stop is not None:
+            finished = {**{name: item[name] for name in answer_names}, **stop.values}
+            stamps = self._rows.provenances_for_values({**item, **outputs, **finished})
             return self._degraded_parent(
                 item,
                 source_inputs,
                 write_gen,
                 existing,
                 WriteOutcome.UPDATED,
-                replace(degradation, values=run_outputs),
-                provenances={name: stamp for name, stamp in stamps.items() if name in run_outputs},
+                replace(stop, values=finished),
+                provenances={name: stamp for name, stamp in stamps.items() if name in finished},
                 kept=existing,
             )
+        recorded = {name: existing.get(f"{PROVENANCE_PREFIX}{name}") for name in outputs}
+        outputs.update(_run_values(result))
+        pause = _run_pause(result)
+        computed = self._rows.provenances_for_values({**item, **outputs}, pause)
+        provenances = {name: stamp for name, stamp in {**computed, **recorded}.items() if stamp is not None}
         if pause is not None:
-            provenances = {**self._rows.provenances_for_values({**item, **outputs}, pause), **recorded}
             return self._write_waiting_parent(
                 item,
                 source_inputs,
@@ -1129,22 +1078,11 @@ class WritePlanner:
             )
 
         unfinished = yield from self._insert_children(identity_value, outputs, child_gens)
-        row = self._settled_parent(item, source_inputs, outputs, write_gen, unfinished, recorded=recorded)
+        row = self._settled_parent(item, source_inputs, outputs, write_gen, unfinished, provenances)
         self._commit.write_rows(self._spec.name, [row])
         self._commit.cleanup_parent(identity_value, write_gen)
         self._commit.cleanup_children(identity_value, child_gens)
         return self._receipt_for_row(identity_value, WriteOutcome.UPDATED, row)
-
-    def _merge_answers(self, run_outputs: Mapping[str, Any], answers: Mapping[str, Any], settled: Mapping[str, Any]) -> dict[str, Any]:
-        """``run_outputs`` with the ``answers`` the run was given, which it does not return.
-
-        One to a question that waits for something the run did not reach is dropped, to be asked for again."""
-        outputs = {name: value for name, value in run_outputs.items() if name not in answers}
-        for node in self._provenance.nodes_in_dependency_order():
-            for column in self._provenance.node_columns(node):
-                if column.name in answers and self._provenance.node_provenance(node, {**settled, **outputs}) is not None:
-                    outputs[column.name] = answers[column.name]
-        return outputs
 
     # -- the four arms -------------------------------------------------------
 
@@ -1174,9 +1112,16 @@ class WritePlanner:
 
         try:
             if isinstance(plan, ResumeAnswers):
-                receipt = yield from self._resume_answer(item, source_inputs, plan.row, set(plan.answers), write_gen, child_gens)
-                if receipt is not None:
-                    return receipt
+                return (
+                    yield from self._resume_answer(
+                        item,
+                        source_inputs,
+                        plan.row,
+                        set(plan.answers),
+                        write_gen,
+                        child_gens,
+                    )
+                )
 
             if isinstance(plan, ReconcileColumns):
                 receipt = yield from self._reconciled_parent(item, source_inputs, provided_names, plan, outcome, write_gen, child_gens, before)

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import inspect
 import sys
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -50,7 +50,6 @@ from hypergraph.materialization._schema import (
     node_func,
     record_columns,
 )
-from hypergraph.materialization._types import RowStatus
 
 _Items = tuple[tuple[str, Any], ...]
 
@@ -241,17 +240,6 @@ class ReconcileComplete:
 ReconcileStep = RunNode | RunRoutedGraph | ReconcileUnavailable | ReconcileComplete
 
 
-@dataclass(frozen=True, slots=True)
-class AnswerSlice:
-    """What an answer re-runs, and the ``answers`` it is given instead of asking.
-
-    ``following``: the answered questions and all after them. The other nodes were outdated."""
-
-    graph: Any
-    answers: frozenset[str]
-    following: frozenset[str]
-
-
 class Provenance:
     """Cohesive recipe and value-chain policy for one analyzed HyperTable."""
 
@@ -269,7 +257,7 @@ class Provenance:
         self._mounted_payloads_cache: dict[str, list[str]] = {}
         self._records: dict[str, dict[str, Any]] = {}
         self._bound_by_node: dict[int, tuple[Mapping[str, Any], frozenset[str]]] | None = None
-        self._answer_graphs: dict[frozenset[str], Any] = {}
+        self._answer_graphs: dict[tuple[str, ...], Any] = {}
         self._routed_graphs: dict[tuple[str, str], Any] = {}
 
     def derived_columns(self, spec: TableSpec | None = None) -> list[Any]:
@@ -515,9 +503,9 @@ class Provenance:
     # -- graph slicing -------------------------------------------------------
     #
     # Three of a HyperTable's write paths need a *part* of the table's graph,
-    # not the whole of it: resuming an answer runs the interrupt, what is
-    # outdated beside it and everything below them, a routed reconcile runs a
-    # gate and everything it can reach, and a column reconcile runs one node. All three are cuts of the same graph
+    # not the whole of it: resuming an answer runs the interrupt and everything
+    # below it, a routed reconcile runs a gate and everything it can reach, and
+    # a column reconcile runs one node. All three are cuts of the same graph
     # decided from the same recipe knowledge, so they are cut here (cached, and
     # re-bound to the table's components) rather than in the write plan.
 
@@ -545,72 +533,36 @@ class Provenance:
                     pending.append(successor)
         return selected
 
-    def question_nodes(self, answer_names: Collection[str]) -> set[str]:
-        """The interrupts that own ``answer_names``."""
-        return {
-            producer.name
-            for column in self.derived_columns()
-            if column.role == "answer" and column.name in answer_names
-            for producer in self.column_producers(column)
-        }
+    def answer_graph(self, answer_names: set[str]) -> Any:
+        """The slice that re-runs the interrupts owning ``answer_names``, downward."""
+        key = tuple(sorted(answer_names))
+        cached = self._answer_graphs.get(key)
+        if cached is not None:
+            return cached
 
-    def outdated_nodes(self, row: Mapping[str, Any], values: Mapping[str, Any], *, skipped: Collection[str]) -> set[str]:
-        """Nodes whose recorded stamp is not the one ``values`` give today, open questions among them.
-
-        One in ``skipped`` that recorded nothing is on a branch the row did not take."""
-        waiting = row.get("_status") == RowStatus.WAITING.stored_value
-        outdated: set[str] = set()
-        for column in self.derived_columns():
-            names = {producer.name for producer in self.column_producers(column)}
-            recorded = row.get(f"{PROVENANCE_PREFIX}{column.name}")
-            is_null = self.column_is_null(row.get(column.name))
-            if recorded is None and is_null and names <= set(skipped):
+        roots: set[str] = set()
+        for column in self.spec.columns:
+            if column.role != "answer" or column.name not in answer_names:
                 continue
-            is_open = waiting and is_null and column.role == "answer"
-            if is_open or recorded is None or all(self.node_provenance(node, values) != recorded for node in self.column_producers(column)):
-                outdated |= names
-        return outdated
-
-    def branches_not_taken(self, questions: set[str]) -> set[str]:
-        """Nodes a gate left out for good when it picked the one target that leads to ``questions``."""
-        skipped: set[str] = set()
-        for gate in self.graph.nodes.values():
-            if not gate.is_gate or getattr(gate, "multi_target", False):
-                continue
-            below = [self.node_names_downstream({target}) for target in gate.targets if target in self.graph.nodes]
-            taken = [names for names in below if names & questions]
-            if len(taken) == 1:
-                skipped |= set().union(*below) - taken[0]
-        return skipped
-
-    def answer_slice(self, answer_names: set[str], outdated: set[str]) -> AnswerSlice | None:
-        """The slice that re-runs the interrupts owning ``answer_names`` and the ``outdated`` nodes (with their gates), downward.
-
-        ``None`` when that adds a loop, which stored values cannot start part way."""
-        questions = self.question_nodes(answer_names)
-        if not questions:
+            for producer in self.column_producers(column):
+                roots.add(producer.name)
+        selected = self.node_names_downstream(roots)
+        if not selected:
             raise RuntimeError(
                 "HyperTable could not locate the interrupt that owns an answer column.\n\n"
-                f"Answer columns: {', '.join(sorted(answer_names))}\n\n"
+                f"Answer columns: {', '.join(key)}\n\n"
                 "How to fix: keep each answer_name on an interrupt node in the graph passed to as_table()."
             )
-        following = self.node_names_downstream(questions)
-        rerun = self.node_names_downstream(questions | outdated)
-        gates = [self.routing_gate(self.graph.nodes[name], self.graph) for name in rerun - following]
-        selected = self.node_names_downstream(rerun | {gate.name for gate in gates if gate is not None})
-        if not nx.is_directed_acyclic_graph(self.graph.nx_graph.subgraph(selected - following)):
-            return None
-        reused_answers = {
-            column.name
-            for column in self.derived_columns()
-            if column.role == "answer" and {producer.name for producer in self.column_producers(column)} <= selected - rerun
-        }
-        key = frozenset(selected)
-        graph = self._answer_graphs.get(key)
-        if graph is None:
-            nodes = [node for name, node in self.graph.nodes.items() if name in selected]
-            graph = self._answer_graphs[key] = self._rebind(Graph(nodes, name=f"{self.spec.name}__answer"), self.components)
-        return AnswerSlice(graph, frozenset(answer_names | reused_answers), frozenset(following))
+
+        graph = self._rebind(
+            Graph(
+                [node for name, node in self.graph.nodes.items() if name in selected],
+                name=f"{self.spec.name}__answer",
+            ),
+            self.components,
+        )
+        self._answer_graphs[key] = graph
+        return graph
 
     def routing_gate(self, node: Any, graph: Any) -> Any | None:
         """The nearest gate at or above ``node``, if its execution is routed."""
