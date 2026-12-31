@@ -18,6 +18,7 @@ from hypergraph.materialization import (
     MaterializedArtifact,
 )
 from hypergraph.runners import SyncRunner
+from tests.test_hypertable_partial_rows import StopControl
 
 CALLS: defaultdict[str, int] = defaultdict(int)
 
@@ -475,3 +476,97 @@ def test_a_branch_sync_counts_a_deleted_row_once(store: LanceDBStore) -> None:
     store.write_rows(chunks, [{**row, "chunk_id": "gone", "_write_gen": generation} for generation in (1, 2)])
 
     assert candidate.sync().deleted == 1
+
+
+def _stoppable_recipe(control: StopControl, *, separator: str = " ", model: str = "a") -> Graph:
+    @node(output_name="body")
+    def parse(text: str) -> str:
+        return text.strip()
+
+    @node(output_name="chunks")
+    def split(body: str, separator: str) -> list[Chunk]:
+        return [Chunk(chunk_id=f"c-{index}", chunk_text=part) for index, part in enumerate(body.split(separator))]
+
+    @node(output_name="normalized")
+    def normalize(chunk_text: str) -> str:
+        return chunk_text.lower()
+
+    @node(output_name="vector")
+    def embed(normalized: str, model: str) -> list[float]:
+        control.step(f"embed {model}")
+        return [float(len(model)), float(len(normalized))]
+
+    chunks = Graph([normalize, embed], name="chunk_steps").as_node(name="chunk_steps").map_over("chunks", identity="chunk_id")
+    return Graph([parse, split, chunks], name="recipe").bind(separator=separator, model=model)
+
+
+@pytest.mark.parametrize("kind", ["sync", "async"])
+def test_a_stopped_branch_sync_is_finished_by_the_next_one(store: LanceDBStore, kind: str) -> None:
+    control = StopControl(kind)
+    table = _stoppable_recipe(control).as_table(identity="doc_id", store=store, runner=control.table_runner(), on_error="store", name="documents")
+    control.call(lambda: table.insert(DOCUMENTS))
+    candidate = attach(table, "candidate", _stoppable_recipe(control, model="bb"))
+
+    receipt = control.stop("embed bb", candidate.sync)
+
+    assert not receipt.completed
+    assert not candidate.status().is_fresh
+
+    receipt = control.call(candidate.sync)
+
+    assert receipt.completed
+    assert candidate.status().is_fresh
+    vector = candidate.output("vector")
+    assert all(row[vector.column] is not None for row in store.read_rows(vector.table))
+
+
+@pytest.mark.parametrize("kind", ["sync", "async"])
+def test_a_branch_sync_stopped_before_its_fan_out_deletes_no_child_row(store: LanceDBStore, kind: str) -> None:
+    control = StopControl(kind)
+    table = _stoppable_recipe(control).as_table(identity="doc_id", store=store, runner=control.table_runner(), on_error="store", name="documents")
+    control.call(lambda: table.insert(DOCUMENTS))
+    candidate = attach(table, "segments", _stoppable_recipe(control, separator="|"))
+    control.call(candidate.sync)
+    control.call(lambda: table.update("d-1", text="one|two|three"))
+    chunks = candidate.output("text").table
+
+    def chunk_ids() -> list[tuple[str, str]]:
+        return sorted((row["_parent_id"], row["chunk_id"]) for row in store.read_rows(chunks))
+
+    before = chunk_ids()
+
+    receipt = control.stop("start", candidate.sync)
+
+    assert chunk_ids() == before
+    assert receipt.deleted == 0
+    assert not candidate.status().is_fresh
+
+    control.call(candidate.sync)
+
+    assert chunk_ids() == [("d-1", "c-0"), ("d-1", "c-1"), ("d-1", "c-2"), ("d-2", "c-0"), ("d-2", "c-1")]
+    assert candidate.status().is_fresh
+
+
+@pytest.mark.parametrize("kind", ["sync", "async"])
+@pytest.mark.parametrize(("changed", "at"), [({"model": "bb"}, "embed bb"), ({"separator": "|"}, "embed a"), ({"separator": "|"}, "start")])
+def test_under_raise_a_stopped_branch_sync_saves_nothing_of_the_row_it_cut_short(store: LanceDBStore, kind: str, changed, at) -> None:
+    control = StopControl(kind)
+    table = _stoppable_recipe(control).as_table(identity="doc_id", store=store, runner=control.table_runner(), on_error="raise", name="documents")
+    control.call(lambda: table.insert(DOCUMENTS))
+    candidate = attach(table, "candidate", _stoppable_recipe(control, **changed))
+    chunks = candidate.output("vector").table
+
+    def stored() -> list[list[str]]:
+        rows = (store.read_rows(name) for name in ("documents", chunks))
+        return [sorted(repr(sorted((key, value) for key, value in row.items() if value is not None)) for row in table_rows) for table_rows in rows]
+
+    before = stored()
+
+    receipt = control.stop(at, candidate.sync)
+
+    assert not receipt.completed
+    assert receipt.skipped == len(receipt.receipts)
+    assert stored() == before
+
+    assert control.call(candidate.sync).completed
+    assert candidate.status().is_fresh

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import threading
-from collections.abc import Iterator, Mapping
+import time
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, TypeGuard, cast
 
@@ -24,6 +26,9 @@ except ImportError:  # pragma: no cover - LanceDB local storage is POSIX in CI
     fcntl = None  # type: ignore[assignment]
 
 _REMOTE_SCHEMES = ("s3://", "gs://", "az://")
+
+_SCHEMA_COMMIT_ATTEMPTS = 8
+_TABLE_CREATION_S = 2.0
 
 _CAS_LOCKS: dict[str, threading.Lock] = {}
 _CAS_LOCKS_GUARD = threading.Lock()
@@ -185,6 +190,7 @@ class LanceDBStore(TableStore):
         self._tables: dict[str, Any] = {}
         self._schemas: dict[str, pa.Schema] = {}
         self._vector_dims: dict[str, dict[str, int]] = {}
+        self._added_vectors: dict[str, set[str]] = {}
 
     @property
     def _db(self) -> Any:
@@ -222,7 +228,7 @@ class LanceDBStore(TableStore):
         if tbl is None:
             if not self._table_exists(table_name):
                 return None
-            tbl = self._db.open_table(table_name)
+            tbl = self._open_table(table_name)
             self._tables[table_name] = tbl
         tbl.checkout_latest()
         return tbl
@@ -298,10 +304,17 @@ class LanceDBStore(TableStore):
         tbl = self._tables[table_name]
         schema = tbl.schema
 
+        added = self._added_vectors.get(table_name)
+        arrived = {name: vector for name, vector in _first_vectors(rows).items() if name in added} if added else {}
         if table_name not in self._vector_dims:
             self._detect_and_fix_vectors(table_name, self._vector_sample(table_name, rows))
             tbl = self._tables[table_name]
             schema = tbl.schema
+        elif arrived:
+            self._detect_and_fix_vectors(table_name, self._vector_sample(table_name, [{}, arrived]))
+            schema = tbl.schema
+        if added:
+            added.difference_update(arrived)
 
         record_batches: list[pa.RecordBatch] = []
         for row in rows:
@@ -506,24 +519,46 @@ class LanceDBStore(TableStore):
         tbl = self._readable(table_name)
         if tbl is None:
             raise KeyError(f"table {table_name!r} is not open; call open() before evolve_schema()")
+
         # Idempotent: skip any column the physical schema already holds. HyperTable
         # can ask to add a column that exists (it re-infers the "new" set from an
         # emptied table); appending it would build a schema with a duplicate field
         # and LanceDB rejects that on the next write.
-        existing = {f.name for f in tbl.schema}
-        new_columns = {name: arrow_type for name, arrow_type in new_columns.items() if name not in existing}
-        if not new_columns:
-            return [f.name for f in tbl.schema]
-        new_fields = [pa.field(name, arrow_type, nullable=True) for name, arrow_type in new_columns.items()]
-        tbl.add_columns(pa.schema(new_fields))
-        tbl.checkout_latest()
-        # A later schema evolution can add another vector column after this
-        # table's first write. Re-run vector specialization on the next row so
-        # the new list<float> column becomes queryable as a fixed-size vector.
-        self._vector_dims.pop(table_name, None)
+        def add_missing(latest: Any) -> None:
+            held = {field.name for field in latest.schema}
+            fields = [pa.field(name, arrow_type, nullable=True) for name, arrow_type in new_columns.items() if name not in held]
+            if fields:
+                latest.add_columns(pa.schema(fields))
+
+        if not new_columns.keys() <= {field.name for field in tbl.schema}:
+            self._commit_schema_change(tbl, add_missing)
+            # A later schema evolution can add another vector column after this
+            # table's first write. Re-run vector specialization on the next row so
+            # the new list<float> column becomes queryable as a fixed-size vector.
+            self._vector_dims.pop(table_name, None)
+        lists = {field.name for field in tbl.schema if _can_become_vector(field.type)}
+        self._added_vectors.setdefault(table_name, set()).update(lists.intersection(new_columns))
         return [f.name for f in tbl.schema]
 
     # --- Internal ---
+
+    @staticmethod
+    def _commit_schema_change(tbl: Any, change: Callable[[Any], None]) -> None:
+        """Run ``change`` on the newest version of ``tbl``, and again when another connection committed meanwhile.
+
+        ``change`` does only what that version still lacks. An error while the version stood still is no lost race."""
+        for attempt in range(1, _SCHEMA_COMMIT_ATTEMPTS + 1):
+            tbl.checkout_latest()
+            version = tbl.version
+            try:
+                change(tbl)
+                break
+            except Exception:
+                tbl.checkout_latest()
+                if tbl.version == version or attempt == _SCHEMA_COMMIT_ATTEMPTS:
+                    raise
+                time.sleep(random.uniform(0, 0.02 * 2**attempt))
+        tbl.checkout_latest()
 
     def _manifest_path(self, table_name: str) -> Path:
         return self._path / f"{table_name}__manifest.json"
@@ -538,11 +573,29 @@ class LanceDBStore(TableStore):
             return table_name in self._db
         return (self._path / f"{table_name}.lance").exists()
 
+    def _open_table(self, table_name: str) -> Any:
+        """Open a stored table. One another process is creating has a folder before it has a version, so that is waited for."""
+        versions = self._path / f"{table_name}.lance" / "_versions"
+        deadline = time.monotonic() + _TABLE_CREATION_S
+        while True:
+            committed = self._remote or any(versions.glob("*.manifest"))
+            try:
+                return self._db.open_table(table_name)
+            except Exception:
+                if committed or time.monotonic() > deadline:
+                    raise
+                time.sleep(0.02)
+
     def _ensure_table(self, spec: TableSpec) -> None:
         if self._table_exists(spec.name):
-            self._tables[spec.name] = self._db.open_table(spec.name)
+            self._tables[spec.name] = self._open_table(spec.name)
         else:
-            self._tables[spec.name] = self._db.create_table(spec.name, schema=self._build_schema(spec))
+            try:
+                self._tables[spec.name] = self._db.create_table(spec.name, schema=self._build_schema(spec))
+            except Exception:
+                if not self._table_exists(spec.name):
+                    raise
+                self._tables[spec.name] = self._open_table(spec.name)
 
     def _build_schema(self, spec: TableSpec) -> pa.Schema:
         return pa.schema([pa.field(name, arrow_type) for name, arrow_type in _physical_columns(spec)])
@@ -565,40 +618,35 @@ class LanceDBStore(TableStore):
         return sample
 
     def _detect_and_fix_vectors(self, table_name: str, row: dict[str, Any]) -> None:
-        tbl = self._tables[table_name]
-        # Advance to the latest committed version first: another connection on
-        # the same folder may already have specialized the column. Detecting on
-        # a stale schema would re-run the cast over superseded data (mirrors
-        # ``evolve_schema`` / the read path).
-        tbl.checkout_latest()
         upgrades: dict[str, int] = {}
 
-        for field_obj in tbl.schema:
-            if _can_become_vector(field_obj.type):
-                val = row.get(field_obj.name)
-                if _is_vector(val):
-                    upgrades[field_obj.name] = len(val)
+        # Specialize IN PLACE via LanceDB's native column cast. Lance stages
+        # the rewritten column as new data files and publishes them with a
+        # single atomic manifest commit (a new dataset version) — there is
+        # no drop/recreate window. A failure at ANY point before that commit
+        # leaves the previous version live, so every committed row stays
+        # readable (mirrors the drop-free additive path in ``evolve_schema``).
+        # Preservation is at the TABLE level: the directory may retain
+        # unreachable staged data files from an aborted rewrite, invisible
+        # to readers because no manifest references them.
+        def specialize(latest: Any) -> None:
+            upgrades.clear()
+            for field_obj in latest.schema:
+                if _can_become_vector(field_obj.type):
+                    val = row.get(field_obj.name)
+                    if _is_vector(val):
+                        upgrades[field_obj.name] = len(val)
+            if upgrades:
+                latest.alter_columns(*({"path": name, "data_type": pa.list_(pa.float32(), dim)} for name, dim in sorted(upgrades.items())))
 
-        if upgrades:
-            # Specialize IN PLACE via LanceDB's native column cast. Lance stages
-            # the rewritten column as new data files and publishes them with a
-            # single atomic manifest commit (a new dataset version) — there is
-            # no drop/recreate window. A failure at ANY point before that commit
-            # leaves the previous version live, so every committed row stays
-            # readable (mirrors the drop-free additive path in ``evolve_schema``).
-            # Preservation is at the TABLE level: the directory may retain
-            # unreachable staged data files from an aborted rewrite, invisible
-            # to readers because no manifest references them.
-            alterations = [{"path": name, "data_type": pa.list_(pa.float32(), dim)} for name, dim in sorted(upgrades.items())]
-            try:
-                tbl.alter_columns(*alterations)
-            except Exception as exc:
-                raise RuntimeError(
-                    f"vector-schema specialization of table {table_name!r} failed while casting "
-                    f"column(s) {sorted(upgrades)} to fixed_size_list<float32> with dims {upgrades}; "
-                    f"the table is preserved unchanged at its last committed version and every "
-                    f"committed row remains readable"
-                ) from exc
-            tbl.checkout_latest()
+        try:
+            self._commit_schema_change(self._tables[table_name], specialize)
+        except Exception as exc:
+            raise RuntimeError(
+                f"vector-schema specialization of table {table_name!r} failed while casting "
+                f"column(s) {sorted(upgrades)} to fixed_size_list<float32> with dims {upgrades}; "
+                f"the table is preserved unchanged at its last committed version and every "
+                f"committed row remains readable"
+            ) from exc
 
         self._vector_dims[table_name] = upgrades

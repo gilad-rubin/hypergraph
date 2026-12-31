@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-from typing import TypedDict
+import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, ClassVar, TypedDict
 
 import pytest
+from pydantic import BaseModel
 
-from hypergraph import Graph, node
-from hypergraph.materialization import ChangeReason, RowStatus, WriteOutcome
+from hypergraph import END, Graph, NodeContext, SqliteCheckpointer, ifelse, interrupt, node, route
+from hypergraph.materialization import ChangeReason, LanceDBStore, RowStatus, SqliteTableStore, WriteOutcome
 from hypergraph.runners import AsyncRunner, SyncRunner
 from tests.test_hypertable_on_error import MemoryStore
 
@@ -800,3 +804,1079 @@ async def test_async_a_failed_no_output_node_beside_a_nulled_column_is_an_error_
 
     assert calls == {"extract": 1, "notify": 1, "summarize": 1, "embed": 1}
     assert table.status().is_fresh
+
+
+# ---------------------------------------------------------------------------
+# A stopped run leaves a row unfinished, never complete
+# ---------------------------------------------------------------------------
+
+
+class StopControl:
+    """Calls a table from inside a run, and stops that run while one named step is running."""
+
+    def __init__(self, kind: str) -> None:
+        self.kind = kind
+        self.runner = SyncRunner() if kind == "sync" else AsyncRunner()
+        self.at: str | None = None
+        self.calls: dict[str, int] = {}
+
+    def table_runner(self) -> SyncRunner | AsyncRunner:
+        return SyncRunner() if self.kind == "sync" else AsyncRunner()
+
+    def step(self, name: str) -> None:
+        self.calls[name] = self.calls.get(name, 0) + 1
+        if name == self.at:
+            self.runner.stop("ingest")
+
+    def call(self, operation: Callable[[], Any]) -> Any:
+        """The operation's receipt, with nothing stopped."""
+        if self.kind == "sync":
+            return operation()
+
+        async def settle() -> Any:
+            return await operation()
+
+        return asyncio.run(settle())
+
+    def stop(self, at: str, operation: Callable[[], Any]) -> Any:
+        """The operation's receipt when its run is stopped at ``at``; ``"start"`` is before the table runs anything."""
+
+        @node(output_name="receipt")
+        def act() -> object:
+            self.step("start")
+            return operation()
+
+        @node(output_name="receipt")
+        async def act_async() -> object:
+            self.step("start")
+            return await operation()
+
+        self.at = at
+        try:
+            if self.kind == "sync":
+                result = self.runner.run(Graph([act]), workflow_id="ingest")
+            else:
+                result = asyncio.run(self.runner.run(Graph([act_async]), workflow_id="ingest"))
+        finally:
+            self.at = None
+        assert result.stopped, "the run must really have been stopped"
+        return result["receipt"]
+
+
+@pytest.fixture(params=["sync", "async"])
+def control(request) -> StopControl:
+    return StopControl(request.param)
+
+
+@pytest.fixture(params=["sqlite", "lancedb"])
+def durable_store(request, tmp_path) -> SqliteTableStore | LanceDBStore:
+    return SqliteTableStore(tmp_path / "t.db") if request.param == "sqlite" else LanceDBStore(str(tmp_path / "t"))
+
+
+def _judged_table(control: StopControl, store, *, on_error: str = "store", tail: tuple[Any, ...] = ()):
+    @node(output_name="answer")
+    def write_answer(question: str) -> str:
+        control.step("answer")
+        return f"Answer to {question}"
+
+    @node(output_name="verdict")
+    def judge(answer: str) -> str:
+        control.step("judge")
+        return f"pass: {answer}"
+
+    return Graph([write_answer, judge, *tail], name="case").as_table(
+        name="cases", identity="example_id", store=store, runner=control.table_runner(), on_error=on_error
+    )
+
+
+def test_a_stop_between_two_steps_keeps_the_first_and_the_next_write_fills_in_the_second(control, durable_store) -> None:
+    table = _judged_table(control, durable_store)
+
+    receipt = control.stop("answer", lambda: table.insert(example_id="e1", question="q1"))
+
+    assert receipt.status is RowStatus.PARTIAL
+    (partial,) = table.partial()
+    assert partial.row == {"example_id": "e1", "question": "q1", "answer": "Answer to q1", "verdict": None}
+    assert [(change.column, change.reason, change.node) for change in partial.changes] == [("verdict", ChangeReason.NOT_RUN, "judge")]
+    assert not table.status().is_fresh
+
+    receipt = control.call(lambda: table.insert(example_id="e1", question="q1"))
+
+    assert receipt.status is RowStatus.COMPLETE
+    assert table.get("e1")["verdict"] == "pass: Answer to q1"
+    assert table.status().is_fresh
+    assert control.calls == {"start": 1, "answer": 1, "judge": 1}, "the finished step is not paid for twice"
+
+
+def test_a_stop_before_the_first_step_never_reads_as_complete(control, durable_store) -> None:
+    table = _judged_table(control, durable_store)
+
+    receipt = control.stop("start", lambda: table.insert(example_id="e1", question="q1"))
+
+    assert receipt.status is not RowStatus.COMPLETE
+    assert table.status().fresh == 0
+
+    control.call(lambda: table.sync([{"example_id": "e1", "question": "q1"}]))
+
+    assert table.get("e1")["verdict"] == "pass: Answer to q1"
+    assert table.status().is_fresh
+    assert table.errors() == () and table.partial() == ()
+
+
+def test_a_stop_after_the_last_step_leaves_a_complete_row(control, durable_store) -> None:
+    table = _judged_table(control, durable_store)
+
+    receipt = control.stop("judge", lambda: table.insert(example_id="e1", question="q1"))
+
+    assert receipt.status is RowStatus.COMPLETE
+    assert table.get("e1")["verdict"] == "pass: Answer to q1"
+    assert table.partial() == ()
+
+
+@pytest.mark.parametrize("on_error", ["store", "raise"])
+def test_every_row_of_a_stopped_map_is_filled_in_by_the_next_run(durable_store, on_error) -> None:
+    async def scenario() -> None:
+        started = 0
+        all_started, release = asyncio.Event(), asyncio.Event()
+
+        @node(output_name="answer")
+        async def write_answer(question: str) -> str:
+            nonlocal started
+            started += 1
+            if started == 6:
+                all_started.set()
+            await release.wait()
+            return f"Answer to {question}"
+
+        @node(output_name="verdict")
+        async def judge(answer: str) -> str:
+            return "pass"
+
+        table = Graph([write_answer, judge], name="case").as_table(
+            name="cases", identity="example_id", store=durable_store, runner=AsyncRunner(), on_error=on_error
+        )
+        save = Graph([table.as_node(name="save")], name="run")
+        rows = {"example_id": [f"e{i}" for i in range(6)], "question": [f"q{i}" for i in range(6)]}
+
+        def start():
+            return AsyncRunner().start_map(save, rows, map_over=["example_id", "question"], max_concurrency=10)
+
+        handle = start()
+        await all_started.wait()
+        handle.stop()
+        release.set()
+        stopped = await handle.result(raise_on_failure=False)
+
+        assert stopped.stopped and not stopped.any_failed
+        saved = 6 if on_error == "store" else 0
+        assert (table.count(), len(table.partial())) == (saved, saved)
+        assert sorted(row["answer"] for row in table.rows()) == [f"Answer to q{i}" for i in range(saved)]
+
+        await start().result()
+
+        assert [row["verdict"] for row in table.rows()] == ["pass"] * 6
+        assert table.status().is_fresh
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("on_error", ["store", "raise"])
+def test_a_workflow_resumed_after_a_stop_finishes_the_row(durable_store, tmp_path, on_error) -> None:
+    """The step that saved an unfinished row is not a completed step, so a resume runs it again."""
+
+    async def scenario() -> None:
+        checkpointer = SqliteCheckpointer(str(tmp_path / "home.db"))
+        runner = AsyncRunner(checkpointer=checkpointer)
+        stopping = True
+
+        @node(output_name="answer")
+        def write_answer(question: str) -> str:
+            if stopping:
+                runner.stop("ingest")
+            return f"Answer to {question}"
+
+        @node(output_name="verdict")
+        def judge(answer: str) -> str:
+            return "pass"
+
+        table = Graph([write_answer, judge], name="case").as_table(
+            name="cases", identity="example_id", store=durable_store, runner=AsyncRunner(), on_error=on_error
+        )
+        save = Graph([table.as_node(name="save")], name="run")
+        try:
+            stopped = await runner.run(save, {"example_id": "e1", "question": "q1"}, workflow_id="ingest")
+            assert stopped.stopped
+            stopping = False
+
+            resumed = await runner.run(save, {"example_id": "e1", "question": "q1"}, workflow_id="ingest")
+
+            assert resumed["receipt"].status is RowStatus.COMPLETE
+            assert table.get("e1")["verdict"] == "pass"
+        finally:
+            await checkpointer.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("at", ["start", "answer"])
+def test_an_update_that_was_stopped_is_finished_by_the_next_write(control, durable_store, at) -> None:
+    table = _judged_table(control, durable_store)
+    control.call(lambda: table.insert(example_id="e1", question="q1"))
+
+    receipt = control.stop(at, lambda: table.update("e1", question="q2"))
+
+    assert receipt.status is RowStatus.PARTIAL
+    assert table.get("e1")["question"] == "q2"
+    assert table.get("e1")["verdict"] == "pass: Answer to q1", "a stop does not cost the row a value it held"
+    assert not table.status().is_fresh
+
+    control.call(lambda: table.insert(example_id="e1", question="q2"))
+
+    assert table.get("e1") == {"example_id": "e1", "question": "q2", "answer": "Answer to q2", "verdict": "pass: Answer to q2"}
+    assert table.status().is_fresh
+
+
+def test_a_stopped_rederive_leaves_the_rows_it_never_reached_as_they_were(control, durable_store) -> None:
+    table = _judged_table(control, durable_store)
+    control.call(lambda: table.insert([{"example_id": f"e{i}", "question": f"q{i}"} for i in range(3)]))
+    before = {row["example_id"]: row for row in table.rows()}
+    generations = {row["example_id"]: row["_write_gen"] for row in durable_store.read_rows("cases")}
+
+    receipt = control.stop("start", lambda: table.rederive("answer"))
+
+    assert {row["example_id"]: row for row in table.rows()} == before
+    assert {row["example_id"]: row["_write_gen"] for row in durable_store.read_rows("cases")} == generations
+    assert table.status().is_fresh
+    assert receipt.skipped == 3 and receipt.updated == 0
+
+    receipt = control.stop("start", lambda: table.rederive_row("e1"))
+
+    assert receipt.outcome is WriteOutcome.SKIPPED
+    assert {row["example_id"]: row for row in table.rows()} == before
+
+
+def test_a_forced_rederive_row_stopped_halfway_keeps_every_value_and_is_not_complete(control, durable_store) -> None:
+    table = _judged_table(control, durable_store)
+    control.call(lambda: table.insert(example_id="e1", question="q1"))
+
+    receipt = control.stop("answer", lambda: table.rederive_row("e1", question="q2"))
+
+    assert receipt.status is RowStatus.PARTIAL
+    assert table.get("e1") == {"example_id": "e1", "question": "q2", "answer": "Answer to q2", "verdict": "pass: Answer to q1"}
+
+    control.call(lambda: table.insert(example_id="e1", question="q2"))
+
+    assert table.get("e1")["verdict"] == "pass: Answer to q2"
+    assert table.status().is_fresh
+
+
+def test_a_step_without_a_column_left_out_by_a_stop_runs_on_the_next_write(control, durable_store) -> None:
+    """No change entry can name it and no column-scoped heal runs it, so the row is derived again whole (R25)."""
+
+    @node
+    def announce(verdict: str) -> None:
+        control.step("announce")
+
+    table = _judged_table(control, durable_store, tail=(announce,))
+
+    receipt = control.stop("judge", lambda: table.insert(example_id="e1", question="q1"))
+    assert receipt.status is RowStatus.ERROR
+    assert "announce" not in control.calls
+
+    control.call(lambda: table.insert(example_id="e1", question="q1"))
+
+    assert control.calls["announce"] == 1
+    assert table.status().is_fresh
+
+
+class Page(TypedDict):
+    page_id: str
+    page_text: str
+
+
+def _paged_table(control: StopControl, store, *, on_error: str = "store"):
+    @node(output_name="title")
+    def name_document(text: str) -> str:
+        control.step("title")
+        return text.split()[0]
+
+    @node(output_name="pages")
+    def split(text: str, title: str) -> list[Page]:
+        control.step("split")
+        return [Page(page_id=f"p{i}", page_text=word) for i, word in enumerate(text.split())]
+
+    @node(output_name="clean")
+    def clean(page_text: str) -> str:
+        control.step(f"clean {page_text}")
+        return page_text.upper()
+
+    @node(output_name="tag")
+    def tag(clean: str) -> str:
+        control.step(f"tag {clean}")
+        return f"#{clean}"
+
+    pages = Graph([clean, tag], name="page_steps").as_node(name="page_steps").map_over("pages", identity="page_id")
+    return Graph([name_document, split, pages], name="document").as_table(
+        identity="doc_id", store=store, runner=control.table_runner(), on_error=on_error, page_max_concurrency=1
+    )
+
+
+def test_a_stop_inside_the_fan_out_leaves_no_child_or_parent_complete_with_a_hole(control, durable_store) -> None:
+    table = _paged_table(control, durable_store)
+
+    receipt = control.stop("clean two", lambda: table.insert(doc_id="d1", text="one two three"))
+
+    assert receipt.status is RowStatus.PARTIAL
+    (partial,) = table.partial()
+    assert partial.row["title"] == "one"
+    assert [(change.column, change.reason, change.node) for change in partial.changes] == [("pages", ChangeReason.NOT_RUN, "split")]
+    pages = table.child("page")
+    assert [row["tag"] for row in pages.rows() if row["tag"] is not None] == ["#ONE"]
+    assert sorted(error.id for error in pages.errors()) == ["p1", "p2"]
+
+    receipt = control.call(lambda: table.insert(doc_id="d1", text="one two three"))
+
+    assert receipt.status is RowStatus.COMPLETE
+    assert sorted(row["tag"] for row in pages.rows()) == ["#ONE", "#THREE", "#TWO"]
+    assert table.status().is_fresh
+    assert (control.calls["title"], control.calls["split"], control.calls["clean one"]) == (1, 1, 1), "finished work is not paid for twice"
+
+
+@pytest.mark.parametrize("on_error", ["store", "raise"])
+def test_a_stop_among_concurrent_child_rows_leaves_none_complete_with_a_hole(durable_store, on_error) -> None:
+    """Sixteen child runs are in flight when the stop comes, and the rest have not started."""
+
+    async def scenario() -> None:
+        runner = AsyncRunner()
+        started = 0
+
+        @node(output_name="clean")
+        async def clean(page_text: str) -> str:
+            nonlocal started
+            started += 1
+            await asyncio.sleep(0)
+            if started >= 20:
+                runner.stop("ingest")
+            return page_text.upper()
+
+        @node(output_name="tag")
+        async def tag(clean: str) -> str:
+            return f"#{clean}"
+
+        @node(output_name="pages")
+        def split(text: str) -> list[Page]:
+            return [Page(page_id=f"p{i}", page_text=word) for i, word in enumerate(text.split())]
+
+        steps = Graph([clean, tag], name="page_steps").as_node(name="page_steps").map_over("pages", identity="page_id")
+        table = Graph([split, steps], name="document").as_table(identity="doc_id", store=durable_store, runner=AsyncRunner(), on_error=on_error)
+        text = " ".join(f"w{i}" for i in range(40))
+        save = Graph([table.as_node(name="save")])
+        pages = table.child("page")
+
+        stopped = await runner.run(save, {"doc_id": "d1", "text": text}, workflow_id="ingest")
+
+        assert stopped["receipt"].status is RowStatus.PARTIAL
+        assert (table.count(), pages.count()) == ((1, 40) if on_error == "store" else (0, 0))
+        unfinished = {error.id for error in pages.errors()}
+        assert bool(unfinished) is (on_error == "store")
+        assert unfinished == {row["page_id"] for row in pages.rows() if row["tag"] is None}
+
+        receipt = await table.insert(doc_id="d1", text=text)
+
+        assert receipt.status is RowStatus.COMPLETE
+        assert sorted(row["tag"] for row in pages.rows()) == sorted(f"#W{i}" for i in range(40))
+        assert durable_store.count("page") == 40, "no superseded child row is left behind"
+
+    asyncio.run(scenario())
+
+
+def test_a_stop_before_the_fan_out_does_not_delete_the_stored_child_rows(control, durable_store) -> None:
+    table = _paged_table(control, durable_store)
+    control.call(lambda: table.insert(doc_id="d1", text="one two three"))
+    pages = table.child("page")
+
+    receipt = control.stop("title", lambda: table.update("d1", text="four five"))
+
+    assert receipt.status is RowStatus.PARTIAL
+    assert sorted(row["tag"] for row in pages.rows()) == ["#ONE", "#THREE", "#TWO"]
+
+    control.call(lambda: table.insert(doc_id="d1", text="four five"))
+
+    assert sorted(row["tag"] for row in pages.rows()) == ["#FIVE", "#FOUR"]
+    assert table.status().is_fresh
+
+
+def test_a_repair_of_a_child_row_that_was_stopped_does_not_claim_the_parent_is_healed(control, durable_store) -> None:
+    table = _paged_table(control, durable_store)
+    control.stop("clean two", lambda: table.insert(doc_id="d1", text="one two three"))
+    control.call(lambda: table.insert(doc_id="d1", text="one two three"))
+    durable_store.delete_rows("page", [("page_id", "eq", "p2")])
+
+    receipt = control.stop("clean three", lambda: table.sync([{"doc_id": "d1", "text": "one two three"}]))
+
+    assert (receipt.healed, receipt.skipped, receipt.completed) == (0, 0, False)
+    assert not table.status().is_fresh
+
+    control.call(lambda: table.sync([{"doc_id": "d1", "text": "one two three"}]))
+
+    assert sorted(row["tag"] for row in table.child("page").rows()) == ["#ONE", "#THREE", "#TWO"]
+    assert table.status().is_fresh
+
+
+def test_a_stop_inside_a_routed_slice_is_finished_by_the_next_write(control, durable_store) -> None:
+    @node(output_name="size")
+    def measure(text: str) -> int:
+        control.step("measure")
+        return len(text)
+
+    @ifelse(when_true="shorten", when_false="keep")
+    def is_long(size: int) -> bool:
+        control.step("gate")
+        return size > 5
+
+    @node(output_name="body")
+    def shorten(text: str) -> str:
+        control.step("body")
+        return text[:5]
+
+    @node(output_name="body")
+    def keep(text: str) -> str:
+        control.step("body")
+        return text
+
+    @node(output_name="label")
+    def label(body: str) -> str:
+        control.step("label")
+        return f"<{body}>"
+
+    table = Graph([measure, is_long, shorten, keep, label]).as_table(
+        identity="doc_id", store=durable_store, runner=control.table_runner(), on_error="store"
+    )
+    control.call(lambda: table.insert(doc_id="d1", text="tiny"))
+
+    receipt = control.stop("body", lambda: table.update("d1", text="long enough"))
+
+    assert receipt.status is RowStatus.PARTIAL
+    assert table.get("d1")["body"] == "long "
+
+    control.call(lambda: table.insert(doc_id="d1", text="long enough"))
+
+    assert table.get("d1")["label"] == "<long >"
+    assert table.status().is_fresh
+
+
+def test_a_step_that_can_see_the_stop_is_run_again_not_stored_cut_short(control, durable_store) -> None:
+    @node(output_name="answer")
+    def stream_answer(question: str, ctx: NodeContext) -> str:
+        control.step("answer")
+        return "Ans" if ctx.stop_requested else f"Answer to {question}"
+
+    @node(output_name="verdict")
+    def judge(answer: str) -> str:
+        return f"pass: {answer}"
+
+    table = Graph([stream_answer, judge]).as_table(identity="example_id", store=durable_store, runner=control.table_runner(), on_error="store")
+
+    receipt = control.stop("answer", lambda: table.insert(example_id="e1", question="q1"))
+    assert receipt.status is not RowStatus.COMPLETE
+
+    control.call(lambda: table.insert(example_id="e1", question="q1"))
+
+    assert table.get("e1")["answer"] == "Answer to q1"
+    assert table.get("e1")["verdict"] == "pass: Answer to q1"
+
+
+def test_a_loop_cut_by_a_stop_does_not_store_its_unfinished_draft(control, durable_store) -> None:
+    @node(output_name="draft")
+    def write(question: str, feedback: str = "") -> str:
+        control.step("write")
+        return question + feedback
+
+    @node(output_name="feedback")
+    def critique(draft: str) -> str:
+        control.step("critique")
+        return "!" * (draft.count("!") + 1)
+
+    @route(targets=["write", END])
+    def again(feedback: str = "") -> str:
+        return END if len(feedback) >= 3 else "write"
+
+    table = Graph([write, critique, again], entrypoint="write").as_table(
+        identity="example_id", store=durable_store, runner=control.table_runner(), on_error="store"
+    )
+    control.call(lambda: table.insert(example_id="whole", question="q"))
+    finished = table.get("whole")["draft"]
+
+    receipt = control.stop("critique", lambda: table.insert(example_id="e1", question="q"))
+    assert receipt.status is not RowStatus.COMPLETE
+
+    control.call(lambda: table.insert(example_id="e1", question="q"))
+
+    assert table.get("e1")["draft"] == finished
+    assert table.status().is_fresh
+
+
+@pytest.mark.parametrize("resumed_with", ["q0", "q1"])
+@pytest.mark.parametrize(
+    "write_again",
+    [lambda table: table.rederive_row("e1", question="q1"), lambda table: table.update("e1", question="q1")],
+    ids=["rederive_row", "update"],
+)
+def test_a_step_after_a_loop_never_stays_beside_the_draft_of_another_run(control, durable_store, write_again, resumed_with) -> None:
+    @node(output_name="draft")
+    def write(question: str, feedback: str = "") -> str:
+        return question + feedback
+
+    @node(output_name="feedback")
+    def critique(draft: str) -> str:
+        return "!" * (draft.count("!") + 1)
+
+    @route(targets=["write", "final"])
+    def again(feedback: str = "") -> str:
+        return "final" if len(feedback) >= 3 else "write"
+
+    @node(output_name="summary")
+    def final(draft: str) -> str:
+        control.step("final")
+        return f"sum({draft})"
+
+    table = Graph([write, critique, again, final], entrypoint="write").as_table(
+        identity="example_id", store=durable_store, runner=control.table_runner(), on_error="store"
+    )
+    control.call(lambda: table.insert(example_id="e1", question="q0"))
+    assert (table.get("e1")["draft"], table.get("e1")["summary"]) == ("q0!!", "sum(q0!!)")
+
+    receipt = control.stop("final", lambda: write_again(table))
+    assert receipt.status is RowStatus.PARTIAL
+
+    receipt = control.call(lambda: table.insert(example_id="e1", question=resumed_with))
+
+    assert receipt.status is RowStatus.COMPLETE
+    assert (table.get("e1")["draft"], table.get("e1")["summary"]) == (f"{resumed_with}!!", f"sum({resumed_with}!!)")
+    assert table.status().is_fresh
+
+
+def test_a_branch_not_taken_does_not_pass_its_old_value_off_as_fresh_after_a_failure(durable_store) -> None:
+    failing: set[str] = set()
+
+    @ifelse(when_true="shorten", when_false="keep")
+    def is_long(text: str) -> bool:
+        return len(text) > 5
+
+    @node(output_name="short")
+    def shorten(text: str) -> str:
+        return text[:5]
+
+    @node(output_name="full")
+    def keep(text: str) -> str:
+        return text
+
+    @node(output_name="size")
+    def measure(text: str) -> int:
+        if failing:
+            raise RuntimeError("no ruler")
+        return len(text)
+
+    table = Graph([is_long, shorten, keep, measure]).as_table(identity="doc_id", store=durable_store, on_error="store")
+    table.insert(doc_id="d1", text="long enough")
+    failing.add("measure")
+    assert table.update("d1", text="tiny").status is RowStatus.PARTIAL
+    failing.clear()
+
+    assert table.insert(doc_id="d1", text="tiny").status is RowStatus.COMPLETE
+
+    assert table.get("d1") == {"doc_id": "d1", "text": "tiny", "short": None, "full": "tiny", "size": 4}
+
+
+class Loud(BaseModel):
+    text: str
+
+
+def test_a_mounted_graph_cut_by_a_stop_does_not_store_its_short_list(control, durable_store) -> None:
+    @node(output_name="words")
+    def split(text: str) -> list[str]:
+        return text.split()
+
+    @node(output_name="loud")
+    def shout(words: str) -> Loud:
+        control.step(f"shout {words}")
+        return Loud(text=words.upper())
+
+    each = Graph([shout], name="each").as_node(name="each").map_over("words")
+    stage = Graph([split, each], name="stage").select("loud").as_node(name="stage")
+
+    @node(output_name="total")
+    def total(loud: list[Loud]) -> int:
+        return len(loud)
+
+    table = Graph([stage, total]).as_table(identity="doc_id", store=durable_store, runner=control.table_runner(), on_error="store")
+
+    receipt = control.stop("shout one", lambda: table.insert(doc_id="d1", text="one two three"))
+    assert receipt.status is not RowStatus.COMPLETE
+
+    control.call(lambda: table.insert(doc_id="d1", text="one two three"))
+
+    assert table.get("d1")["total"] == 3
+    assert table.status().is_fresh
+
+
+@dataclass(frozen=True)
+class ReviewQuestion:
+    answer_type: ClassVar[object] = str
+    prompt: str
+    options: tuple[str, ...] | None = None
+    evidence: tuple[object, ...] = ()
+
+
+@pytest.mark.parametrize("at", ["start", "stamp"])
+def test_an_answer_given_to_a_stopped_run_is_kept_and_not_asked_for_again(durable_store, at) -> None:
+    control = StopControl("async")
+
+    @interrupt(answer_name="decision")
+    def review(text: str) -> ReviewQuestion:
+        control.step("ask")
+        return ReviewQuestion(prompt=f"File {text}?")
+
+    @node(output_name="stamped")
+    def stamp(decision: str) -> str:
+        control.step("stamp")
+        return f"{decision}!"
+
+    @node(output_name="filed")
+    def file(stamped: str) -> str:
+        return f"filed {stamped}"
+
+    table = Graph([review, stamp, file]).as_table(identity="doc_id", store=durable_store, runner=AsyncRunner(), on_error="store")
+    assert control.call(lambda: table.insert(doc_id="d1", text="draft")).paused
+
+    receipt = control.stop(at, lambda: table.update("d1", decision="yes"))
+    assert receipt.status is RowStatus.PARTIAL
+
+    receipt = control.call(lambda: table.insert(doc_id="d1", text="draft"))
+
+    assert receipt.status is RowStatus.COMPLETE
+    assert table.get("d1") == {"doc_id": "d1", "text": "draft", "decision": "yes", "stamped": "yes!", "filed": "filed yes!"}
+    assert control.calls["ask"] == 1
+
+
+def test_a_question_asked_again_does_not_leave_the_steps_after_it_looking_fresh(durable_store) -> None:
+    control = StopControl("async")
+
+    @interrupt(answer_name="decision")
+    def review(text: str) -> ReviewQuestion:
+        return ReviewQuestion(prompt=f"File {text}?")
+
+    @interrupt(answer_name="confirmation")
+    def confirm(decision: str) -> ReviewQuestion:
+        return ReviewQuestion(prompt=f"Sure about {decision}?")
+
+    @node(output_name="filed")
+    def file(decision: str, confirmation: str) -> str:
+        return f"{decision}, {confirmation}"
+
+    @node(output_name="label")
+    def tag(note: str) -> str:
+        return note.upper()
+
+    table = Graph([review, confirm, file, tag]).as_table(identity="doc_id", store=durable_store, runner=AsyncRunner(), on_error="store")
+    control.call(lambda: table.insert(doc_id="d1", text="draft", note="a"))
+    control.call(lambda: table.update("d1", decision="yes"))
+    assert control.call(lambda: table.update("d1", confirmation="sure")).status is RowStatus.COMPLETE
+
+    assert control.call(lambda: table.update("d1", decision="no")).paused
+    assert (table.get("d1")["confirmation"], table.get("d1")["filed"]) == (None, None)
+    assert control.call(lambda: table.update("d1", note="b")).paused, "the answer about yes does not answer for no"
+    assert control.call(lambda: table.update("d1", confirmation="certain")).status is RowStatus.COMPLETE
+
+    assert table.get("d1")["filed"] == "no, certain"
+
+
+def test_a_changed_answer_that_takes_another_branch_leaves_no_value_of_the_first(durable_store) -> None:
+    control = StopControl("async")
+
+    @interrupt(answer_name="decision")
+    def review(text: str) -> ReviewQuestion:
+        return ReviewQuestion(prompt=f"File {text}?")
+
+    @ifelse(when_true="approve", when_false="reject")
+    def is_yes(decision: str) -> bool:
+        return decision == "yes"
+
+    @node(output_name="approval")
+    def approve(decision: str) -> str:
+        return "approved"
+
+    @node(output_name="refusal")
+    def reject(decision: str) -> str:
+        return "refused"
+
+    table = Graph([review, is_yes, approve, reject]).as_table(identity="doc_id", store=durable_store, runner=AsyncRunner(), on_error="store")
+    control.call(lambda: table.insert(doc_id="d1", text="draft"))
+    control.call(lambda: table.update("d1", decision="yes"))
+    assert (table.get("d1")["approval"], table.get("d1")["refusal"]) == ("approved", None)
+
+    control.call(lambda: table.update("d1", decision="no"))
+
+    assert (table.get("d1")["approval"], table.get("d1")["refusal"]) == (None, "refused")
+
+
+# ---------------------------------------------------------------------------
+# An answer never passes a value the row kept off as current
+# ---------------------------------------------------------------------------
+
+
+def _reviewed_table(control: StopControl, store, *steps):
+    """A question about ``text``, beside two steps that never read its answer."""
+
+    @interrupt(answer_name="decision")
+    def review(text: str) -> ReviewQuestion:
+        control.step("review")
+        return ReviewQuestion(prompt=f"File {text}?")
+
+    @node(output_name="label")
+    def tag(note: str) -> str:
+        control.step("tag")
+        return note.upper()
+
+    @node(output_name="loud")
+    def shout(label: str) -> str:
+        control.step("shout")
+        return f"{label}!"
+
+    return Graph([review, tag, shout, *steps], name="doc").as_table(identity="doc_id", store=store, runner=AsyncRunner(), on_error="store")
+
+
+@interrupt(answer_name="confirmation")
+def confirm(decision: str) -> ReviewQuestion:
+    return ReviewQuestion(prompt=f"Sure about {decision}?")
+
+
+@node(output_name="filed")
+def file_confirmed(decision: str, confirmation: str) -> str:
+    return f"{decision}, {confirmation}"
+
+
+def test_an_answer_does_not_carry_an_approval_of_the_old_text_over_to_the_new(durable_store) -> None:
+    control = StopControl("async")
+    table = _reviewed_table(control, durable_store, confirm, file_confirmed)
+    control.call(lambda: table.insert(doc_id="d1", text="old", note="a", decision="yes", confirmation="ok"))
+    assert table.get("d1")["filed"] == "yes, ok"
+    assert control.stop("start", lambda: table.update("d1", text="new")).status is RowStatus.PARTIAL
+    assert table.get("d1")["decision"] == "yes"
+
+    receipt = control.call(lambda: table.update("d1", confirmation="ok"))
+
+    assert receipt.paused
+    assert receipt.pause.value.prompt == "File new?"
+    assert (table.get("d1")["decision"], table.get("d1")["filed"]) == (None, None)
+
+    assert control.call(lambda: table.update("d1", decision="no")).pause.value.prompt == "Sure about no?"
+    assert control.call(lambda: table.update("d1", confirmation="sure")).completed
+    assert table.get("d1")["filed"] == "no, sure"
+
+
+def test_an_answer_finishes_the_steps_a_stop_left_behind(durable_store) -> None:
+    control = StopControl("async")
+    table = _reviewed_table(control, durable_store)
+    control.call(lambda: table.insert(doc_id="d1", text="draft", note="a", decision="yes"))
+    assert control.stop("tag", lambda: table.update("d1", note="b")).status is RowStatus.PARTIAL
+    assert (table.get("d1")["label"], table.get("d1")["loud"]) == ("B", "A!")
+    control.calls.clear()
+
+    assert control.call(lambda: table.update("d1", decision="no")).completed
+
+    assert table.get("d1") == {"doc_id": "d1", "text": "draft", "note": "b", "decision": "no", "label": "B", "loud": "B!"}
+    assert control.calls == {"shout": 1}, "the finished step is not paid for twice"
+
+
+def test_an_answer_to_an_error_row_derives_all_of_it(durable_store) -> None:
+    control = StopControl("async")
+
+    @node(output_name="filed")
+    def file(decision: str) -> str:
+        if decision == "burn":
+            raise RuntimeError("no fire")
+        return f"filed {decision}"
+
+    table = _reviewed_table(control, durable_store, file)
+    control.call(lambda: table.insert(doc_id="d1", text="draft", note="a", decision="yes"))
+    assert control.call(lambda: table.update("d1", decision="burn")).status is RowStatus.ERROR
+    assert table.get("d1")["loud"] is None
+
+    assert control.call(lambda: table.update("d1", decision="no")).completed
+
+    row = table.get("d1")
+    assert (row["decision"], row["filed"], row["label"], row["loud"]) == ("no", "filed no", "A", "A!")
+
+
+@pytest.mark.parametrize("answered", ["waiting", "complete"])
+@pytest.mark.parametrize("then", ["settles", "asks again"])
+def test_an_answer_leaves_a_kept_value_the_stamp_it_was_derived_under(durable_store, answered, then) -> None:
+    control = StopControl("async")
+
+    @node(output_name="label")
+    def tag(note: str, version: str) -> str:
+        return f"{note.upper()}{version}"
+
+    @interrupt(answer_name="decision")
+    def review(label: str) -> ReviewQuestion:
+        return ReviewQuestion(prompt=f"File {label}?")
+
+    @node(output_name="numbered")
+    def number(page: int) -> str:
+        return f"page {page}"
+
+    def table_of(version: str):
+        steps = [tag, review, number] if then == "settles" else [tag, review, number, confirm, file_confirmed]
+        graph = Graph(steps, name="doc").bind(version=version)
+        return graph.as_table(identity="doc_id", store=durable_store, runner=AsyncRunner(), on_error="store")
+
+    answers = {"decision": "yes"} if then == "settles" else {"decision": "yes", "confirmation": "ok"}
+    old = table_of("")
+    control.call(lambda: old.insert(doc_id="d1", note="a", page=1, **(answers if answered == "complete" else {})))
+    (before,) = durable_store.read_rows(old.table_name)
+    assert (before["_status"], before["label"]) == (answered, "A")
+
+    table = table_of(" v2")
+    receipt = control.call(lambda: table.update("d1", decision="no"))
+
+    assert receipt.status is (RowStatus.COMPLETE if then == "settles" else RowStatus.WAITING)
+    (after,) = durable_store.read_rows(table.table_name)
+    assert (after["label"], after["_provenance_label"]) == ("A", before["_provenance_label"])
+
+    control.call(lambda: table.update("d1", page=2))
+    assert table.get("d1")["label"] == "A v2", "the next write still sees that the value is of the old recipe"
+
+
+def test_an_answer_below_a_gate_publishes_the_draft_that_was_approved(durable_store) -> None:
+    control = StopControl("async")
+
+    @ifelse(when_true="draft", when_false=END)
+    def triage(text: str) -> bool:
+        return bool(text)
+
+    @node(output_name="d")
+    def draft(text: str) -> str:
+        control.step("draft")
+        return f"draft v{control.calls['draft']}"
+
+    @interrupt(answer_name="approval")
+    def approve(d: str) -> ReviewQuestion:
+        return ReviewQuestion(prompt=f"Publish {d}?")
+
+    @node(output_name="published")
+    def publish(d: str, approval: str) -> str:
+        return f"{d}: {approval}"
+
+    @node(output_name="grade")
+    def score(d: str) -> str:
+        return f"graded {d}"
+
+    table = Graph([triage, draft, approve, publish, score]).as_table(identity="doc_id", store=durable_store, runner=AsyncRunner(), on_error="store")
+    assert control.call(lambda: table.insert(doc_id="d1", text="news")).pause.value.prompt == "Publish draft v1?"
+
+    assert control.call(lambda: table.update("d1", approval="yes")).completed
+
+    assert (table.get("d1")["d"], table.get("d1")["published"]) == ("draft v1", "draft v1: yes")
+    assert control.calls["draft"] == 1
+
+
+@pytest.mark.parametrize(
+    "write",
+    [lambda table: table.update("d1", approval="yes"), lambda table: table.insert(doc_id="d1", text="news", note="a")],
+    ids=["answer", "insert"],
+)
+def test_an_approval_of_one_draft_never_counts_for_the_next(durable_store, write) -> None:
+    control = StopControl("async")
+    broken = True
+
+    @ifelse(when_true="draft", when_false=END)
+    def triage(text: str) -> bool:
+        return bool(text)
+
+    @node(output_name="d")
+    def draft(text: str) -> str:
+        control.step("draft")
+        return f"draft v{control.calls['draft']}"
+
+    @node(output_name="clean")
+    def polish(d: str) -> str:
+        return d.title()
+
+    @interrupt(answer_name="approval")
+    def approve(clean: str) -> ReviewQuestion:
+        return ReviewQuestion(prompt=f"Publish {clean}?")
+
+    @node(output_name="grade")
+    def score(d: str) -> str:
+        if broken:
+            raise RuntimeError("no grader")
+        return f"graded {d}"
+
+    @node(output_name="label")
+    def tag(note: str) -> str:
+        return note.upper()
+
+    graph = Graph([triage, draft, polish, approve, score, tag])
+    table = graph.as_table(identity="doc_id", store=durable_store, runner=AsyncRunner(), on_error="store")
+    assert control.call(lambda: table.insert(doc_id="d1", text="news", note="a", approval="yes")).status is RowStatus.PARTIAL
+    broken = False
+
+    assert control.call(lambda: write(table)).pause.value.prompt == "Publish Draft V2?"
+    assert table.get("d1")["approval"] is None
+
+    assert control.call(lambda: table.update("d1", note="b")).paused, "a write that answers nothing approves nothing"
+
+
+# ---------------------------------------------------------------------------
+# Under on_error="raise" a stop saves nothing of the row it cut short
+# ---------------------------------------------------------------------------
+
+
+def _stored(store, *tables: str) -> list[list[dict[str, Any]]]:
+    """Every physical row of each table, older generations too."""
+    return [sorted(store.read_rows(table), key=repr) for table in tables]
+
+
+@pytest.mark.parametrize("at", ["start", "answer"])
+def test_under_raise_a_stopped_new_row_is_not_saved(control, durable_store, at) -> None:
+    table = _judged_table(control, durable_store, on_error="raise")
+
+    receipt = control.stop(at, lambda: table.insert(example_id="e1", question="q1"))
+
+    assert (receipt.outcome, receipt.completed, receipt.failed) == (WriteOutcome.SKIPPED, False, False)
+    assert "RunStopped" in receipt.error
+    assert table.count() == 0
+    assert _stored(durable_store, "cases") == [[]]
+
+    receipt = control.call(lambda: table.insert(example_id="e1", question="q1"))
+
+    assert receipt.completed
+    assert table.get("e1")["verdict"] == "pass: Answer to q1"
+
+
+@pytest.mark.parametrize("at", ["start", "answer"])
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda table: table.insert(example_id="e1", question="q2"),
+        lambda table: table.sync([{"example_id": "e1", "question": "q2"}]),
+        lambda table: table.update("e1", question="q2"),
+        lambda table: table.rederive_row("e1", question="q2"),
+    ],
+    ids=["insert", "sync", "update", "rederive_row"],
+)
+def test_under_raise_a_stopped_write_leaves_the_stored_row_untouched(control, durable_store, write, at) -> None:
+    table = _judged_table(control, durable_store, on_error="raise")
+    control.call(lambda: table.insert(example_id="e1", question="q1"))
+    before = _stored(durable_store, "cases")
+
+    receipt = control.stop(at, lambda: write(table))
+
+    (row_receipt,) = getattr(receipt, "receipts", (receipt,))
+    assert row_receipt.outcome is WriteOutcome.SKIPPED
+    assert _stored(durable_store, "cases") == before
+
+    receipt = control.call(lambda: write(table))
+
+    assert receipt.completed
+    row = table.get("e1")
+    assert row["verdict"] == f"pass: Answer to {row['question']}"
+    assert table.status().is_fresh
+
+
+@pytest.mark.parametrize("at", ["start", "answer"])
+def test_under_raise_a_stopped_rederive_leaves_the_stored_row_untouched(control, durable_store, at) -> None:
+    @node(output_name="answer")
+    def write_answer(question: str) -> str:
+        control.step("answer")
+        return f"{question} v{control.calls['answer']}"
+
+    @node(output_name="verdict")
+    def judge(answer: str) -> str:
+        return f"pass: {answer}"
+
+    table = Graph([write_answer, judge]).as_table(
+        name="cases", identity="example_id", store=durable_store, runner=control.table_runner(), on_error="raise"
+    )
+    control.call(lambda: table.insert(example_id="e1", question="q1"))
+    before = _stored(durable_store, "cases")
+
+    receipt = control.stop(at, lambda: table.rederive("answer"))
+
+    assert (receipt.skipped, receipt.updated) == (1, 0)
+    assert _stored(durable_store, "cases") == before
+
+    assert control.call(lambda: table.rederive("answer")).completed
+    row = table.get("e1")
+    assert row["answer"] == f"q1 v{control.calls['answer']}"
+    assert row["verdict"] == f"pass: {row['answer']}"
+
+
+@pytest.mark.parametrize("at", ["title", "split", "clean five"])
+def test_under_raise_a_stopped_fan_out_takes_back_the_child_rows_it_wrote(control, durable_store, at) -> None:
+    table = _paged_table(control, durable_store, on_error="raise")
+    pages = table.child("page")
+
+    receipt = control.stop(at, lambda: table.insert(doc_id="new", text="four five six"))
+
+    assert not receipt.completed
+    assert _stored(durable_store, "doc", "page") == [[], []]
+
+    control.call(lambda: table.insert(doc_id="d1", text="one two three"))
+    before = _stored(durable_store, "doc", "page")
+
+    receipt = control.stop(at, lambda: table.update("d1", text="four five six"))
+
+    assert (receipt.outcome, receipt.completed) == (WriteOutcome.SKIPPED, False)
+    assert _stored(durable_store, "doc", "page") == before
+
+    control.call(lambda: table.update("d1", text="four five six"))
+
+    assert sorted(row["tag"] for row in pages.rows()) == ["#FIVE", "#FOUR", "#SIX"]
+    assert table.status().is_fresh
+
+
+def test_under_raise_a_stopped_child_repair_leaves_the_damage_to_the_next_write(control, durable_store) -> None:
+    table = _paged_table(control, durable_store, on_error="raise")
+    control.call(lambda: table.insert(doc_id="d1", text="one two three"))
+    durable_store.delete_rows("page", [("page_id", "in", ["p1", "p2"])])
+    before = _stored(durable_store, "doc", "page")
+
+    receipt = control.stop("clean three", lambda: table.sync([{"doc_id": "d1", "text": "one two three"}]))
+
+    assert (receipt.healed, receipt.completed) == (0, False)
+    assert _stored(durable_store, "doc", "page") == before
+
+    assert control.call(lambda: table.sync([{"doc_id": "d1", "text": "one two three"}])).healed == 1
+    assert sorted(row["tag"] for row in table.child("page").rows()) == ["#ONE", "#THREE", "#TWO"]
+
+
+def test_under_raise_an_answer_given_to_a_stopped_run_leaves_the_question_open(durable_store) -> None:
+    control = StopControl("async")
+
+    @interrupt(answer_name="decision")
+    def review(text: str) -> ReviewQuestion:
+        return ReviewQuestion(prompt=f"File {text}?")
+
+    @node(output_name="stamped")
+    def stamp(decision: str) -> str:
+        control.step("stamp")
+        return f"{decision}!"
+
+    @node(output_name="filed")
+    def file(stamped: str) -> str:
+        return f"filed {stamped}"
+
+    table = Graph([review, stamp, file]).as_table(identity="doc_id", store=durable_store, runner=AsyncRunner(), on_error="raise")
+    control.call(lambda: table.insert(doc_id="d1", text="draft"))
+    before = _stored(durable_store, "doc")
+
+    assert not control.stop("stamp", lambda: table.update("d1", decision="yes")).completed
+    assert [{name: value for name, value in row.items() if value is not None} for row in _stored(durable_store, "doc")[0]] == [
+        {name: value for name, value in row.items() if value is not None} for row in before[0]
+    ]
+    assert [waiting.id for waiting in table.waiting()] == ["d1"]
+
+    assert control.call(lambda: table.update("d1", decision="yes")).completed
+    assert table.get("d1")["filed"] == "filed yes!"

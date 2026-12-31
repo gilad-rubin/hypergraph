@@ -446,6 +446,31 @@ was recreated, so they are not links.
 
 ### Fixed
 
+- **HyperTable: a stopped run no longer saves unfinished rows as complete.** Stopping a run while rows were being derived
+  stored each one `COMPLETE` with its later columns empty, so no later run filled them in. If the stop came before a
+  fan-out, the stored child rows were deleted as well. Now `on_error` decides. With the default `"raise"`, a stop saves
+  nothing of a row it did not finish: a new row is not stored, a stored row and its child rows stay as they were, and the
+  receipt is `SKIPPED` and not `completed`. With `"store"`, the row is `PARTIAL`: it keeps what was finished, `partial()`
+  lists the rest as `NOT_RUN`, and the next `insert()` or `sync()` derives only that. It is `ERROR`, and derived again
+  whole, when nothing was finished. The same holds for `update`, `rederive`, `rederive_row`, child rows, Materialization
+  Branches, and a workflow that is resumed after a stop. Rows an earlier version saved as complete still read as complete:
+  fill one in with `rederive(column, missing_only=True)`.
+
+- **HyperTable: a value derived from other inputs no longer counts as fresh.** A row could end `COMPLETE` with a step's
+  result beside an input it was not derived from. It happened when a stop, a failure or a second question ended a write
+  after some steps had new values and others still held their old ones: after a loop that a stop cut short, on a branch
+  the row no longer takes, and when a changed answer led to another question. The next write now derives such a step
+  again. While a row waits for the later question, the columns after it read as `None`. A row whose stale step is in or
+  after a loop runs its whole graph again; that write used to fail with "Cyclic graphs require an explicit entrypoint".
+
+- **HyperTable: a step added to a stored table keeps its results.** Reopening a table with one more step and inserting a row
+  reported `COMPLETE`, but the new column was dropped until `rederive(column, missing_only=True)` created it. The first
+  write to a table now adds every column its graph gained, in the root table and in child tables, with `None` in the rows
+  that were already there. Reading never changes a stored table: until that write, a reader sees the column as `None`,
+  even one that may not write to the store, and a child table the graph gained reads as empty. On `LanceDBStore`, writers
+  that add the same columns at once no longer fail on each other's commit, and an added vector column is searchable even
+  when a row without a vector is written before its first one.
+
 - **HyperTable: `Table` stores vectors, and lists of whole numbers or bools, on `LanceDBStore`.** Any of them in a new column
   failed, because the column was created for text. `append`, `update` and `compare_and_set` now type it by its items:
   - Lists with a float among them make a float32 vector column, which `search()` can use. Lists of another length than the

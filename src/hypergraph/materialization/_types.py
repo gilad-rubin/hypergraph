@@ -22,8 +22,9 @@ class RowStatus(Enum):
     PARTIAL = "partial"
     """Some derived columns are stored, others are null with a recorded reason.
 
-    Written only under ``on_error="store"`` and only when the runner could
-    attribute the failure to the node that produces a column. The row stays
+    Written under ``on_error="store"`` when the runner could attribute the
+    failure to the node that produces a column, or the run was stopped
+    before the row was finished. The row stays
     queryable, counts as needing heal in ``status()``, and the next ``sync()``
     re-derives exactly the null columns.
     """
@@ -72,8 +73,8 @@ class ChangeReason(Enum):
     UPSTREAM_ERROR = "upstream_error"
     """A failed node reaches this column's producer, so its inputs never arrived."""
     NOT_RUN = "not_run"
-    """Nothing failed on this column's own path — the failure ended the run
-    before its producer was scheduled. Retrying may well derive it."""
+    """Nothing failed on this column's own path — a failure elsewhere or a stop
+    ended the run before its producer finished. Retrying may well derive it."""
 
 
 @dataclass(frozen=True)
@@ -87,7 +88,8 @@ class ColumnChange:
     One entry may instead name a ``map_over`` input: its fan-out boundary
     raised, so the child tables mapping over it could not be rebuilt. That name
     is not a key of the parent row — its "value" is the child tables' rows —
-    ``node`` names the boundary, and the reason is always ``NODE_ERROR``. There
+    ``node`` names the boundary, and the reason is ``NODE_ERROR``, or
+    ``NOT_RUN`` when a stop left child rows unfinished. There
     is one such entry per input, however many child tables map over it.
     """
 
@@ -276,7 +278,7 @@ class ErroredRow:
 
 @dataclass(frozen=True)
 class PartialRow:
-    """A row that kept its derived columns except the ones a failure nulled."""
+    """A row that kept its derived columns except the ones a failure or a stop left empty."""
 
     id: str
     changes: tuple[ColumnChange, ...]

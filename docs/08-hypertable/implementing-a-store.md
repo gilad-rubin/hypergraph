@@ -82,7 +82,10 @@ class TableStore(ABC):
 ```
 
 `open()` receives analyzed root and child table specifications. It ensures the
-physical tables exist and returns their column names.
+physical tables exist and returns their column names. When `column_names()`
+reports a stored root but not one of its child tables, HyperTable leaves that
+child out and opens it on its first write, so until then a read or a delete of
+it finds no rows.
 
 `write_rows` may receive keys that are not physical columns (a mapped item's
 field that no child node consumes, for example); a schema'd store ignores them.

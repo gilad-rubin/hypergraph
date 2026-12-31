@@ -14,6 +14,8 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
+import networkx as nx
+
 from hypergraph import Graph
 from hypergraph._utils import component_settings_payload
 from hypergraph.materialization._commit import distinct_child_identities
@@ -581,13 +583,16 @@ class Provenance:
             frontier = predecessors
         return None
 
-    def routed_graph(self, gate: Any, source: Any, table_name: str) -> Any:
-        """The slice a gate decides: the gate and everything it can reach."""
+    def routed_graph(self, gate: Any, source: Any, table_name: str) -> Any | None:
+        """The slice a gate decides: the gate and everything it can reach. ``None`` when that holds a loop,
+        which stored values cannot start part way: only a run of the whole graph enters it where it begins."""
         cache_key = (table_name, gate.name)
-        cached = self._routed_graphs.get(cache_key)
-        if cached is not None:
-            return cached
+        if cache_key in self._routed_graphs:
+            return self._routed_graphs[cache_key]
         selected = self.node_names_downstream({gate.name}, source)
+        if not nx.is_directed_acyclic_graph(source.nx_graph.subgraph(selected)):
+            self._routed_graphs[cache_key] = None
+            return None
         graph = self._rebind(
             Graph(
                 [node for name, node in source.nodes.items() if name in selected],
@@ -789,6 +794,8 @@ class Provenance:
         if gate is None:
             return state, request
         graph = self.routed_graph(gate, state.graph, state.spec.name)
+        if graph is None:
+            return state, ReconcileUnavailable()
         remaining = {node.name for node in state.nodes[state.node_index :]}
         return state, RunRoutedGraph(
             request=request,

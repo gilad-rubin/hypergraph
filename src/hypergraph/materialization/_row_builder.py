@@ -227,6 +227,16 @@ class RowBuilder:
             row[CHANGES_COLUMN] = serialize_changes(changes)
         return row
 
+    def unfinished_fan_out(self, row: Mapping[str, Any], error: BaseException, changes: tuple[ColumnChange, ...]) -> dict[str, Any]:
+        """A derived parent row as ``PARTIAL``: its columns and stamps stand, but not every child row is derived."""
+        self._ensure_column(self._spec.name, CHANGES_COLUMN, self._changes_column_ready)
+        return {
+            **row,
+            "_status": RowStatus.PARTIAL.stored_value,
+            "_error": f"{type(error).__name__}: {error}",
+            CHANGES_COLUMN: serialize_changes(changes),
+        }
+
     def child_row(
         self,
         spec: TableSpec,

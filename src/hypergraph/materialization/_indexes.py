@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from hypergraph.materialization._branch_registry import load_branch_records
-from hypergraph.materialization._commit import drop_superseded_hits
+from hypergraph.materialization._commit import DeclaredColumns, drop_superseded_hits, fill_nulls
 from hypergraph.materialization._provenance import Provenance
 from hypergraph.materialization._schema import PARENT_LINK_COLUMN, TableSpec, is_internal_column
 
@@ -30,10 +30,11 @@ class BranchIndexBinding:
 class IndexPolicy:
     """Own persisted named-index validation, freshness, and query policy."""
 
-    def __init__(self, store: Any, spec: TableSpec, provenance: Provenance):
+    def __init__(self, store: Any, spec: TableSpec, provenance: Provenance, columns: DeclaredColumns):
         self._store = store
         self._spec = spec
         self._provenance = provenance
+        self._columns = columns
 
     def _resolve_table(self, on: str | None) -> TableSpec:
         if on is None or on == self._spec.name:
@@ -185,6 +186,7 @@ class IndexPolicy:
         index_spec = indexes[index]
         combined_where = [*_where_predicate(index_spec.get("rows")), *_where_predicate(where)]
         row_key = self._row_key(index_spec["on"])
+        missing = self._columns.missing_names(index_spec["on"])
         window = limit
         while True:
             hits = self._store.search(
@@ -196,5 +198,5 @@ class IndexPolicy:
             )
             current = hits if row_key is None else drop_superseded_hits(self._store, index_spec["on"], row_key, hits)
             if len(current) >= limit or len(hits) < window:
-                return current[:limit]
+                return fill_nulls(current[:limit], missing)
             window *= 2
