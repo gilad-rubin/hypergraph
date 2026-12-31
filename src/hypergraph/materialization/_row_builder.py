@@ -19,6 +19,7 @@ from hypergraph.materialization._provenance import Provenance, normalize_value
 from hypergraph.materialization._recipe_journal import RecipeJournal
 from hypergraph.materialization._schema import (
     CHANGES_COLUMN,
+    PROVENANCE_PREFIX,
     QUESTION_COLUMN,
     RECIPE_COLUMN,
     TableSpec,
@@ -195,17 +196,7 @@ class RowBuilder:
                 computed: dict[str, str | None] = {
                     column.name: self._provenance.node_provenance(self._provenance.column_producers(column)[0], values) for column in derived_columns
                 }
-                for child_spec in self._spec.children:
-                    boundary = self._provenance.boundary_node(child_spec)
-                    if boundary is None or child_spec.map_input is None:
-                        continue
-                    provenance = self._provenance.node_provenance(boundary, values)
-                    if provenance is not None:
-                        computed[child_spec.map_input] = self._provenance.boundary_provenance_value(
-                            provenance,
-                            outputs.get(child_spec.map_input),
-                            child_spec.identity,
-                        )
+                computed.update(self.fan_out_stamps(values, outputs))
                 stamps = computed
             else:
                 stamps = provenances
@@ -298,6 +289,23 @@ class RowBuilder:
         ]
 
     # -- provenance stamps ---------------------------------------------------
+
+    def fan_out_stamps(self, values: Mapping[str, Any], outputs: Mapping[str, Any]) -> dict[str, str]:
+        """The stamp of every fan-out whose list ``outputs`` holds, or holds none of because no step returned it."""
+        stamps: dict[str, str] = {}
+        for child_spec in self._spec.children:
+            boundary = self._provenance.boundary_node(child_spec)
+            provenance = None if boundary is None else self._provenance.node_provenance(boundary, values)
+            if child_spec.map_input is not None and provenance is not None:
+                stamps[child_spec.map_input] = self._provenance.boundary_provenance_value(
+                    provenance, outputs.get(child_spec.map_input), child_spec.identity
+                )
+        return stamps
+
+    def recorded_fan_out_stamps(self, row: Mapping[str, Any]) -> dict[str, str]:
+        """The fan-out stamps a stored row carries, which stand for the child rows it has."""
+        names = {child_spec.map_input for child_spec in self._spec.children if child_spec.map_input}
+        return {name: stamp for name in names if isinstance(stamp := row.get(f"{PROVENANCE_PREFIX}{name}"), str)}
 
     def provenances_for_values(
         self,

@@ -1459,6 +1459,75 @@ def test_an_answer_given_to_a_stopped_run_is_kept_and_not_asked_for_again(durabl
     assert control.calls["ask"] == 1
 
 
+def _shelved_table(control: StopControl, store, *steps):
+    """A question beside a fan-out, and a step that reads the fanned-out list."""
+
+    @node(output_name="pages")
+    def split(text: str) -> list[dict]:
+        control.step("split")
+        return [{"page_id": f"p{i}", "body": body} for i, body in enumerate(text.split())]
+
+    @node(output_name="loud")
+    def shout(body: str) -> str:
+        return body.upper()
+
+    @node(output_name="first_page")
+    def open_first(pages: list) -> str:
+        return pages[0]["body"]
+
+    @interrupt(answer_name="decision")
+    def review(shelf: str) -> ReviewQuestion:
+        control.step("ask")
+        return ReviewQuestion(prompt=f"File on {shelf}?")
+
+    @node(output_name="filed")
+    def file(decision: str) -> str:
+        control.step("file")
+        return f"filed {decision}"
+
+    pages = Graph([shout], name="page_steps").as_node().map_over("pages", identity="page_id")
+    graph = Graph([split, pages, open_first, review, file, *steps], name="doc")
+    return graph.as_table(identity="doc_id", store=store, runner=AsyncRunner(), on_error="store")
+
+
+def test_a_stopped_answer_beside_a_fan_out_keeps_the_child_rows_and_the_answer(durable_store) -> None:
+    control = StopControl("async")
+    table = _shelved_table(control, durable_store)
+    control.call(lambda: table.insert(doc_id="d1", text="one two", shelf="a", decision="yes"))
+
+    assert control.stop("start", lambda: table.update("d1", decision="no")).status is RowStatus.PARTIAL
+    control.calls.clear()
+    assert control.call(lambda: table.insert(doc_id="d1", text="one two", shelf="a")).status is RowStatus.COMPLETE
+
+    row = table.get("d1")
+    assert (row["decision"], row["filed"], row["first_page"]) == ("no", "filed no", "one")
+    assert control.calls == {"file": 1}
+    assert sorted(page["loud"] for page in table.child("page").rows()) == ["ONE", "TWO"]
+
+
+def test_a_step_that_fails_beside_an_answer_does_not_take_the_answer_with_it(durable_store) -> None:
+    control = StopControl("async")
+    broken = True
+
+    @node(output_name="label")
+    def tag(note: str) -> str:
+        if broken:
+            raise RuntimeError("no tag")
+        return note.upper()
+
+    table = _shelved_table(control, durable_store, tag)
+    assert control.call(lambda: table.insert(doc_id="d1", text="one two", shelf="a", note="n")).paused
+
+    receipt = control.call(lambda: table.update("d1", decision="yes"))
+
+    assert (receipt.status, receipt.error) == (RowStatus.PARTIAL, "RuntimeError: no tag")
+    assert (table.get("d1")["decision"], table.get("d1")["label"]) == ("yes", None)
+    broken = False
+    assert control.call(lambda: table.insert(doc_id="d1", text="one two", shelf="a", note="n")).status is RowStatus.COMPLETE
+    assert (table.get("d1")["filed"], table.get("d1")["label"], control.calls["ask"]) == ("filed yes", "N", 1)
+    assert sorted(page["loud"] for page in table.child("page").rows()) == ["ONE", "TWO"]
+
+
 def test_a_question_asked_again_does_not_leave_the_steps_after_it_looking_fresh(durable_store) -> None:
     control = StopControl("async")
 

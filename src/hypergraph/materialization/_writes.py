@@ -330,7 +330,7 @@ class WritePlanner:
         values = self._provenance.stored_values(existing)
         values.update(item)
         accepted = self._provenance.run_input_names(graph) | answer_names
-        return {name: values[name] for name in accepted if name in values}
+        return {name: values.get(name) for name in accepted if name in values or self._provenance.lacks_fan_out_list((name,), values)}
 
     def _source_inputs(self, item: Mapping[str, Any]) -> dict[str, Any]:
         sources = {column.name for column in self._spec.columns if column.role == "source"}
@@ -455,6 +455,7 @@ class WritePlanner:
                 run_outputs = _run_values(result)
                 pause = _run_pause(result)
                 if pause is not None:
+                    state = self._provenance.retain_unaffected_columns(state, set(step.graph.nodes))
                     provenances = dict(state.provenances)
                     provenances.update(self._rows.provenances_for_values({**dict(state.values), **run_outputs}, pause, executed, target))
                     return _PausedConvergence(
@@ -478,6 +479,7 @@ class WritePlanner:
                 )
             pause = _run_pause(result)
             if pause is not None:
+                state = self._provenance.retain_unaffected_columns(state, {step.node.name})
                 provenances = dict(state.provenances)
                 provenances[pause.response_key] = step.provenance
                 return _PausedConvergence(
@@ -823,7 +825,7 @@ class WritePlanner:
         self._commit.write_rows(self._spec.name, [row])
         if existing is not None:
             self._commit.cleanup_parent(identity_value, write_gen)
-            self._commit.cleanup_children(identity_value, child_gens)
+            self._commit.cleanup_children(identity_value, child_gens, retained=provenances)
         return RowReceipt(str(identity_value), outcome, RowStatus.WAITING, pause=pause)
 
     def _degrade(self) -> bool:
@@ -979,7 +981,7 @@ class WritePlanner:
             outputs,
             write_gen,
             RowStatus.PARTIAL,
-            provenances={name: stamp for name, stamp in stamps.items() if stamp is not None},
+            provenances={**self._rows.recorded_fan_out_stamps(recorded), **{name: stamp for name, stamp in stamps.items() if stamp is not None}},
             error=error,
             changes=changes,
         )
@@ -1018,13 +1020,18 @@ class WritePlanner:
         write_gen: int,
         child_gens: ChildGenerations,
     ) -> Generator[RunGraph, Any, RowReceipt]:
+        """Run an answer's slice and store the row. What the slice leaves alone keeps its value, stamp and child rows."""
         identity_value = item[self._identity]
-        graph = self._provenance.answer_graph(answer_names)
+        questions = self._provenance.question_names(answer_names)
+        downstream = self._provenance.node_names_downstream(questions)
+        graph = self._provenance.answer_graph(questions, existing)
         try:
-            result = yield RunGraph(
-                graph,
-                self._answer_inputs(graph, item, existing, answer_names),
-            )
+            result = yield RunGraph(graph, self._answer_inputs(graph, item, existing, answer_names), degrade=self._degrade())
+            degradation = self._run_degradation(graph, result)
+            if degradation is not None and not degradation.stopped:
+                failed = {name.split("/", 1)[0] for name in degradation.failures}
+                if not failed or failed & downstream:
+                    raise degradation.error or RuntimeError("The run of an answer failed.")
         except Exception as error:
             if self._on_error == "raise":
                 raise
@@ -1036,15 +1043,16 @@ class WritePlanner:
                 error=f"{type(error).__name__}: {error}",
             )
 
-        rerun = {output for node in graph.nodes.values() for output in node.data_outputs}
+        nodes = self._graph.nodes
+        answered = {output for name in downstream for output in nodes[name].data_outputs}
+        rerun = answered | {output for node in graph.nodes.values() for output in node.data_outputs}
         outputs = {
             column.name: normalize_value(existing[column.name])
             for column in self._provenance.derived_columns()
             if column.name not in rerun and column.name in existing and not self._provenance.column_is_null(existing[column.name])
         }
-        stop = read_stop(graph, result)
-        if stop is not None:
-            finished = {**{name: item[name] for name in answer_names}, **stop.values}
+        if degradation is not None:
+            finished = {**{name: item[name] for name in answer_names}, **degradation.values}
             stamps = self._rows.provenances_for_values({**item, **outputs, **finished})
             return self._degraded_parent(
                 item,
@@ -1052,21 +1060,24 @@ class WritePlanner:
                 write_gen,
                 existing,
                 WriteOutcome.UPDATED,
-                replace(stop, values=finished),
+                replace(degradation, values=finished),
                 provenances={name: stamp for name, stamp in stamps.items() if name in finished},
                 kept=existing,
             )
         recorded = {name: existing.get(f"{PROVENANCE_PREFIX}{name}") for name in outputs}
+        fan_outs = self._rows.recorded_fan_out_stamps(existing)
         outputs.update(_run_values(result))
         pause = _run_pause(result)
         computed = self._rows.provenances_for_values({**item, **outputs}, pause)
         provenances = {name: stamp for name, stamp in {**computed, **recorded}.items() if stamp is not None}
         if pause is not None:
+            if pause.response_key is not None and self._provenance.reads_fan_out_list(pause.response_key):
+                provenances.setdefault(pause.response_key, STALE_PROVENANCE)
             return self._write_waiting_parent(
                 item,
                 source_inputs,
                 outputs,
-                provenances,
+                {**provenances, **{name: stamp for name, stamp in fan_outs.items() if name not in answered}},
                 pause,
                 _pause_provenance(provenances, pause),
                 write_gen,
@@ -1075,11 +1086,13 @@ class WritePlanner:
                 WriteOutcome.UPDATED,
             )
 
+        retained = {name: stamp for name, stamp in fan_outs.items() if name not in rerun}
         unfinished = yield from self._insert_children(identity_value, outputs, child_gens)
+        provenances = {**provenances, **self._rows.fan_out_stamps({**item, **outputs}, outputs), **retained}
         row = self._settled_parent(item, source_inputs, outputs, write_gen, unfinished, provenances)
         self._commit.write_rows(self._spec.name, [row])
         self._commit.cleanup_parent(identity_value, write_gen)
-        self._commit.cleanup_children(identity_value, child_gens)
+        self._commit.cleanup_children(identity_value, child_gens, retained)
         return self._receipt_for_row(identity_value, WriteOutcome.UPDATED, row)
 
     # -- the four arms -------------------------------------------------------
@@ -1246,8 +1259,12 @@ class WritePlanner:
     ) -> Generator[RunGraph, Any, RowReceipt]:
         """Run the whole graph for one row and store what it produced; ``fresh`` runs every child's graph too."""
         identity_value = item[self._identity]
+        inputs = self._graph_inputs(item, provided_names)
+        if existing is not None and not fresh:
+            values = {**self._provenance.stored_values(existing), **item}
+            inputs = {**self._provenance.reusable_answers(existing, values), **inputs}
         try:
-            result = yield RunGraph(self._graph, self._graph_inputs(item, provided_names), degrade=self._degrade())
+            result = yield RunGraph(self._graph, inputs, degrade=self._degrade())
         except Exception as error:
             if self._on_error == "raise":
                 raise
