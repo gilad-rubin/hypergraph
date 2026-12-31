@@ -168,8 +168,8 @@ async def test_child_pages_fill_the_configured_fanout_window(tmp_path, configure
     release = asyncio.Event()
 
     @node(output_name="pages")
-    def split(text: str) -> list[dict[str, object]]:
-        return [{"page_id": str(index), "body": f"{text}-{index}"} for index in range(20)]
+    def split(text: str) -> dict[str, dict[str, object]]:
+        return {str(index): {"body": f"{text}-{index}"} for index in range(20)}
 
     @node(output_name="embedding")
     async def embed(body: str) -> str:
@@ -212,8 +212,8 @@ async def test_child_page_failure_cancels_and_drains_the_window(tmp_path) -> Non
     never = asyncio.Event()
 
     @node(output_name="pages")
-    def split(text: str) -> list[dict[str, str]]:
-        return [{"page_id": str(index), "body": f"{text}-{index}"} for index in range(8)]
+    def split(text: str) -> dict[str, dict[str, str]]:
+        return {str(index): {"body": f"{text}-{index}"} for index in range(8)}
 
     @node(output_name="embedding")
     async def embed(body: str) -> str:
@@ -257,8 +257,8 @@ async def test_second_cancel_cannot_interrupt_child_window_drain(tmp_path) -> No
     started = 0
 
     @node(output_name="pages")
-    def split(text: str) -> list[dict[str, str]]:
-        return [{"page_id": str(index), "body": f"{text}-{index}"} for index in range(2)]
+    def split(text: str) -> dict[str, dict[str, str]]:
+        return {str(index): {"body": f"{text}-{index}"} for index in range(2)}
 
     @node(output_name="embedding")
     async def embed(body: str) -> str:

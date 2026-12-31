@@ -22,6 +22,7 @@ Two rules hold everywhere below:
 
 from __future__ import annotations
 
+import contextlib
 import math
 from collections.abc import Collection, Generator, Mapping
 from dataclasses import dataclass, replace
@@ -30,7 +31,7 @@ from typing import Any
 import networkx as nx
 
 from hypergraph import Graph
-from hypergraph.exceptions import DuplicateChildIdentityError
+from hypergraph.exceptions import ChildItemsError
 from hypergraph.materialization._commit import (
     ChildGenerations,
     ChildWrites,
@@ -38,14 +39,15 @@ from hypergraph.materialization._commit import (
     TableCommitter,
     dedup_child_rows,
     dedup_rows,
-    normalize_to_dict,
-    refuse_colliding_identities,
+    require_stored_key_type,
     write_generation,
 )
 from hypergraph.materialization._fingerprint import record_data
 from hypergraph.materialization._provenance import (
     STALE_PROVENANCE,
     DerivedChildren,
+    FanOutSource,
+    GivenChildren,
     Provenance,
     RebuildChildren,
     ReconcileComplete,
@@ -79,7 +81,6 @@ from hypergraph.runners import PauseInfo, RunStatus
 
 __all__ = [
     "WritePlanner",
-    "normalize_to_dict",
 ]
 
 
@@ -307,6 +308,7 @@ class WritePlanner:
         self._page_max_concurrency = page_max_concurrency
         self._commit = TableCommitter(store, spec, identity, columns)
         self._rows = RowBuilder(self._commit, spec, identity, provenance)
+        self._key_types_checked: set[str] = set()
 
     @property
     def journal(self) -> RecipeJournal:
@@ -349,7 +351,15 @@ class WritePlanner:
 
     def _source_inputs(self, item: Mapping[str, Any]) -> dict[str, Any]:
         sources = {column.name for column in self._spec.columns if column.role == "source"}
-        return {key: value for key, value in item.items() if key in sources}
+        fan_outs = {name: source.fingerprint for name in self._spec.source_fan_outs if isinstance(source := item.get(name), FanOutSource)}
+        return {**{key: value for key, value in item.items() if key in sources}, **fan_outs}
+
+    def run_inputs(self, graph: Graph, inputs: Mapping[str, object], parent_id: object) -> dict[str, object]:
+        """``inputs`` of a run of ``graph``, with the dict itself for each ``map_over`` input the row brings."""
+        return {
+            name: self._rows.fan_out_value(name, value, graph, parent_id) if isinstance(value, FanOutSource) else value
+            for name, value in inputs.items()
+        }
 
     @staticmethod
     def _executed_nodes(result: Any) -> set[str]:
@@ -358,18 +368,16 @@ class WritePlanner:
 
     # -- classification ------------------------------------------------------
 
-    def classify_write(self, item: Mapping[str, Any], provided_names: set[str]) -> WriteClass:
-        """Decide what this write must do to the row it is about to touch.
+    def classify_write(self, item: Mapping[str, object], provided_names: set[str], existing: dict[str, object] | None) -> WriteClass:
+        """Decide what this write must do to ``existing``, the stored row it is about to touch.
 
-        Pure apart from the single stored-row read: given the stored row it
-        names one of four arms, so the write plan is a dispatch instead of a
-        ladder of overlapping booleans.
+        Pure: it names one of four arms, so the write plan is a dispatch
+        instead of a ladder of overlapping booleans.
         """
-        existing = self._commit.read_one(self._spec.name, self._identity, item[self._identity])
         fingerprint = self._provenance.root_fingerprint(self._source_inputs(item))
         answer_names = {column.name for column in self._spec.columns if column.role == "answer"}
         provided_answers = answer_names & provided_names
-        source_names = {column.name for column in self._spec.columns if column.role == "source"}
+        source_names = {column.name for column in self._spec.columns if column.role == "source"}.union(self._spec.source_fan_outs)
         source_provided = bool(source_names & provided_names)
         if existing is None:
             return FullDerive(None, parent_skipped=False)
@@ -413,7 +421,7 @@ class WritePlanner:
         boundary that also produces a stored parent column forces.
 
         Repair work is the other case — either the fan-out boundary re-ran to
-        rebuild the child item list (``rebuilt``), or a child row was derived.
+        return the child items again (``rebuilt``), or a child row was derived.
         A repair is ``HEALED`` when everything it derived landed healthy, and
         plain ``UPDATED`` when a child is still stored in error: a heal that
         did not heal is not a heal (#204, #314).
@@ -441,6 +449,8 @@ class WritePlanner:
         degrade = self._degrade() and spec is None
         boundary_counts: dict[str, int] = {}
         for child_spec in target.children:
+            if child_spec.from_source:
+                continue
             rows = self._commit.read_rows(
                 child_spec.name,
                 (("_parent_id", "eq", item[target.identity]),),
@@ -457,7 +467,7 @@ class WritePlanner:
                 return step.result
 
             if isinstance(step, RunRoutedGraph):
-                result = yield RunGraph(step.graph, step.input_values())
+                result = yield RunGraph(step.graph, self.run_inputs(step.graph, step.input_values(), item[target.identity]))
                 executed = self._executed_nodes(result)
                 stop = read_stop(step.graph, result)
                 if stop is not None:
@@ -483,7 +493,7 @@ class WritePlanner:
                 continue
 
             graph = self._provenance.column_graph(step.node)
-            result = yield RunGraph(graph, step.input_values(), degrade=degrade)
+            result = yield RunGraph(graph, self.run_inputs(graph, step.input_values(), item[target.identity]), degrade=degrade)
             degradation = self._run_degradation(graph, result)
             if degradation is not None:
                 return _DegradedConvergence(
@@ -506,15 +516,6 @@ class WritePlanner:
             derived = True
 
     # -- children ------------------------------------------------------------
-
-    @staticmethod
-    def _child_items(outputs: Mapping[str, Any], child_spec: TableSpec) -> list[Any] | None:
-        if not child_spec.child_graph or child_spec.map_input is None:
-            return None
-        child_items = outputs.get(child_spec.map_input)
-        if not child_items or not isinstance(child_items, list):
-            return None
-        return child_items
 
     @staticmethod
     def _child_annotations(existing: Mapping[str, Any] | None, spec: TableSpec) -> dict[str, Any]:
@@ -556,7 +557,7 @@ class WritePlanner:
     def _insert_child_item(
         self,
         parent_id: Any,
-        raw_item: Any,
+        child_item: dict[str, object],
         child_spec: TableSpec,
         bound_graph: Graph,
         child_gens: ChildGenerations,
@@ -564,7 +565,6 @@ class WritePlanner:
     ) -> Generator[RunGraph, Any, bool]:
         """Write one mapped item's row; ``False`` when a stop left it unfinished."""
         write_gen = child_gens.for_table(child_spec.name)
-        child_item = {child_spec.identity: "", **normalize_to_dict(raw_item)}
         child_identity = child_item[child_spec.identity]
         child_inputs = {
             column.name: child_item[column.name]
@@ -678,7 +678,7 @@ class WritePlanner:
     def _insert_children_items(
         self,
         parent_id: Any,
-        child_items: list[Any],
+        child_items: Collection[dict[str, object]],
         child_spec: TableSpec,
         child_gens: ChildGenerations,
         fresh: bool = False,
@@ -695,32 +695,64 @@ class WritePlanner:
         operations = tuple(self._insert_child_item(parent_id, item, child_spec, bound_graph, child_gens, fresh) for item in child_items)
         return all((yield RunOperations(operations, self._page_max_concurrency))) if operations else True
 
+    def _require_stored_key_types(self, parent_id: object) -> None:
+        """Refuse a key type the child tables do not store, before any of them is written."""
+        for child_spec in self._spec.children:
+            require_stored_key_type(self._commit.store, child_spec.name, child_spec, parent_id, self._key_types_checked)
+
     def _insert_children(
         self,
-        parent_id: Any,
+        item: Mapping[str, object],
         outputs: Mapping[str, Any],
+        child_specs: Collection[TableSpec],
         child_gens: ChildGenerations,
         fresh: bool = False,
     ) -> Generator[RunGraph, Any, list[TableSpec]]:
-        """Write every child table's rows from the item lists one parent run produced.
+        """Write the rows of ``child_specs`` from the items one parent run produced, or that the row brings.
 
-        Every list is checked before the first child write, so a colliding
-        child identity in any child table leaves all of them untouched (#499).
+        Every fan-out's items are normalized before the first child write, so
+        a refusal in any child table leaves all of them untouched (#499).
         Returns the child tables a stop left with unfinished rows.
         """
-        selected = [(child_spec, items) for child_spec in self._spec.children if (items := self._child_items(outputs, child_spec)) is not None]
-        for child_spec, child_items in selected:
-            refuse_colliding_identities(child_items, child_spec.identity, table=child_spec.name, parent=parent_id)
+        parent_id = item[self._identity]
+        selected: list[tuple[TableSpec, Collection[dict[str, object]]]] = []
+        for child_spec in child_specs:
+            source = item[child_spec.map_input] if child_spec.from_source else None
+            if source is None or source.value is not None or fresh:
+                selected.append((child_spec, self._rows.fan_out_items(item, outputs, child_spec, parent_id)))
+            else:
+                stale_rows = self._keep_current_children(parent_id, child_spec, child_gens)
+                selected.append((child_spec, self._rows.rebuild_child_items(stale_rows, child_spec, source)))
+        self._require_stored_key_types(parent_id)
         unfinished: list[TableSpec] = []
         for child_spec, child_items in selected:
             if not (yield from self._insert_children_items(parent_id, child_items, child_spec, child_gens, fresh)):
                 unfinished.append(child_spec)
         return unfinished
 
+    def _store_brought_children(
+        self, item: Mapping[str, object], child_gens: ChildGenerations, fresh: bool = False
+    ) -> Generator[RunGraph, object, list[TableSpec]]:
+        """Derive the child rows of the dicts this write brought though the parent row stays unfinished: nothing else keeps
+        them for a next write that leaves them out, such as an answer. Returns the child tables a stop cut short."""
+        brought = [
+            spec
+            for spec in self._spec.children
+            if isinstance(source := item.get(spec.map_input), FanOutSource) and (fresh or source.value is not None)
+        ]
+        if not brought:
+            return []
+        unfinished = yield from self._insert_children(item, {}, brought, child_gens, fresh)
+        if unfinished and not self._degrade():
+            raise RunStopped()
+        left_alone = {spec.map_input for spec in self._spec.children} - {spec.map_input for spec in brought}
+        self._commit.cleanup_children(item[self._identity], child_gens, left_alone)
+        return unfinished
+
     def _fan_outs_not_run(self, child_specs: Collection[TableSpec]) -> tuple[ColumnChange, ...]:
         """One ``NOT_RUN`` entry per ``map_over`` input whose child rows a stop left unfinished."""
-        boundaries = {spec.map_input: self._provenance.boundary_node(spec) for spec in child_specs if spec.map_input}
-        return tuple(ColumnChange(name, ChangeReason.NOT_RUN, node.name) for name, node in boundaries.items() if node is not None)
+        named = {spec.map_input: getattr(self._provenance.boundary_node(spec), "name", spec.mapped_by) for spec in child_specs if spec.map_input}
+        return tuple(ColumnChange(name, ChangeReason.NOT_RUN, node) for name, node in named.items() if node is not None)
 
     def _settled_parent(
         self,
@@ -738,6 +770,18 @@ class WritePlanner:
         row = self._rows.parent_row(item, source_inputs, outputs, write_gen, RowStatus.COMPLETE, provenances=provenances)
         return self._rows.unfinished_fan_out(row, RunStopped(), self._fan_outs_not_run(unfinished)) if unfinished else row
 
+    def _keep_current_children(self, parent_id: object, child_spec: TableSpec, child_gens: ChildGenerations) -> list[dict[str, object]]:
+        """Leave the complete child rows derived under today's recipe where they are, and return the others. A fingerprint
+        of the stored values can differ from the one they were given, when the store keeps a vector in fewer digits."""
+        recipe = self._provenance.current_child_recipe_fingerprint(child_spec)
+        others: list[dict[str, object]] = []
+        for row in dedup_child_rows(self._commit.read_rows(child_spec.name, (("_parent_id", "eq", parent_id),)), child_spec.identity):
+            if RowStatus.of_stored(row) is RowStatus.COMPLETE and row.get(RECIPE_COLUMN) == recipe:
+                child_gens.keep(child_spec.name, row[child_spec.identity])
+            else:
+                others.append(row)
+        return others
+
     def _parent_stamps_stale(self, existing: Mapping[str, Any], provenances: Mapping[str, str | None]) -> bool:
         """Whether an unchanged parent must be rewritten to carry this pass's stamps.
 
@@ -754,7 +798,7 @@ class WritePlanner:
         """Whether rewriting an unchanged parent as ``row`` changes what a reader sees (R13).
 
         It does when a fan-out boundary's stamp moved — the run derived a
-        different item list than the one recorded — or when a derived column's
+        different set of items than the one recorded — or when a derived column's
         value differs from the stored one, as a node whose output varies
         between runs can make it. Either is a rebuild, reported the way the
         plain shape reports one. A rewrite that only moves recipe or column
@@ -784,19 +828,15 @@ class WritePlanner:
         outputs = reconciled.output_values()
         provenances = reconciled.provenance_values()
         identity_value = item[self._identity]
-        # Every re-derived item list is checked before the first child write
-        # (#499). A rebuilt list comes from deduplicated stored rows, so it is
-        # unique by construction.
-        for selection in reconciled.children:
-            if isinstance(selection, DerivedChildren):
-                refuse_colliding_identities(selection.items, selection.spec.identity, table=selection.spec.name, parent=identity_value)
+        self._require_stored_key_types(identity_value)
         unfinished: list[TableSpec] = []
         for selection in reconciled.children:
             if isinstance(selection, RebuildChildren):
-                rows = self._commit.read_rows(selection.spec.name, (("_parent_id", "eq", identity_value),))
-                child_items = self._rows.rebuild_child_items(rows, selection.spec)
-            elif isinstance(selection, DerivedChildren):
-                child_items = list(selection.items)
+                stale_rows = self._keep_current_children(identity_value, selection.spec, child_gens)
+                source = item[selection.spec.map_input] if selection.spec.from_source else None
+                child_items = self._rows.rebuild_child_items(stale_rows, selection.spec, source)
+            elif isinstance(selection, (DerivedChildren, GivenChildren)):
+                child_items = selection.items
             else:
                 raise TypeError(f"unsupported child selection: {type(selection).__name__}")
             if not (yield from self._insert_children_items(identity_value, child_items, selection.spec, child_gens)):
@@ -822,8 +862,11 @@ class WritePlanner:
         child_gens: ChildGenerations,
         existing: dict[str, Any] | None,
         outcome: WriteOutcome,
-    ) -> RowReceipt:
+        *,
+        fresh: bool = False,
+    ) -> Generator[RunGraph, object, RowReceipt]:
         identity_value = item[self._identity]
+        yield from self._store_brought_children(item, child_gens, fresh)
         self._rows.evolve_for_metadata(item)
         row = self._rows.parent_row(
             item,
@@ -838,7 +881,7 @@ class WritePlanner:
         self._commit.write_rows(self._spec.name, [row])
         if existing is not None:
             self._commit.cleanup_parent(identity_value, write_gen)
-            self._commit.cleanup_children(identity_value, child_gens)
+            self._commit.cleanup_children(identity_value, child_gens, self._spec.source_fan_outs)
         return RowReceipt(str(identity_value), outcome, RowStatus.WAITING, pause=pause)
 
     def _degrade(self) -> bool:
@@ -939,13 +982,15 @@ class WritePlanner:
         item: dict[str, Any],
         source_inputs: dict[str, Any],
         write_gen: int,
+        child_gens: ChildGenerations,
         existing: dict[str, Any] | None,
         outcome: WriteOutcome,
         degradation: _Degradation,
         *,
         provenances: Mapping[str, str] | None = None,
         kept: Mapping[str, Any] | None = None,
-    ) -> RowReceipt:
+        fresh: bool = False,
+    ) -> Generator[RunGraph, object, RowReceipt]:
         """Store what a failed or stopped run still derived, as one PARTIAL row.
 
         A partial row names every node of this graph that failed with a
@@ -963,6 +1008,7 @@ class WritePlanner:
         step that owns no column. Under ``on_error="raise"`` a stop stores nothing."""
         if degradation.stopped and not self._degrade():
             raise RunStopped()
+        unfinished = yield from self._store_brought_children(item, child_gens, fresh)
         kept_values = self._provenance.stored_values(kept) if kept is not None else {}
         outputs, changes = self._partial_columns(
             degradation.values,
@@ -977,7 +1023,8 @@ class WritePlanner:
         failed = {name.split("/", 1)[0] for name in degradation.failures}
         named = {change.node.split("/", 1)[0] for change in changes if change.reason is ChangeReason.NODE_ERROR}
         if degradation.stopped:
-            changes = (*changes, *self._fan_outs_not_run(self._spec.children))
+            unfinished = [spec for spec in self._spec.children if not spec.from_source or spec in unfinished]
+        changes = (*changes, *self._fan_outs_not_run(unfinished))
         healable = not degradation.needs_whole_run if degradation.stopped else bool(failed) and failed <= named
         if not outputs or not healable:
             failure = degradation.error if degradation.error is not None else RuntimeError(error)
@@ -1035,11 +1082,9 @@ class WritePlanner:
     ) -> Generator[RunGraph, Any, RowReceipt]:
         identity_value = item[self._identity]
         graph = self._provenance.answer_graph(answer_names)
+        inputs = self.run_inputs(graph, self._answer_inputs(graph, item, existing, answer_names), identity_value)
         try:
-            result = yield RunGraph(
-                graph,
-                self._answer_inputs(graph, item, existing, answer_names),
-            )
+            result = yield RunGraph(graph, inputs)
         except Exception as error:
             if self._on_error == "raise":
                 raise
@@ -1061,15 +1106,18 @@ class WritePlanner:
         if stop is not None:
             finished = {**{name: item[name] for name in answer_names}, **stop.values}
             stamps = self._rows.provenances_for_values({**item, **outputs, **finished})
-            return self._degraded_parent(
-                item,
-                source_inputs,
-                write_gen,
-                existing,
-                WriteOutcome.UPDATED,
-                replace(stop, values=finished),
-                provenances={name: stamp for name, stamp in stamps.items() if name in finished},
-                kept=existing,
+            return (
+                yield from self._degraded_parent(
+                    item,
+                    source_inputs,
+                    write_gen,
+                    child_gens,
+                    existing,
+                    WriteOutcome.UPDATED,
+                    replace(stop, values=finished),
+                    provenances={name: stamp for name, stamp in stamps.items() if name in finished},
+                    kept=existing,
+                )
             )
         recorded = {name: existing.get(f"{PROVENANCE_PREFIX}{name}") for name in outputs}
         fan_outs = self._rows.recorded_fan_out_stamps(existing)
@@ -1078,21 +1126,24 @@ class WritePlanner:
         computed = self._rows.provenances_for_values({**item, **outputs}, pause)
         provenances = {name: stamp for name, stamp in {**computed, **recorded}.items() if stamp is not None}
         if pause is not None:
-            return self._write_waiting_parent(
-                item,
-                source_inputs,
-                outputs,
-                {**provenances, **{name: stamp for name, stamp in fan_outs.items() if name not in rerun}},
-                pause,
-                _pause_provenance(provenances, pause),
-                write_gen,
-                child_gens,
-                existing,
-                WriteOutcome.UPDATED,
+            return (
+                yield from self._write_waiting_parent(
+                    item,
+                    source_inputs,
+                    outputs,
+                    {**provenances, **{name: stamp for name, stamp in fan_outs.items() if name not in rerun}},
+                    pause,
+                    _pause_provenance(provenances, pause),
+                    write_gen,
+                    child_gens,
+                    existing,
+                    WriteOutcome.UPDATED,
+                )
             )
 
         retained = {name: stamp for name, stamp in fan_outs.items() if name not in rerun}
-        unfinished = yield from self._insert_children(identity_value, outputs, child_gens)
+        child_specs = [spec for spec in self._spec.children if spec.map_input not in retained]
+        unfinished = yield from self._insert_children(item, outputs, child_specs, child_gens)
         derived = self._rows.fan_out_stamps({**item, **outputs}, outputs)
         provenances = {**provenances, **{name: stamp for name, stamp in derived.items() if name in rerun}, **retained}
         row = self._settled_parent(item, source_inputs, outputs, write_gen, unfinished, provenances)
@@ -1114,12 +1165,17 @@ class WritePlanner:
         identity_value = item[self._identity]
         child_gens = self._commit.child_generations(write_gen)
         provided_names = provided if provided is not None else set(item) - {self._identity}
+        existing = self._commit.read_one(self._spec.name, self._identity, identity_value)
+        outcome = WriteOutcome.UPDATED if existing is not None else WriteOutcome.INSERTED
+        try:
+            item = {**item, **self._provenance.fan_out_sources(item, existing, parent=identity_value)}
+        except ChildItemsError as error:
+            return self._refused_items(item, write_gen, error, existing, outcome)
         source_inputs = self._source_inputs(item)
-        plan = self.classify_write(item, provided_names)
+        plan = self.classify_write(item, provided_names, existing)
         if fresh:
             # A forced re-derive reuses nothing stored: the whole graph runs.
             plan = FullDerive(plan.row, parent_skipped=False)
-        outcome = WriteOutcome.UPDATED if plan.row is not None else WriteOutcome.INSERTED
         before = self._commit.child_writes
 
         if isinstance(plan, SkipWrite):
@@ -1162,15 +1218,21 @@ class WritePlanner:
         except RunStopped:
             self._commit.discard_children(identity_value, child_gens)
             return stopped_receipt(identity_value, WriteOutcome.SKIPPED)
-        except DuplicateChildIdentityError as error:
-            # Every arm refuses a colliding item list before its first child
-            # write, so nothing below this parent was touched. The refusal is
-            # a per-row data failure: a total-loss ERROR row, even for a parent
-            # that was COMPLETE and would otherwise have been skipped (#499).
-            if self._on_error == "raise":
-                raise
-            self._error_parent(item, source_inputs, write_gen, error, plan.row)
-            return RowReceipt(str(identity_value), outcome, RowStatus.ERROR, error=f"{type(error).__name__}: {error}")
+        except ChildItemsError as error:
+            return self._refused_items(item, write_gen, error, existing, outcome)
+
+    def _refused_items(
+        self, item: Mapping[str, object], write_gen: int, error: ChildItemsError, existing: dict[str, object] | None, outcome: WriteOutcome
+    ) -> RowReceipt:
+        """End a write whose items were refused before any child write: raise, or store a total-loss ERROR row, also over a
+        COMPLETE one (#499). It keeps the stamp only of a dict that its stored child rows still hold."""
+        if self._on_error == "raise":
+            raise error
+        recorded = {} if existing is None else self._provenance.recorded_fan_outs(existing)
+        held = {name: source for name, source in recorded.items() if name not in item or getattr(item[name], "stamp", None) == source.stamp}
+        row_item = {**{name: value for name, value in item.items() if name not in self._spec.source_fan_outs}, **held}
+        self._error_parent(row_item, self._source_inputs(row_item), write_gen, error, existing)
+        return RowReceipt(str(item[self._identity]), outcome, RowStatus.ERROR, error=f"{type(error).__name__}: {error}")
 
     def _reconciled_parent(
         self,
@@ -1192,39 +1254,47 @@ class WritePlanner:
         existing = plan.row
         try:
             reconciled = yield from self._reconcile(item, existing, provided=provided_names)
+        except ChildItemsError:
+            raise
         except Exception as error:
             if self._on_error == "raise":
                 raise
             if plan.parent_skipped:
                 return self._unchanged_parent_receipt(identity_value, before)
+            yield from self._store_brought_children(item, child_gens)
             self._error_parent(item, source_inputs, write_gen, error, existing)
             return RowReceipt(str(identity_value), outcome, RowStatus.ERROR, error=f"{type(error).__name__}: {error}")
 
         if isinstance(reconciled, _PausedConvergence):
-            return self._write_waiting_parent(
-                item,
-                source_inputs,
-                reconciled.outputs,
-                reconciled.provenances,
-                reconciled.pause,
-                reconciled.provenance,
-                write_gen,
-                child_gens,
-                existing,
-                outcome,
+            return (
+                yield from self._write_waiting_parent(
+                    item,
+                    source_inputs,
+                    reconciled.outputs,
+                    reconciled.provenances,
+                    reconciled.pause,
+                    reconciled.provenance,
+                    write_gen,
+                    child_gens,
+                    existing,
+                    outcome,
+                )
             )
         if isinstance(reconciled, _DegradedConvergence):
             if plan.parent_skipped and not reconciled.degradation.stopped:
                 return self._unchanged_parent_receipt(identity_value, before)
-            return self._degraded_parent(
-                item,
-                source_inputs,
-                write_gen,
-                existing,
-                outcome,
-                reconciled.degradation,
-                provenances=reconciled.provenances,
-                kept=existing,
+            return (
+                yield from self._degraded_parent(
+                    item,
+                    source_inputs,
+                    write_gen,
+                    child_gens,
+                    existing,
+                    outcome,
+                    reconciled.degradation,
+                    provenances=reconciled.provenances,
+                    kept=existing,
+                )
             )
         if isinstance(reconciled, ReconcileUnavailable):
             return None
@@ -1241,7 +1311,7 @@ class WritePlanner:
             return stopped_receipt(identity_value, outcome)
         if plan.parent_skipped:
             # A DerivedChildren selection means the fan-out boundary re-ran to
-            # regenerate the item list, so this pass DID derive — even when
+            # return the items again, so this pass DID derive — even when
             # every child row it then wrote was an unchanged re-stamp and the
             # only other effect was retiring a stale row (an extra child row
             # left behind by an interrupted write).
@@ -1265,14 +1335,16 @@ class WritePlanner:
     ) -> Generator[RunGraph, Any, RowReceipt]:
         """Run the whole graph for one row and store what it produced; ``fresh`` runs every child's graph too."""
         identity_value = item[self._identity]
-        graph, inputs, reused = self._whole_run(item, provided_names, None if fresh else existing)
+        graph, taken, reused = self._whole_run(item, provided_names, None if fresh else existing)
+        inputs = self.run_inputs(graph, taken, identity_value)
         try:
-            result = yield RunGraph(graph, inputs, degrade=self._degrade())
+            result = (yield RunGraph(graph, inputs, degrade=self._degrade())) if graph.nodes else {}
         except Exception as error:
             if self._on_error == "raise":
                 raise
             if parent_skipped:
                 return self._unchanged_parent_receipt(identity_value, before)
+            yield from self._store_brought_children(item, child_gens, fresh)
             self._error_parent(item, source_inputs, write_gen, error, existing)
             return RowReceipt(str(identity_value), outcome, RowStatus.ERROR, error=f"{type(error).__name__}: {error}")
 
@@ -1282,29 +1354,36 @@ class WritePlanner:
             if degradation.stopped:
                 if fresh and existing is not None and not degradation.values and self._row_unchanged(item, existing):
                     return self._receipt_for_row(identity_value, WriteOutcome.SKIPPED, existing)
-                return self._degraded_parent(item, source_inputs, write_gen, existing, outcome, degradation, kept=existing)
+                return (
+                    yield from self._degraded_parent(
+                        item, source_inputs, write_gen, child_gens, existing, outcome, degradation, kept=existing, fresh=fresh
+                    )
+                )
             if parent_skipped:
                 return self._unchanged_parent_receipt(identity_value, before)
-            return self._degraded_parent(item, source_inputs, write_gen, existing, outcome, degradation)
+            return (yield from self._degraded_parent(item, source_inputs, write_gen, child_gens, existing, outcome, degradation, fresh=fresh))
 
         outputs = {**reused, **_run_values(result)}
         pause = _run_pause(result)
         if pause is not None:
             provenances = self._rows.provenances_for_values({**item, **outputs}, pause)
-            return self._write_waiting_parent(
-                item,
-                source_inputs,
-                outputs,
-                provenances,
-                pause,
-                _pause_provenance(provenances, pause),
-                write_gen,
-                child_gens,
-                existing,
-                outcome,
+            return (
+                yield from self._write_waiting_parent(
+                    item,
+                    source_inputs,
+                    outputs,
+                    provenances,
+                    pause,
+                    _pause_provenance(provenances, pause),
+                    write_gen,
+                    child_gens,
+                    existing,
+                    outcome,
+                    fresh=fresh,
+                )
             )
 
-        unfinished = yield from self._insert_children(identity_value, outputs, child_gens, fresh)
+        unfinished = yield from self._insert_children(item, outputs, self._spec.children, child_gens, fresh)
         if parent_skipped and not unfinished:
             # The boundary re-ran, so its recorded count may have moved (a
             # stale or legacy stamp, or a set of distinct child identities that
@@ -1344,7 +1423,11 @@ class WritePlanner:
     ) -> tuple[dict[str, Any], dict[str, Any], bool, int]:
         existing = self._commit.read_one(self._spec.name, self._identity, identity_value)
         if existing is None:
-            raise KeyError(identity_value)
+            raise KeyError(
+                f"HyperTable row does not exist.\n\nIdentity: {self._identity}={identity_value!r}\n\n"
+                "Nothing from this call was written.\n\n"
+                "How to fix: insert the row before updating it, or use an existing identity."
+            )
         item: dict[str, Any] = {self._identity: identity_value}
         for column in self._spec.columns:
             if column.role not in ("source", "answer") or column.name not in existing:
@@ -1355,8 +1438,9 @@ class WritePlanner:
         for key, value in existing.items():
             if key not in spec_columns and not is_internal_column(key):
                 item[key] = normalize_value(value)
+        item.update(self._provenance.recorded_fan_outs(existing))
         item.update(changes)
-        derivation_inputs = {column.name for column in self._spec.columns if column.role in ("source", "answer")}
+        derivation_inputs = {column.name for column in self._spec.columns if column.role in ("source", "answer")}.union(self._spec.source_fan_outs)
         needs_rederive = any(key in derivation_inputs for key in changes)
         write_gen = self._commit.next_write_gen()
         return item, existing, needs_rederive, write_gen
@@ -1379,13 +1463,14 @@ class WritePlanner:
     def rederive_row(self, identity_value: str, sources: dict[str, Any]) -> WriteOperation:
         """Run one row's whole derivation again from its stored sources and answers, its children's too.
 
-        ``sources`` replaces the stored values it names; a name that is not a source is a ``ValueError``.
+        ``sources`` replaces the stored values it names, a dict the row brings for ``map_over`` included; without it that
+        dict's items come from the stored child rows. A name that is not a source is a ``ValueError``.
         Nothing stored is reused: no step is skipped because its inputs match, and no child row reconciles against
         its own row or a lineage donor. What was set on a child row after its birth (``_child_annotations``) is kept.
         A cache inside a component still answers unless the caller turns it off. ``KeyError`` when the row is not
         stored.
         """
-        known = [column.name for column in self._spec.columns if column.role == "source"]
+        known = [*(column.name for column in self._spec.columns if column.role == "source"), *self._spec.source_fan_outs]
         unknown = sorted(set(sources) - set(known))
         if unknown:
             raise ValueError(
@@ -1422,15 +1507,11 @@ class WritePlanner:
         finds damage, the ordinary write plan reaches the same
         ``ReconcileUnavailable`` -> ``_derived_parent`` repair ``insert()``
         already takes for that shape (``Provenance.next_reconcile_step``), so
-        both verbs give one damage one answer (#468). A child spec with no
-        boundary node is skipped: no ``<provenance>#<count>`` stamp is written
-        for it, so there is no recorded count to compare against.
+        both verbs give one damage one answer (#468).
         """
         identity_value = existing[self._identity]
         for child_spec in self._spec.children:
             if child_spec.child_graph is None or not child_spec.map_input:
-                continue
-            if self._provenance.boundary_node(child_spec) is None:
                 continue
             _, expected = split_boundary_provenance(existing.get(f"_provenance_{child_spec.map_input}"))
             if expected is None:
@@ -1458,7 +1539,11 @@ class WritePlanner:
             existing = existing_by_id.get(identity_value)
             if existing is None:
                 receipts.append((yield from self._insert_one(item, write_gen)))
-            elif self._row_unchanged(item, existing) and RowStatus.of_stored(existing) is RowStatus.COMPLETE:
+                continue
+            changed_names = item.keys() - {self._identity}
+            with contextlib.suppress(ChildItemsError):
+                item = {**item, **self._provenance.fan_out_sources(item, existing, parent=item[self._identity])}
+            if self._row_unchanged(item, existing) and RowStatus.of_stored(existing) is RowStatus.COMPLETE:
                 if self._provenance.row_missing_stamp(existing, RECIPE_COLUMN):
                     self._commit.refresh_missing_stamps(existing, self._rows, self._provenance)
                 if self._children_need_repair(existing):
@@ -1472,7 +1557,7 @@ class WritePlanner:
                 if self._row_unchanged(item, existing):
                     receipts.append((yield from self._insert_one(item, write_gen)))
                 else:
-                    changes = {key: value for key, value in item.items() if key != self._identity}
+                    changes = {key: value for key, value in item.items() if key in changed_names}
                     receipts.append((yield from self.update(identity_value, changes)))
 
         deleted = 0
@@ -1483,7 +1568,7 @@ class WritePlanner:
         return TableReceipt(tuple(receipts), deleted=deleted)
 
     def set_rows(self, where: _Predicate, fields: dict[str, Any]) -> int:
-        content_keys = {column.name for column in self._spec.columns if column.content_key}
+        content_keys = {column.name for column in self._spec.columns if column.content_key}.union(self._spec.source_fan_outs)
         blocked = sorted(content_keys.intersection(fields))
         if blocked:
             raise ValueError(
@@ -1531,6 +1616,14 @@ class WritePlanner:
                 continue
             values = self._provenance.stored_values(existing)
             item = {name: value for name, value in values.items() if name == self._identity or name not in derived_names}
+            try:
+                self._provenance.fan_out_sources(item, existing, parent=existing[self._identity])
+            except ChildItemsError as error:
+                if self._on_error == "raise":
+                    raise
+                error_text = f"{type(error).__name__}: {error}"
+                receipts.append(RowReceipt(str(existing[self._identity]), WriteOutcome.SKIPPED, RowStatus.ERROR, error=error_text))
+                continue
             source_inputs = self._source_inputs(item)
             stale_target_row = {key: normalize_value(value) for key, value in existing.items()}
             for target_column in self._provenance.node_columns(node):
@@ -1558,31 +1651,36 @@ class WritePlanner:
                     receipts.append(stopped_receipt(existing[self._identity], WriteOutcome.SKIPPED))
                     continue
                 receipts.append(
-                    self._degraded_parent(
-                        item,
-                        source_inputs,
-                        write_gen,
-                        existing,
-                        WriteOutcome.UPDATED,
-                        reconciled.degradation,
-                        provenances=reconciled.provenances,
-                        kept=existing,
+                    (
+                        yield from self._degraded_parent(
+                            item,
+                            source_inputs,
+                            write_gen,
+                            child_gens,
+                            existing,
+                            WriteOutcome.UPDATED,
+                            reconciled.degradation,
+                            provenances=reconciled.provenances,
+                            kept=existing,
+                        )
                     )
                 )
                 continue
             if isinstance(reconciled, _PausedConvergence):
                 receipts.append(
-                    self._write_waiting_parent(
-                        item,
-                        source_inputs,
-                        reconciled.outputs,
-                        reconciled.provenances,
-                        reconciled.pause,
-                        reconciled.provenance,
-                        write_gen,
-                        child_gens,
-                        existing,
-                        WriteOutcome.UPDATED,
+                    (
+                        yield from self._write_waiting_parent(
+                            item,
+                            source_inputs,
+                            reconciled.outputs,
+                            reconciled.provenances,
+                            reconciled.pause,
+                            reconciled.provenance,
+                            write_gen,
+                            child_gens,
+                            existing,
+                            WriteOutcome.UPDATED,
+                        )
                     )
                 )
                 continue
@@ -1606,7 +1704,7 @@ class WritePlanner:
                 self._commit.discard_children(existing[self._identity], child_gens)
                 receipts.append(stopped_receipt(existing[self._identity], WriteOutcome.SKIPPED))
                 continue
-            except DuplicateChildIdentityError as error:
+            except ChildItemsError as error:
                 if self._on_error == "raise":
                     raise
                 self._error_parent(item, source_inputs, write_gen, error, existing)

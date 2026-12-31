@@ -169,7 +169,6 @@ def test_routed_union_stamp_alternates_between_producers_on_unrelated_updates(tm
 
 
 class _Item(TypedDict):
-    item_id: str
     value: int
     positive_number: bool
 
@@ -179,9 +178,9 @@ def test_routed_reconcile_inside_a_child_graph_settles_the_child_row(tmp_path) -
     calls = {"split": 0, "choose": 0, "positive": 0, "negative": 0}
 
     @node(output_name="items")
-    def split(text: str, flag: bool) -> list[_Item]:
+    def split(text: str, flag: bool) -> dict[str, _Item]:
         calls["split"] += 1
-        return [_Item(item_id="a", value=len(text), positive_number=flag)]
+        return {"a": _Item(value=len(text), positive_number=flag)}
 
     @ifelse(when_true="positive", when_false="negative")
     def choose(positive_number: bool) -> bool:

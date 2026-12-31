@@ -23,7 +23,6 @@ def normalize(text: str, active: bool) -> str:
 
 
 class Page(TypedDict):
-    page_id: str
     text: str
 
 
@@ -35,8 +34,8 @@ class StructuralQuestion:
 
 
 @node(output_name="pages")
-def split_pages(text: str) -> list[Page]:
-    return [Page(page_id=f"p{index}", text=value) for index, value in enumerate(text.split("|"))]
+def split_pages(text: str) -> dict[str, Page]:
+    return {f"p{index}": Page(text=value) for index, value in enumerate(text.split("|"))}
 
 
 @node(output_name="indexed_text")

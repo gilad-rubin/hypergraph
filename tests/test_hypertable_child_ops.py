@@ -50,17 +50,13 @@ def transcribe(audio_path: str) -> str:
 
 
 class Utterance(TypedDict):
-    utterance_id: str
     text: str
     speaker: str
 
 
 @node(output_name="utterances")
-def split_utterances(transcript: str) -> list[Utterance]:
-    return [
-        Utterance(utterance_id="u0", text="hello", speaker="Alice"),
-        Utterance(utterance_id="u1", text="world", speaker="Bob"),
-    ]
+def split_utterances(transcript: str) -> dict[str, Utterance]:
+    return {"u0": Utterance(text="hello", speaker="Alice"), "u1": Utterance(text="world", speaker="Bob")}
 
 
 process_utterance = Graph([clean, embed_text], name="process_utterance")

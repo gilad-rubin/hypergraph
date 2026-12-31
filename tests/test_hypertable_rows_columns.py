@@ -45,8 +45,8 @@ def embed(clean: str) -> list[float]:
 
 
 @node(output_name="pages")
-def split_pages(text: str) -> list[dict]:
-    return [{"page_id": f"p{index}", "page_text": part} for index, part in enumerate(text.split())]
+def split_pages(text: str) -> dict[str, dict]:
+    return {f"p{index}": {"page_text": part} for index, part in enumerate(text.split())}
 
 
 @node(output_name="loud")

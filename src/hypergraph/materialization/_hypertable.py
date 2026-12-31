@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from contextvars import ContextVar, Token
 from dataclasses import replace
 from functools import partial
@@ -39,6 +39,8 @@ from hypergraph.materialization._schema import (
     python_type_to_arrow,
     refuse_computed_columns,
     require_public_changes,
+    require_row_identity,
+    table_fan_outs,
 )
 from hypergraph.materialization._types import (
     ErroredRow,
@@ -186,7 +188,7 @@ class ChildTable:
         key = (PARENT_LINK_COLUMN, self._spec.identity)
         return self._parent._declared_columns.newest_rows(self._spec.name, key, child_predicates, limit=limit, columns=columns)
 
-    def get(self, parent_id: str, child_id: str) -> dict[str, Any] | None:
+    def get(self, parent_id: str, child_id: str | int) -> dict[str, Any] | None:
         rows = self._matching_rows([(PARENT_LINK_COLUMN, "eq", parent_id), (self._spec.identity, "eq", child_id)])
         return self._public_row(rows[0]) if rows else None
 
@@ -199,7 +201,7 @@ class ChildTable:
         columns: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Return public child rows matching ``where``; ``columns`` reads and returns only those columns."""
-        check_public_columns(columns)
+        columns = check_public_columns(columns)
         physical = None
         if columns is not None:
             held = [name for name in columns if name != self._parent._identity]
@@ -340,7 +342,7 @@ class HyperTable:
                 "How to fix: add a derivation node, or use hypergraph.materialization.Table "
                 "for a durable table without derivation."
             )
-        self._map_over_nodes = [node for node in graph_nodes if getattr(node, "_map_config", None)]
+        self._map_over_nodes = table_fan_outs(graph, identity)
         if self._map_over_nodes:
             plain_nodes = [node for node in graph_nodes if node not in self._map_over_nodes]
             self._graph = Graph(plain_nodes, name=graph.name)
@@ -738,7 +740,7 @@ class HyperTable:
 
     def _count_stale_columns(self, row: dict[str, Any], counts: dict[str, int], spec: TableSpec | None = None) -> None:
         """Attribute a stale row to the specific columns whose provenance no longer matches."""
-        values = self._provenance_policy.stored_values(row)
+        values = self._provenance_policy.stored_values(row, spec)
         for node in self._provenance_policy.nodes_in_dependency_order(spec):
             prov = self._provenance_policy.node_provenance(node, values, spec)
             for c in self._provenance_policy.node_columns(node, spec):
@@ -748,12 +750,17 @@ class HyperTable:
     def _child_status(self, child_spec: TableSpec) -> TableStatus:
         rows = _dedup_child_rows(self._store.read_rows(child_spec.name), child_spec.identity)
         stale_column_counts: dict[str, int] = {}
+        recipe = self._provenance_policy.current_child_recipe_fingerprint(child_spec)
+
+        def current_fingerprint(row: Mapping[str, object]) -> object:
+            if row.get(RECIPE_COLUMN) == recipe:
+                return row.get("_row_fingerprint")
+            return self._provenance_policy.child_fingerprint(self._provenance_policy.child_source_inputs(row, child_spec), child_spec)
+
         counts = self._classify_rows(
             rows,
             identity=child_spec.identity,
-            fingerprint_of=lambda row: self._provenance_policy.child_fingerprint(
-                self._provenance_policy.child_source_inputs(row, child_spec), child_spec
-            ),
+            fingerprint_of=current_fingerprint,
             on_stale=lambda row: self._count_stale_columns(row, stale_column_counts, spec=child_spec),
         )
         return TableStatus(table=child_spec.name, stale_columns=tuple(sorted(stale_column_counts.items())), **counts)
@@ -866,7 +873,7 @@ class HyperTable:
 
     def rows(self, where: Any = None, *, limit: int | None = None, columns: list[str] | None = None) -> list[dict[str, Any]]:
         """Return public rows matching a store predicate; ``columns`` reads and returns only those columns."""
-        check_public_columns(columns)
+        columns = check_public_columns(columns)
         self._ensure_analyzed()
         rows = self._newest_rows(_where_predicate(where), limit=limit, columns=columns)
         return self._store._project_rows([_public_row(row, self._spec) for row in rows], columns)
@@ -1028,6 +1035,7 @@ class HyperTable:
     ) -> RowReceipt | TableReceipt | Awaitable[RowReceipt | TableReceipt]:
         self._ensure_analyzed()
         items = self._insert_items(*args, **kwargs)
+        items = require_row_identity("HyperTable.insert()", self._identity, items)
         single = not (args and isinstance(args[0], list))
         operation = self._write_planner.insert(items)
         if self._is_async_runner():
@@ -1053,6 +1061,7 @@ class HyperTable:
     def update(self, identity_value: str, **changes: Any) -> RowReceipt | Awaitable[RowReceipt]:
         """Update a row's sources, answers or metadata; a changed source re-derives what depends on it.
 
+        A dict the row brings for ``map_over`` adds, changes and retires child rows by key; left out, they stay.
         A column a node computes is refused with ``ValueError``.
         """
         self._ensure_analyzed()
@@ -1088,8 +1097,8 @@ class HyperTable:
         # The cascade delete is one store-IO step; same execution policy.
         await self._run_write_step_async(partial(self._write_planner.delete, identity_value))
 
-    def sync(self, items: list[dict[str, Any]]) -> TableReceipt | Awaitable[TableReceipt]:
-        """Reconcile: insert new, update changed, delete missing, skip unchanged.
+    def sync(self, items: Iterable[Mapping[str, object]]) -> TableReceipt | Awaitable[TableReceipt]:
+        """Reconcile: insert new, update changed, delete missing, skip unchanged. ``items`` is read once, so it may be an iterator.
 
         Unchanged parents self-repair child damage (#204, #314): sync()
         inspects each child table once per unchanged parent row — recorded
@@ -1108,6 +1117,7 @@ class HyperTable:
         derives nothing and stays ``SKIPPED`` too.
         """
         self._ensure_analyzed()
+        items = require_row_identity("HyperTable.sync()", self._identity, items)
         operation = self._write_planner.sync(items)
         if self._is_async_runner():
             return self._drive_async(operation)

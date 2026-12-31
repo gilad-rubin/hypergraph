@@ -282,7 +282,7 @@ def test_lists_of_two_lengths_are_kept_by_sqlite_and_refused_whole_by_lancedb(st
         table.append(batch)
         assert table.rows() == batch
         return
-    with pytest.raises(pa.ArrowInvalid, match="Length of item not correct"):
+    with pytest.raises(TypeError, match=r"in column 'emb' of table 'upload'"):
         table.append(batch)
     assert table.count() == 0
     valid = next(row for row in batch if row["emb"])
@@ -709,9 +709,9 @@ def test_a_lancedb_vector_of_another_length_changes_nothing(tmp_path):
     table.append([{"upload_id": "u1", "emb": [0.1, 0.2]}, {"upload_id": "u2"}])
     before = _stored(store)
 
-    with pytest.raises(pa.ArrowInvalid, match="Length of item not correct"):
+    with pytest.raises(TypeError, match=r"in column 'emb' of table 'upload'"):
         table.update_many({"u1": {"emb": [0.3, 0.4]}, "u2": {"emb": [0.1, 0.2, 0.3]}})
-    with pytest.raises(pa.ArrowInvalid, match="Length of item not correct"):
+    with pytest.raises(TypeError, match=r"in column 'summary' of table 'upload'"):
         table.update_many({"u1": {"summary": [0.3, 0.4]}, "u2": {"summary": [0.1, 0.2, 0.3]}})
 
     assert _stored(store) == before

@@ -17,7 +17,6 @@ CALLS: Counter[str] = Counter()
 
 
 class Page(TypedDict):
-    page_id: str
     page_number: int
     page_text: str
 
@@ -41,9 +40,9 @@ def label(station: str) -> str:
 
 
 @node(output_name="pages")
-def split_pages(text: str, version: str) -> list[Page]:
+def split_pages(text: str, version: str) -> dict[str, Page]:
     CALLS["split"] += 1
-    return [Page(page_id=f"{version}_p{i}", page_number=i, page_text=part) for i, part in enumerate(text.split("|"))]
+    return {f"{version}_p{i}": Page(page_number=i, page_text=part) for i, part in enumerate(text.split("|"))}
 
 
 @node(output_name="locator")

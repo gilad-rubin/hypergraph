@@ -27,6 +27,7 @@ from hypergraph import Graph, node
 from hypergraph.materialization import RowStatus, TableStore, WriteOutcome
 from hypergraph.materialization._provenance import split_boundary_provenance
 from hypergraph.runners import SyncRunner
+from tests.test_hypertable_child_identity_refusal import by_content
 
 
 class MemoryStore(TableStore):
@@ -81,7 +82,6 @@ def _matches(row: dict[str, Any], where) -> bool:
 
 
 class Utterance(TypedDict):
-    utterance_id: str
     text: str
 
 
@@ -96,9 +96,9 @@ def clean(text: str) -> str:
 
 
 @node(output_name="utterances")
-def split_words(text: str) -> list[Utterance]:
+def split_words(text: str) -> dict[str, Utterance]:
     executions["split"] += 1
-    return [Utterance(utterance_id=f"u{i}", text=word) for i, word in enumerate(text.split())]
+    return {f"u{i}": Utterance(text=word) for i, word in enumerate(text.split())}
 
 
 @node(output_name="clean_word")
@@ -309,17 +309,9 @@ def test_an_unknown_stored_status_is_refused_with_a_clear_message():
 
 
 @node(output_name="utterances")
-def split_words_by_content(text: str) -> list[Utterance]:
+def split_words_by_content(text: str) -> dict[str, Utterance]:
     executions["split"] += 1
-    return [Utterance(utterance_id=word, text=word) for word in text.split()]
-
-
-@node(output_name="utterances")
-def split_words_without_identity(text: str) -> list[dict[str, str]]:
-    """The first item carries an explicit empty identity; the rest carry none."""
-    executions["split"] += 1
-    first, *rest = text.split()
-    return [{"utterance_id": "", "text": first}, *({"text": word} for word in rest)]
+    return by_content(text.split(), Utterance)
 
 
 def _content_identity_table(store, splitter=split_words_by_content):
@@ -397,28 +389,12 @@ def test_the_recorded_child_count_is_the_item_count_of_every_accepted_write(text
         assert _recorded_child_count(store) == len({row["utterance_id"] for row in store.rows["utterance"]})
 
 
-def test_items_without_the_identity_field_collide_on_the_empty_identity_and_are_refused():
-    """Failure path: an item that does not carry the child identity keys as
-    the empty identity, exactly as the deduplicating read does, so it collides
-    with an item that carries ``""`` explicitly. The write is refused with a
-    message that says the field is missing, instead of storing one row for
-    both."""
-
-    store = MemoryStore()
-    receipt = _content_identity_table(store, split_words_without_identity).insert(doc_id="d1", text="alpha beta")
-
-    assert receipt.status.value == "error"
-    assert "got two items with no utterance_id under parent 'd1': the field is missing or empty on both" in receipt.error
-    assert executions["child"] == 0
-    assert store.rows["utterance"] == []
-
-
 @node(output_name=("utterances", "word_count"))
-def split_words_by_content_counting(text: str) -> tuple[list[Utterance], int]:
+def split_words_by_content_counting(text: str) -> tuple[dict[str, Utterance], int]:
     """The fan-out boundary ALSO produces the stored parent column ``word_count``."""
     executions["split"] += 1
     words = text.split()
-    return [Utterance(utterance_id=word, text=word) for word in words], len(words)
+    return by_content(words, Utterance), len(words)
 
 
 @pytest.mark.parametrize(
@@ -441,7 +417,7 @@ def test_a_legacy_row_whose_stored_children_collided_becomes_an_error_row(splitt
 
     store = MemoryStore()
     with monkeypatch.context() as before_the_refusal:
-        before_the_refusal.setattr("hypergraph.materialization._writes.refuse_colliding_identities", lambda *args, **kwargs: None)
+        before_the_refusal.setattr(f"{__name__}.by_content", lambda words, item: {word: item(text=word) for word in words})
         _content_identity_table(store, splitter).insert(doc_id="d1", text="alpha beta alpha")
     parent = _parent_row(store)
     assert RowStatus.of_stored(parent) is RowStatus.COMPLETE

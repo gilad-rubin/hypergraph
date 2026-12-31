@@ -28,7 +28,6 @@ def store():
 
 
 class Utterance(TypedDict):
-    utterance_id: str
     text: str
 
 
@@ -36,8 +35,8 @@ call_count: dict[str, int] = {}
 
 
 @node(output_name="utterances")
-def split_words(text: str) -> list[Utterance]:
-    return [Utterance(utterance_id=f"u{i}", text=word) for i, word in enumerate(text.split())]
+def split_words(text: str) -> dict[str, Utterance]:
+    return {f"u{i}": Utterance(text=word) for i, word in enumerate(text.split())}
 
 
 @node(output_name="clean_text")

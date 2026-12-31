@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
@@ -15,6 +16,27 @@ RowOperator = Literal["eq", "ne", "lt", "lte", "gt", "gte", "in"]
 RowPredicate = Sequence[tuple[str, RowOperator, Any]]
 
 _PHYSICAL_ROLES = ("identity", "parent_link", "source", "derived", "internal")
+
+
+def _plain(value: Any) -> Any:
+    """numpy scalars and arrays as plain Python, without importing numpy."""
+    # A numpy value cannot exist unless numpy was imported. The import statement
+    # (not the sys.modules entry) waits out another thread's import in progress.
+    if sys.modules.get("numpy") is not None:
+        import numpy as np
+
+        if isinstance(value, np.ndarray):
+            return value.tolist()
+        if isinstance(value, np.generic):
+            return value.item()
+    if isinstance(value, (bytearray, memoryview)):
+        return bytes(value)
+    return value
+
+
+def _short(value: Any) -> str:
+    text = repr(value)
+    return text if len(text) <= 60 else text[:57] + "..."
 
 
 def _physical_columns(spec: Any) -> list[tuple[str, pa.DataType]]:
@@ -231,6 +253,11 @@ class TableStore(ABC):
         this to return it.
         """
         return []
+
+    def column_type(self, table_name: str, column: str) -> pa.DataType | None:
+        """The Arrow type a stored column is declared with, rows or none. ``None``: no such table or column, or, as this
+        default says, the store does not know. HyperTable asks it how a child table keeps its identities."""
+        return None
 
     def search(
         self,

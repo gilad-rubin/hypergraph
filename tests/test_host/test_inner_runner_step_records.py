@@ -129,8 +129,8 @@ def paged_ingest_graph(tmp_path, *, pages: int, page_max_concurrency: int) -> Gr
     page_recipe = Graph([render_page, measure], name="page_recipe")
 
     @node(output_name="pages")
-    def split_pages(source: str) -> list[Page]:
-        return [{"page_id": f"{source}-p{index}", "page": f"{source}-p{index}"} for index in range(pages)]
+    def split_pages(source: str) -> dict[str, Page]:
+        return {f"{source}-p{index}": {"page": f"{source}-p{index}"} for index in range(pages)}
 
     table = Graph(
         [split_pages, page_recipe.as_node(name="derive_page").map_over("pages", identity="page_id")],

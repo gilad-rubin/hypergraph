@@ -377,14 +377,13 @@ class _FanoutItem(TypedDict):
     """Mapped item whose fields ``page_text``/``page_number`` name inner
     inputs the fan-out edge re-routes to; ``item_id`` is the identity."""
 
-    item_id: str
     page_text: str
     page_number: int
 
 
 @_node(output_name="items")
-def _produce_fanout_items(source: str) -> list[_FanoutItem]:
-    return [_FanoutItem(item_id="i0", page_text=source, page_number=1)]
+def _produce_fanout_items(source: str) -> dict[str, _FanoutItem]:
+    return {"i0": _FanoutItem(page_text=source, page_number=1)}
 
 
 @_node(output_name="embedding")
@@ -446,8 +445,8 @@ def _mounted_table_ir():
     store = LanceDBStore(tempfile.mkdtemp() + "/store")
 
     @_node(output_name="pages")
-    def build_pages(source: str) -> list[_FanoutItem]:
-        return [_FanoutItem(item_id="i0", page_text=source, page_number=1)]
+    def build_pages(source: str) -> dict[str, _FanoutItem]:
+        return {"i0": _FanoutItem(page_text=source, page_number=1)}
 
     child = Graph([_embed_two_fields], name="proc").as_node(name="derive").map_over("pages", identity="item_id")
     table = Graph([build_pages, child], name="recipe").as_table(identity="doc_id", store=store)

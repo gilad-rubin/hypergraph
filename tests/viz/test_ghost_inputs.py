@@ -726,8 +726,8 @@ def _make_table():
     from hypergraph.materialization._lancedb_store import LanceDBStore
 
     @node(output_name="items")
-    def produce_items(source: str) -> list[dict]:
-        return [{"item_id": "i0", "text": source}]
+    def produce_items(source: str) -> dict[str, dict]:
+        return {"i0": {"text": source}}
 
     @node(output_name="clean_text")
     def clean(text: str) -> str:

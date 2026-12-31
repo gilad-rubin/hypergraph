@@ -16,6 +16,7 @@ from hypergraph.materialization._schema import (
     is_internal_column,
     python_type_to_arrow,
     require_public_changes,
+    require_row_identity,
 )
 from hypergraph.materialization._table_store import TableStore
 from hypergraph.materialization._types import RowReceipt, RowStatus, TableReceipt, WriteOutcome
@@ -111,6 +112,7 @@ class Table:
     def append(self, *args: Any, **kwargs: Any) -> RowReceipt | TableReceipt:
         """Append in one write the rows whose identities are absent; one already stored, or earlier in the list, is skipped."""
         items, single = self._items(*args, **kwargs)
+        items = require_row_identity("Table.append()", self._identity, items)
         present = {
             row[self._identity]
             for lookup in _key_lookups(items, (self._identity,))
@@ -197,7 +199,7 @@ class Table:
 
     def rows(self, where: Any = None, *, limit: int | None = None, columns: list[str] | None = None) -> list[dict[str, Any]]:
         """Stored rows matching ``where``; ``columns`` reads and returns only those columns."""
-        check_public_columns(columns)
+        columns = check_public_columns(columns)
         rows = read_newest_rows(self._store, self.table_name, (self._identity,), _predicate(where), limit=limit, columns=columns)
         public = [{name: normalize_value(value) for name, value in row.items() if not is_internal_column(name)} for row in rows]
         return self._store._project_rows(public, columns)

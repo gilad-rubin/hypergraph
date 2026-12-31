@@ -169,6 +169,12 @@ complete current column-name list.
 Override `column_names()` when the backend can inspect its schema. Returning
 `[]` is the base fallback.
 
+Override `column_type()` too when the backend declares its column types. It returns
+the PyArrow type of one stored column, also in a table without rows, and `None` for a
+column it does not have. HyperTable asks it before it writes child rows, to refuse
+`int` keys for a text identity column and the reverse. For a store that returns
+`None`, HyperTable looks at one stored key, so a table without rows is not checked.
+
 Projection is optional to push down. A store that accepts `columns=` on both
 read methods advertises projection automatically. Otherwise HyperTable reads
 full rows and uses `TableStore._project_rows()`. `rows(columns=...)` reaches

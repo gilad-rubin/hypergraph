@@ -88,7 +88,6 @@ def _matches(row: dict[str, Any], where) -> bool:
 
 
 class Utterance(TypedDict):
-    utterance_id: str
     text: str
 
 
@@ -103,9 +102,9 @@ def clean(text: str) -> str:
 
 
 @node(output_name="utterances")
-def split_words(text: str) -> list[Utterance]:
+def split_words(text: str) -> dict[str, Utterance]:
     executions["split"] += 1
-    return [Utterance(utterance_id=f"u{i}", text=word) for i, word in enumerate(text.split())]
+    return {f"u{i}": Utterance(text=word) for i, word in enumerate(text.split())}
 
 
 @node(output_name="clean_word")
@@ -341,11 +340,11 @@ appended_words: list[str] = []  # lets one input split differently between runs 
 
 
 @node(output_name=("utterances", "word_count"))
-def split_words_counting(text: str) -> tuple[list[Utterance], int]:
+def split_words_counting(text: str) -> tuple[dict[str, Utterance], int]:
     """The fan-out boundary ALSO produces the stored parent column ``word_count``."""
     executions["split"] += 1
     words = text.split() + appended_words
-    return [Utterance(utterance_id=f"u{i}", text=word) for i, word in enumerate(words)], len(words)
+    return {f"u{i}": Utterance(text=word) for i, word in enumerate(words)}, len(words)
 
 
 def _counting_table(store, *, runner=None, on_error="store"):
@@ -781,11 +780,11 @@ async def test_async_counting_boundary_repair_that_changed_a_parent_value_is_a_h
 
 
 @node(output_name=("utterances", "title"))
-def split_words_titled(text: str) -> tuple[list[Utterance], str]:
+def split_words_titled(text: str) -> tuple[dict[str, Utterance], str]:
     """A counting boundary whose parent column LanceDB can store (``str``)."""
     executions["split"] += 1
     words = text.split()
-    return [Utterance(utterance_id=f"u{i}", text=word) for i, word in enumerate(words)], words[0]
+    return {f"u{i}": Utterance(text=word) for i, word in enumerate(words)}, words[0]
 
 
 @node(output_name="embedding")

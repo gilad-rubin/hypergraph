@@ -18,13 +18,13 @@ from hypergraph.materialization import (
     MaterializedArtifact,
 )
 from hypergraph.runners import SyncRunner
+from tests.test_hypertable_child_identity_refusal import by_content
 from tests.test_hypertable_partial_rows import StopControl
 
 CALLS: defaultdict[str, int] = defaultdict(int)
 
 
 class Chunk(TypedDict):
-    chunk_id: str
     chunk_text: str
 
 
@@ -75,8 +75,8 @@ def parse_pages(text: str) -> str:
 
 
 @node(output_name="chunks")
-def chunk_pages(pages_text: str, chunker: Chunker) -> list[Chunk]:
-    return [Chunk(chunk_id=f"c-{index}", chunk_text=part) for index, part in enumerate(chunker.split(pages_text))]
+def chunk_pages(pages_text: str, chunker: Chunker) -> dict[str, Chunk]:
+    return {f"c-{index}": Chunk(chunk_text=part) for index, part in enumerate(chunker.split(pages_text))}
 
 
 @node(output_name="normalized")
@@ -257,8 +257,8 @@ def test_identical_full_recipe_derives_nothing(store: LanceDBStore) -> None:
 
 
 @node(output_name="chunks")
-def chunk_pages_by_content(pages_text: str, chunker: Chunker) -> list[Chunk]:
-    return [Chunk(chunk_id=part, chunk_text=part) for part in chunker.split(pages_text)]
+def chunk_pages_by_content(pages_text: str, chunker: Chunker) -> dict[str, Chunk]:
+    return by_content(chunker.split(pages_text), lambda text: Chunk(chunk_text=text))
 
 
 def content_id_recipe() -> Graph:
@@ -305,13 +305,12 @@ def test_a_repeated_chunk_identity_is_refused_by_the_branch(store: LanceDBStore)
 
 
 class Token(TypedDict):
-    token_id: str
     token_text: str
 
 
 @node(output_name="tokens")
-def tokens_by_content(pages_text: str) -> list[Token]:
-    return [Token(token_id=word, token_text=word) for word in pages_text.replace("|", " ").split()]
+def tokens_by_content(pages_text: str) -> dict[str, Token]:
+    return by_content(pages_text.replace("|", " ").split(), lambda text: Token(token_text=text))
 
 
 @node(output_name="token_label")
@@ -484,8 +483,8 @@ def _stoppable_recipe(control: StopControl, *, separator: str = " ", model: str 
         return text.strip()
 
     @node(output_name="chunks")
-    def split(body: str, separator: str) -> list[Chunk]:
-        return [Chunk(chunk_id=f"c-{index}", chunk_text=part) for index, part in enumerate(body.split(separator))]
+    def split(body: str, separator: str) -> dict[str, Chunk]:
+        return {f"c-{index}": Chunk(chunk_text=part) for index, part in enumerate(body.split(separator))}
 
     @node(output_name="normalized")
     def normalize(chunk_text: str) -> str:

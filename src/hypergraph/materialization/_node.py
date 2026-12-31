@@ -29,7 +29,7 @@ class MaterializationNode(HyperNode):
 
         self.table = table
         self.name = name or spec.name
-        self._local_inputs = (spec.identity, *(column.name for column in spec.columns if column.role == "source"))
+        self._local_inputs = (spec.identity, *(column.name for column in spec.columns if column.role == "source"), *spec.source_fan_outs)
         self.inputs = self._local_inputs
         self.outputs = (output_name,)
         self._rename_history = []

@@ -1,4 +1,4 @@
-"""A root step may read the list a ``map_over`` fans out, though no row stores that list."""
+"""A root step may read the dict a ``map_over`` fans out, though no row stores that dict."""
 
 from __future__ import annotations
 
@@ -23,33 +23,33 @@ def make_title(text: str) -> str:
 
 
 @node(output_name="items")
-def produce_items(text: str) -> list[dict]:
+def produce_items(text: str) -> dict[str, dict]:
     CALLS["produce"] += 1
-    return [{"item_id": f"i{i}", "body": part} for i, part in enumerate(text.split("|"))]
+    return {f"i{i}": {"body": part} for i, part in enumerate(text.split("|"))}
 
 
 @node(output_name="items")
-def produce_reversed(text: str) -> list[dict]:
+def produce_reversed(text: str) -> dict[str, dict]:
     CALLS["produce"] += 1
-    return [{"item_id": f"i{i}", "body": part} for i, part in enumerate(reversed(text.split("|")))]
+    return {f"i{i}": {"body": part} for i, part in enumerate(reversed(text.split("|")))}
 
 
 @node(output_name="opening")
-def take_opening(items: list) -> str:
+def take_opening(items: dict) -> str:
     CALLS["opening"] += 1
-    return items[0]["body"]
+    return items["i0"]["body"]
 
 
 @node(output_name="opening")
-def take_loud_opening(items: list) -> str:
+def take_loud_opening(items: dict) -> str:
     CALLS["opening"] += 1
-    return items[0]["body"].upper()
+    return items["i0"]["body"].upper()
 
 
 @node(output_name="opening")
-def take_opening_defaulted(items: list = ()) -> str:
+def take_opening_defaulted(items: dict | None = None) -> str:
     CALLS["opening"] += 1
-    return items[0]["body"] if items else "no items"
+    return items["i0"]["body"] if items else "no items"
 
 
 @node(output_name="summary")
@@ -59,7 +59,7 @@ def summarize_doc(metadata: str, opening: str) -> str:
 
 
 @node(output_name="summary")
-def summarize_items(metadata: str, items: list) -> str:
+def summarize_items(metadata: str, items: dict) -> str:
     CALLS["summary"] += 1
     return f"{metadata}/{len(items)}"
 
@@ -152,7 +152,7 @@ def test_a_list_made_from_a_computed_column_is_followed_whatever_the_order_of_th
         return raw.strip()
 
     @node(output_name="headline")
-    def headline(title: str, items: list) -> str:
+    def headline(title: str, items: dict) -> str:
         CALLS["headline"] += 1
         return f"{title}:{len(items)}"
 
@@ -201,12 +201,12 @@ def test_a_step_that_reads_the_list_and_a_source_itself(store):
 
 def test_several_child_tables_and_a_list_made_from_another_list(store):
     @node(output_name="parts")
-    def split_items(items: list) -> list[dict]:
+    def split_items(items: dict) -> dict[str, dict]:
         CALLS["parts"] += 1
-        return [{"part_id": f"{item['item_id']}_{letter}", "body": letter} for item in items for letter in item["body"]]
+        return {f"{item_id}_{letter}": {"body": letter} for item_id, item in items.items() for letter in item["body"]}
 
     @node(output_name="part_count")
-    def count_parts(parts: list) -> int:
+    def count_parts(parts: dict) -> int:
         CALLS["part_count"] += 1
         return len(parts)
 
@@ -214,9 +214,9 @@ def test_several_child_tables_and_a_list_made_from_another_list(store):
     copies = Graph([whisper], name="copies").as_node().map_over("items", identity="copy_id")
 
     @node(output_name="items")
-    def produce(text: str) -> list[dict]:
+    def produce(text: str) -> dict[str, dict]:
         CALLS["produce"] += 1
-        return [{"item_id": f"i{i}", "copy_id": f"c{i}", "body": part} for i, part in enumerate(text.split("|"))]
+        return {f"i{i}": {"body": part} for i, part in enumerate(text.split("|"))}
 
     table = _table(store, produce, split_items, SHOUTS, parts, copies, take_opening, count_parts, summarize_doc)
     table.insert(doc_id="d1", text="ab|c", metadata="m1")
@@ -239,8 +239,8 @@ def test_a_list_whose_step_a_gate_chooses_follows_the_gate_and_the_chosen_step(s
         return noted
 
     @node(output_name="items")
-    def produce_noted(note: str) -> list[dict]:
-        return [{"item_id": "i0", "body": note}]
+    def produce_noted(note: str) -> dict[str, dict]:
+        return {"i0": {"body": note}}
 
     table = _table(store, is_noted, produce_items, produce_noted, SHOUTS, take_opening, summarize_doc)
     table.insert(doc_id="d1", text="alpha|beta", note="gamma", metadata="m1", noted=False)
@@ -276,9 +276,9 @@ def test_a_list_step_that_runs_again_reaches_its_readers_and_its_child_rows_alik
         return on
 
     @node(output_name="items")
-    def produce_counted(text: str) -> list[dict]:
+    def produce_counted(text: str) -> dict[str, dict]:
         CALLS["produce"] += 1
-        return [{"item_id": f"i{i}", "body": f"{text}{CALLS['produce']}"} for i in range(2)]
+        return {f"i{i}": {"body": f"{text}{CALLS['produce']}"} for i in range(2)}
 
     table = _table(store, *[is_on] * gated, label, produce_counted, SHOUTS, take_opening, summarize_doc)
     table.insert(doc_id="d1", text="alpha", metadata="m1", station="north", **{"on": True} if gated else {})
@@ -314,7 +314,7 @@ def test_a_step_with_no_column_behind_a_gate_reads_the_list(store):
         return on
 
     @node
-    def notify(items: list) -> None:
+    def notify(items: dict) -> None:
         seen.append(len(items))
 
     table = _table(store, is_on, produce_items, SHOUTS, notify, label)
@@ -352,8 +352,8 @@ async def test_an_answer_leaves_a_list_that_a_gate_turned_off_alone(store, other
         return enabled
 
     @node(output_name="decision")
-    def decide_on_items(answer: str, items: list = ()) -> str:
-        return f"{answer}:{len(items)}"
+    def decide_on_items(answer: str, items: dict | None = None) -> str:
+        return f"{answer}:{len(items or ())}"
 
     table = _table(store, is_enabled, produce_items, SHOUTS, ask, decide_on_items, label, runner=AsyncRunner())
     receipt = await table.insert(doc_id="d1", text="alpha|beta", metadata="ok?", station="north", enabled=False)
@@ -371,10 +371,10 @@ async def test_an_answer_keeps_what_its_question_showed_when_that_step_also_retu
         return enabled
 
     @node(output_name=("items", "summary"))
-    def analyse(text: str) -> tuple[list[dict], str]:
+    def analyse(text: str) -> tuple[dict[str, dict], str]:
         CALLS["analyse"] += 1
         version = f"v{CALLS['analyse']}"
-        return [{"item_id": "i0", "body": f"{text} {version}"}], f"summary {version}"
+        return {"i0": {"body": f"{text} {version}"}}, f"summary {version}"
 
     @interrupt(answer_name="approval")
     def approve(summary: str) -> Approval:
@@ -414,9 +414,9 @@ async def test_a_new_answer_of_a_complete_row_keeps_the_child_rows_beside_it(sto
 
 async def test_a_list_made_from_the_answer_is_replaced_by_a_new_answer_and_then_left_alone(store):
     @node(output_name="items")
-    def split_answer(answer: str) -> list[dict]:
+    def split_answer(answer: str) -> dict[str, dict]:
         CALLS["produce"] += 1
-        return [{"item_id": f"i{i}", "body": part} for i, part in enumerate(answer.split("|"))]
+        return {f"i{i}": {"body": part} for i, part in enumerate(answer.split("|"))}
 
     table = _table(store, ask, split_answer, SHOUTS, label, runner=AsyncRunner())
     await table.insert(doc_id="d1", metadata="ok?", station="north", answer="alpha|beta")
@@ -442,9 +442,9 @@ async def test_a_list_that_a_question_kept_from_running_is_made_by_the_next_writ
 
 
 @node(output_name="decision")
-def decide_counted(answer: str, items: list = ()) -> str:
+def decide_counted(answer: str, items: dict | None = None) -> str:
     CALLS["decide"] += 1
-    return f"{answer}:{len(items)}"
+    return f"{answer}:{len(items or ())}"
 
 
 @node(output_name="draft")
@@ -460,8 +460,8 @@ def approve_draft(draft: str) -> Approval:
 
 
 @node(output_name="published")
-def publish_counted(draft: str, approval: str, items: list = ()) -> str:
-    return f"{draft}: {approval}: {len(items)}"
+def publish_counted(draft: str, approval: str, items: dict | None = None) -> str:
+    return f"{draft}: {approval}: {len(items or ())}"
 
 
 def _gate(when_true, when_false):
@@ -520,9 +520,9 @@ async def test_an_approval_never_moves_to_a_draft_it_was_not_given_for(store, to
 
 async def test_an_approval_with_another_source_asks_again_when_the_list_step_also_makes_what_it_was_about(store):
     @node(output_name=("items", "draft"))
-    def analyse(text: str) -> tuple[list[dict], str]:
+    def analyse(text: str) -> tuple[dict[str, dict], str]:
         CALLS["draft"] += 1
-        return [{"item_id": "i0", "body": text}], f"draft v{CALLS['draft']}"
+        return {"i0": {"body": text}}, f"draft v{CALLS['draft']}"
 
     @node(output_name="published")
     def publish(draft: str, approval: str) -> str:
@@ -555,8 +555,8 @@ async def test_an_unrelated_write_keeps_the_answers_of_a_chain_of_questions(stor
         return Approval(prompt=f"after {answer}")
 
     @node(output_name="decision")
-    def decide_both(answer: str, second: str, items: list = ()) -> str:
-        return f"{answer}/{second}:{len(items)}"
+    def decide_both(answer: str, second: str, items: dict | None = None) -> str:
+        return f"{answer}/{second}:{len(items or ())}"
 
     table = _table(store, produce_items, SHOUTS, ask, ask_second, decide_both, label, runner=AsyncRunner())
     await table.insert(doc_id="d1", text="alpha|beta", metadata="ok?", station="north")
@@ -961,8 +961,8 @@ def test_a_gate_and_the_steps_it_chooses_read_what_an_earlier_step_returns_now(s
     row = {"body": "alphabet"} | ({} if reader == "gate" else {"enabled": True})
 
     @node(output_name="items")
-    def one_item(body: str) -> list[dict]:
-        return [{"item_id": "i0", **row, "body": body}]
+    def one_item(body: str) -> dict[str, dict]:
+        return {"i0": {**row, "body": body}}
 
     prints = Graph(steps, name="prints").as_node().map_over("items", identity="item_id")
     table = _table(store, *([one_item, prints] if on_child else steps))
@@ -979,10 +979,10 @@ def test_a_gate_and_the_steps_it_chooses_read_what_an_earlier_step_returns_now(s
 @pytest.mark.parametrize("on_error", ["store", "raise"])
 async def test_a_step_that_fails_after_the_answer_does_not_lose_it(store, on_error):
     @node(output_name="decision")
-    def decide_once_it_works(answer: str, items: list = ()) -> str:
+    def decide_once_it_works(answer: str, items: dict | None = None) -> str:
         if items and not CALLS["repaired"]:
             raise ValueError("not yet")
-        return f"{answer}:{len(items)}"
+        return f"{answer}:{len(items or ())}"
 
     graph = Graph([produce_items, SHOUTS, ask, decide_once_it_works, label])
     table = graph.as_table(identity="doc_id", store=store, runner=AsyncRunner(), on_error=on_error)
@@ -1009,7 +1009,7 @@ def test_a_step_whose_gate_may_choose_a_reader_of_the_list_runs_everything_once(
         return title.upper()
 
     @node(output_name="count")
-    def count(items: list) -> int:
+    def count(items: dict) -> int:
         CALLS["count"] += 1
         return len(items)
 

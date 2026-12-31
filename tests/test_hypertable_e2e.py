@@ -58,15 +58,14 @@ def transcribe(audio_path: str) -> str:
 
 
 class Utterance(TypedDict):
-    utterance_id: str
     text: str
     speaker: str
 
 
 @node(output_name="utterances")
-def split_utterances(transcript: str) -> list[Utterance]:
+def split_utterances(transcript: str) -> dict[str, Utterance]:
     words = transcript.split()
-    return [Utterance(utterance_id=f"u{i}", text=w, speaker="Alice" if i % 2 == 0 else "Bob") for i, w in enumerate(words)]
+    return {f"u{i}": Utterance(text=w, speaker="Alice" if i % 2 == 0 else "Bob") for i, w in enumerate(words)}
 
 
 process_utterance = Graph([clean, embed_text], name="process_utterance")
@@ -218,28 +217,26 @@ class TestGrainBoundaryE2E:
 
 
 class PydanticItem(BaseModel):
-    item_id: str
     text: str
     speaker: str = "unknown"
 
 
 @dc
 class DataclassItem:
-    item_id: str
     text: str
     speaker: str = "unknown"
 
 
 @node(output_name="items")
-def split_into_pydantic_items(transcript: str) -> list[PydanticItem]:
+def split_into_pydantic_items(transcript: str) -> dict[str, PydanticItem]:
     words = transcript.split()
-    return [PydanticItem(item_id=f"i{i}", text=w) for i, w in enumerate(words)]
+    return {f"i{i}": PydanticItem(text=w) for i, w in enumerate(words)}
 
 
 @node(output_name="items")
-def split_into_dc_items(transcript: str) -> list[DataclassItem]:
+def split_into_dc_items(transcript: str) -> dict[str, DataclassItem]:
     words = transcript.split()
-    return [DataclassItem(item_id=f"i{i}", text=w) for i, w in enumerate(words)]
+    return {f"i{i}": DataclassItem(text=w) for i, w in enumerate(words)}
 
 
 class TestTypedMappedItems:

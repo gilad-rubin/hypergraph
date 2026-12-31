@@ -109,13 +109,12 @@ def test_mounted_table_beside_a_sibling_lays_out(depth):
 
 
 class Page(TypedDict):
-    page_id: str
     text: str
 
 
 @node(output_name="pages")
-def segment(clean_text: str) -> list[Page]:
-    return [Page(page_id="p0", text=clean_text)]
+def segment(clean_text: str) -> dict[str, Page]:
+    return {"p0": Page(text=clean_text)}
 
 
 @node(output_name="enriched")

@@ -341,14 +341,13 @@ def test_on_error_raise_still_raises_and_stores_nothing() -> None:
 
 
 class Word(TypedDict):
-    word_id: str
     text: str
 
 
 @node(output_name="words")
-def split(extracted: str) -> list[Word]:
+def split(extracted: str) -> dict[str, Word]:
     _record("split")
-    return [Word(word_id=f"w{i}", text=word) for i, word in enumerate(extracted.split())]
+    return {f"w{i}": Word(text=word) for i, word in enumerate(extracted.split())}
 
 
 @node(output_name="tagged")
@@ -450,23 +449,11 @@ def count_letters(text: str) -> int:
     return len(text)
 
 
-class KeyedWord(TypedDict):
-    word_id: str
-    length_id: str
-    text: str
-
-
-@node(output_name="words")
-def split_keyed(extracted: str) -> list[KeyedWord]:
-    _record("split")
-    return [KeyedWord(word_id=f"w{i}", length_id=f"l{i}", text=word) for i, word in enumerate(extracted.split())]
-
-
 def test_two_child_tables_over_one_fan_out_get_one_entry() -> None:
     """Two child tables over one input need distinct child identities: a table is
     named after its identity, so one identity would make them one table."""
     lengths = Graph([count_letters], name="word_length").as_node().map_over("words", identity="length_id")
-    table = Graph([extract, summarize, split_keyed, _word_node(), lengths], name="doc").as_table(
+    table = Graph([extract, summarize, split, _word_node(), lengths], name="doc").as_table(
         identity="doc_id",
         store=MemoryStore(),
         on_error="store",
@@ -477,7 +464,7 @@ def test_two_child_tables_over_one_fan_out_get_one_entry() -> None:
 
     (partial,) = table.partial()
     assert [(change.column, change.reason, change.node) for change in partial.changes] == [
-        ("words", ChangeReason.NODE_ERROR, "split_keyed"),
+        ("words", ChangeReason.NODE_ERROR, "split"),
     ]
 
 
@@ -612,7 +599,7 @@ def _real_store(kind: str, tmp_path):
 def test_two_child_tables_over_one_fan_out_open_fail_and_heal_on_a_real_store(kind: str, arm: str, tmp_path) -> None:
     """Both child tables share one boundary stamp column, so the parent table opens on a real store."""
     lengths = Graph([count_letters], name="word_length").as_node().map_over("words", identity="length_id")
-    table = Graph([extract, summarize, split_keyed, _word_node(), lengths], name="doc").as_table(
+    table = Graph([extract, summarize, split, _word_node(), lengths], name="doc").as_table(
         identity="doc_id",
         store=_real_store(kind, tmp_path),
         on_error="store",
@@ -624,7 +611,7 @@ def test_two_child_tables_over_one_fan_out_open_fail_and_heal_on_a_real_store(ki
     assert receipt.receipts[0].status is RowStatus.PARTIAL
     (partial,) = table.partial()
     assert [(change.column, change.reason, change.node) for change in partial.changes] == [
-        ("words", ChangeReason.NODE_ERROR, "split_keyed"),
+        ("words", ChangeReason.NODE_ERROR, "split"),
     ]
 
     failing.clear()
@@ -637,7 +624,7 @@ def test_two_child_tables_over_one_fan_out_open_fail_and_heal_on_a_real_store(ki
     assert calls == {"tag": 2, "count_letters": 2}, "extract and summarize must not be paid twice"
     assert healed.completed
     assert _words(table) == [("w0", "tag:GAMMA"), ("w1", "tag:DELTA")]
-    assert sorted((row["length_id"], row["letters"]) for row in table.child("length").rows(parent="d1")) == [("l0", 5), ("l1", 5)]
+    assert sorted((row["length_id"], row["letters"]) for row in table.child("length").rows(parent="d1")) == [("w0", 5), ("w1", 5)]
     assert table.partial() == ()
     assert table.status().is_fresh
 
@@ -1090,7 +1077,6 @@ def test_a_step_without_a_column_left_out_by_a_stop_runs_on_the_next_write(contr
 
 
 class Page(TypedDict):
-    page_id: str
     page_text: str
 
 
@@ -1101,9 +1087,9 @@ def _paged_table(control: StopControl, store, *, on_error: str = "store"):
         return text.split()[0]
 
     @node(output_name="pages")
-    def split(text: str, title: str) -> list[Page]:
+    def split(text: str, title: str) -> dict[str, Page]:
         control.step("split")
-        return [Page(page_id=f"p{i}", page_text=word) for i, word in enumerate(text.split())]
+        return {f"p{i}": Page(page_text=word) for i, word in enumerate(text.split())}
 
     @node(output_name="clean")
     def clean(page_text: str) -> str:
@@ -1164,8 +1150,8 @@ def test_a_stop_among_concurrent_child_rows_leaves_none_complete_with_a_hole(dur
             return f"#{clean}"
 
         @node(output_name="pages")
-        def split(text: str) -> list[Page]:
-            return [Page(page_id=f"p{i}", page_text=word) for i, word in enumerate(text.split())]
+        def split(text: str) -> dict[str, Page]:
+            return {f"p{i}": Page(page_text=word) for i, word in enumerate(text.split())}
 
         steps = Graph([clean, tag], name="page_steps").as_node(name="page_steps").map_over("pages", identity="page_id")
         table = Graph([split, steps], name="document").as_table(identity="doc_id", store=durable_store, runner=AsyncRunner(), on_error=on_error)
@@ -1203,6 +1189,45 @@ def test_a_stop_before_the_fan_out_does_not_delete_the_stored_child_rows(control
     control.call(lambda: table.insert(doc_id="d1", text="four five"))
 
     assert sorted(row["tag"] for row in pages.rows()) == ["#FIVE", "#FOUR"]
+    assert table.status().is_fresh
+
+
+@pytest.mark.parametrize("on_error", ["store", "raise"])
+@pytest.mark.parametrize("at", ["title", "clean two"])
+def test_a_stop_does_not_lose_a_dict_that_the_row_brought(control, durable_store, at, on_error) -> None:
+    @node(output_name="title")
+    def name_document(text: str) -> str:
+        control.step("title")
+        return text.title()
+
+    @node(output_name="first_word")
+    def first_word(title: str) -> str:
+        return title.split()[0]
+
+    @node(output_name="clean")
+    def clean(page_text: str) -> str:
+        control.step(f"clean {page_text}")
+        return page_text.upper()
+
+    pages = Graph([clean], name="page_steps").as_node(name="page_steps").map_over("pages", identity="page_id")
+    table = Graph([name_document, first_word, pages], name="document").as_table(
+        identity="doc_id", store=durable_store, runner=control.table_runner(), on_error=on_error, page_max_concurrency=1
+    )
+    control.call(lambda: table.insert(doc_id="d1", text="old", pages={"p0": Page(page_text="zero")}))
+
+    brought = {f"p{number}": Page(page_text=word) for number, word in enumerate(["one", "two", "three"], start=1)}
+    receipt = control.stop(at, lambda: table.update("d1", text="new", pages=brought))
+    assert receipt.status is RowStatus.PARTIAL
+    if on_error == "raise":
+        assert [row["clean"] for row in table.child("page").rows()] == ["ZERO"]
+        return
+    (partial,) = table.partial()
+    assert ("pages", ChangeReason.NOT_RUN, "page_steps") in [(change.column, change.reason, change.node) for change in partial.changes]
+
+    receipt = control.call(lambda: table.update("d1", text="newer"))
+
+    assert receipt.status is RowStatus.COMPLETE
+    assert sorted(row["clean"] for row in table.child("page").rows()) == ["ONE", "THREE", "TWO"]
     assert table.status().is_fresh
 
 

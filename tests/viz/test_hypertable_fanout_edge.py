@@ -1,7 +1,7 @@
 """HyperTable.visualize must connect the parent node to its mapped child.
 
 Regression for the "disconnected island" bug: with ``map_over(..., identity=)``
-the mapped GraphNode consumes the parent's list column through the derive lane,
+the mapped GraphNode consumes the parent's dict of items through the derive lane,
 not through a name-matched input port, so graph auto-wiring produced no edge and
 ``visualize(include_children=True)`` rendered the mapped subgraph as a floating
 island. The fix injects a viz-only fan-out edge; these tests assert on the
@@ -22,13 +22,12 @@ from hypergraph.materialization._lancedb_store import LanceDBStore
 
 
 class Item(TypedDict):
-    item_id: str
     text: str
 
 
 @node(output_name="items")
-def produce_items(source: str) -> list[Item]:
-    return [Item(item_id="i0", text=source)]
+def produce_items(source: str) -> dict[str, Item]:
+    return {"i0": Item(text=source)}
 
 
 @node(output_name="clean_text")
@@ -132,13 +131,13 @@ def test_extra_edges_are_viz_only_not_in_runtime_graph(store):
 
 
 @node(output_name="items_a")
-def produce_a(source: str) -> list[Item]:
-    return [Item(item_id="a0", text=source)]
+def produce_a(source: str) -> dict[str, Item]:
+    return {"a0": Item(text=source)}
 
 
 @node(output_name="items_b")
-def produce_b(source: str) -> list[Item]:
-    return [Item(item_id="b0", text=source)]
+def produce_b(source: str) -> dict[str, Item]:
+    return {"b0": Item(text=source)}
 
 
 def test_two_children_each_get_their_own_fanout_edge(store):
@@ -212,8 +211,8 @@ def test_to_flat_graph_merges_extra_edge_into_existing_edge():
     """
 
     @node(output_name=("items", "other"))
-    def produce_both(source: str) -> tuple[list[Item], str]:
-        return [Item(item_id="i0", text=source)], "shared"
+    def produce_both(source: str) -> tuple[dict[str, Item], str]:
+        return {"i0": Item(text=source)}, "shared"
 
     @node(output_name="clean_text")
     def consume_other(other: str) -> str:
@@ -334,9 +333,9 @@ def test_broadcast_input_is_untouched_and_edge_falls_back(store):
 
 
 @node(output_name="plain_items")
-def produce_plain_items(source: str) -> list[str]:
+def produce_plain_items(source: str) -> dict[str, str]:
     """Producer whose item type is ``str`` — a fieldless mapped item."""
-    return [source]
+    return {"i0": source}
 
 
 @node(output_name="clean_text")
@@ -345,10 +344,10 @@ def clean_plain(plain_items: str) -> str:
 
 
 def test_fieldless_item_falls_back_to_entrypoint(store):
-    """No schema and a fieldless annotation (``list[str]``) => entrypoint fallback.
+    """No schema and a fieldless annotation (``dict[str, str]``) => entrypoint fallback.
 
     ``_map_config`` carries only ``identity`` (no ``schema``), and the producer
-    returns ``list[str]``, which has no fields — so nothing is map-fed and the
+    returns ``dict[str, str]``, whose items have no fields — so nothing is map-fed and the
     fan-out edge routes to the entrypoint exactly as in #169.
     """
     from hypergraph.viz.renderer.ir_builder import build_graph_ir
@@ -358,7 +357,7 @@ def test_fieldless_item_falls_back_to_entrypoint(store):
     ).as_table(identity="doc_id", store=store)
     ir = build_graph_ir(_combined_flat_graph(table))
 
-    assert not any(e.map_fed for e in ir.external_inputs), "a fieldless list[str] item feeds no field pills"
+    assert not any(e.map_fed for e in ir.external_inputs), "a fieldless dict[str, str] item feeds no field pills"
     (fanout,) = [e for e in ir.edges if e.source == "produce_plain_items" and e.target == "items_node"]
     assert fanout.target_when_expanded == "items_node/clean_plain"
 
@@ -443,11 +442,11 @@ def test_unresolvable_schema_yields_no_fields_not_a_raise():
 
     # Patch return_type to raise, simulating an annotation that resolves at
     # analysis time but not here.
-    import hypergraph.materialization._hypertable_viz as hypertable_viz
+    import hypergraph.materialization._schema as schema
 
-    original = hypertable_viz.return_type
-    hypertable_viz.return_type = lambda node: (_ for _ in ()).throw(NameError("Unresolved"))
+    original = schema.return_type
+    schema.return_type = lambda node: (_ for _ in ()).throw(NameError("Unresolved"))
     try:
         assert fanout_map_fields(_Graph(), _Spec(), [_MapNode()]) == {("producer", "items_node"): ()}
     finally:
-        hypertable_viz.return_type = original
+        schema.return_type = original

@@ -41,7 +41,6 @@ from .conftest import scene_for_state
 
 
 class Page(TypedDict):
-    page_id: str
     page_text: str
     source_uri: str
     doc_name: str
@@ -58,8 +57,8 @@ def convert(raw_bytes: str, doc_name: str) -> str:
 
 
 @node(output_name="pages")
-def build_pages(converted: str, version_id: str, doc_name: str, source_uri: str) -> list[Page]:
-    return [Page(page_id=f"{version_id}_1", page_text=converted, source_uri=source_uri, doc_name=doc_name)]
+def build_pages(converted: str, version_id: str, doc_name: str, source_uri: str) -> dict[str, Page]:
+    return {f"{version_id}_1": Page(page_text=converted, source_uri=source_uri, doc_name=doc_name)}
 
 
 @node(output_name="clean_text")

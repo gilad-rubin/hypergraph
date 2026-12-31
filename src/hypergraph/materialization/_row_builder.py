@@ -11,20 +11,25 @@ answered.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Any
 
+from hypergraph import Graph
+from hypergraph.exceptions import ChildItemsError
 from hypergraph.materialization._commit import TableCommitter, dedup_child_rows
-from hypergraph.materialization._provenance import Provenance, normalize_value
+from hypergraph.materialization._fingerprint import child_key_order
+from hypergraph.materialization._provenance import FanOutSource, Provenance, normalize_child_items, normalize_value
 from hypergraph.materialization._recipe_journal import RecipeJournal
 from hypergraph.materialization._schema import (
     CHANGES_COLUMN,
+    PARENT_LINK_COLUMN,
     PROVENANCE_PREFIX,
     QUESTION_COLUMN,
     RECIPE_COLUMN,
     TableSpec,
     dead_bound_names,
     is_internal_column,
+    mapped_record_type,
     python_type_to_arrow,
     return_type,
 )
@@ -34,6 +39,7 @@ from hypergraph.materialization._types import (
     serialize_changes,
     serialize_question,
 )
+from hypergraph.materialization._write_actions import _restore
 from hypergraph.runners import PauseInfo
 
 
@@ -68,7 +74,7 @@ class RowBuilder:
         table_name: str | None = None,
         identity: str | None = None,
     ) -> None:
-        """Add a column for every unknown key in ``item`` before it is written."""
+        """Add a column for every unknown key in ``item`` before it is written. A dict the row brings for ``map_over`` gets none."""
         target = table_name or self._spec.name
         identity_column = identity or self._identity
         known_columns = set(self._commit.column_names(target))
@@ -79,7 +85,7 @@ class RowBuilder:
         new_metadata = {
             key: records.get(key) or python_type_to_arrow(type(value) if value is not None else str)
             for key, value in item.items()
-            if key not in known_columns and key != identity_column
+            if key not in known_columns and key != identity_column and key not in self._spec.source_fan_outs
         }
         if new_metadata:
             self._commit.evolve_schema(target, new_metadata)
@@ -172,7 +178,7 @@ class RowBuilder:
         changes: tuple[ColumnChange, ...] = (),
     ) -> dict[str, Any]:
         row: dict[str, Any] = {self._identity: item[self._identity]}
-        row.update({key: value for key, value in item.items() if key != self._identity})
+        row.update({key: value for key, value in item.items() if key != self._identity and key not in self._spec.source_fan_outs})
         derived_columns = self._provenance.derived_columns()
         if status is RowStatus.ERROR:
             for column in derived_columns:
@@ -204,6 +210,10 @@ class RowBuilder:
                 row[f"_provenance_{name}"] = provenance
                 for node in self._provenance_nodes(name):
                     self.record_node_recipe(node)
+
+        for name in self._spec.source_fan_outs:
+            source = item.get(name)
+            row[f"{PROVENANCE_PREFIX}{name}"] = source.stamp if isinstance(source, FanOutSource) else None
 
         row["_status"] = status.stored_value
         row["_error"] = error if status in (RowStatus.ERROR, RowStatus.PARTIAL) else None
@@ -267,7 +277,7 @@ class RowBuilder:
         return row
 
     @staticmethod
-    def rebuild_child_items(rows: list[dict[str, Any]], child_spec: TableSpec) -> list[dict[str, Any]]:
+    def rebuild_child_items(rows: list[dict[str, object]], child_spec: TableSpec, source: FanOutSource | None = None) -> list[dict[str, object]]:
         """Recover the source items of stored child rows, dropping derived columns.
 
         A name the child graph binds is recipe, so a legacy store's dead column
@@ -276,10 +286,11 @@ class RowBuilder:
         depending on whether it came from a fresh fan-out or a rebuild. Only the
         NULL residue drops — a declared column or a populated user annotation of
         the same name is real data and survives the rebuild as before.
+        A NULL reads as ``None``, except in a dict the row brought: its ``source`` knows which fields an item left out.
         """
         derived = {column.name for column in child_spec.columns if column.role == "derived"}
         dead = dead_bound_names(child_spec)
-        return [
+        items = [
             {
                 key: normalize_value(value)
                 for key, value in row.items()
@@ -287,19 +298,63 @@ class RowBuilder:
             }
             for row in dedup_child_rows(rows, child_spec.identity)
         ]
+        return items if source is None else source.drop_omitted(items, child_spec.identity)
+
+    def fan_out_items(
+        self, item: Mapping[str, object], outputs: Mapping[str, object], child_spec: TableSpec, parent_id: object
+    ) -> Collection[dict[str, object]]:
+        """The items of one child table: from a run's ``outputs``, or from the dict that the row ``item`` brings."""
+        source = item.get(child_spec.map_input) if child_spec.map_input is not None and child_spec.from_source else None
+        if not isinstance(source, FanOutSource):
+            return normalize_child_items(outputs, child_spec, parent=parent_id)
+        return self._source_items(source, child_spec, parent_id)
+
+    def _source_items(self, source: FanOutSource, child_spec: TableSpec, parent_id: object) -> Collection[dict[str, object]]:
+        """What this write brought, else what the stored child rows hold."""
+        if source.value is not None:
+            return source.items[child_spec.name]
+        return self.rebuild_child_items(self._commit.read_rows(child_spec.name, ((PARENT_LINK_COLUMN, "eq", parent_id),)), child_spec, source)
+
+    def fan_out_value(self, name: str, source: FanOutSource, graph: Graph, parent_id: object) -> dict[object, object]:
+        """The dict a root step of ``graph`` reads, each item as the model or dataclass the step declares for it."""
+        value = source.value if source.value is not None else self._stored_fan_out(name, source, parent_id)
+        declared = mapped_record_type(graph, name)
+        return {key: _restore(name, item, declared) if declared is not None and isinstance(item, dict) else item for key, item in value.items()}
+
+    def _stored_fan_out(self, name: str, source: FanOutSource, parent_id: object) -> dict[object, object]:
+        """The dict a write left out, back from its child rows. ``ChildItemsError`` when they do not hold all of it."""
+        specs = self._provenance.fan_out_specs(name)
+        rows = [self._source_items(source, spec, parent_id) for spec in specs]
+        beside = source.beside_child_rows()
+        order, unstored, _ = beside if beside is not None else ([], [], {})
+        problem = None
+        if beside is None:
+            problem = f"was filled by a step, and may not hold all of {name!r},"
+        elif unstored:
+            problem = f"has no column for {', '.join(unstored)} of {name!r}"
+        elif any(len(items) != source.count for items in rows):
+            problem = f"holds {min(map(len, rows))} of the {source.count} items of {name!r}"
+        if problem is not None:
+            fix = f"pass {name} in this write too: a step reads the whole dict, and the stored child rows cannot give it back."
+            raise ChildItemsError(table=specs[0].name, identity=specs[0].identity, parent=str(parent_id), problem=problem, fix=fix)
+        contents: dict[object, dict[str, object]] = {}
+        for spec, items in zip(specs, rows, strict=True):
+            sources = {column.name for column in spec.columns if column.role == "source"}
+            for item in items:
+                contents.setdefault(item[spec.identity], {}).update({field: value for field, value in item.items() if field in sources})
+        keys = sorted(contents, key=child_key_order)
+        return {keys[place]: contents[keys[place]] for place in order or range(len(keys))}
 
     # -- provenance stamps ---------------------------------------------------
 
     def fan_out_stamps(self, values: Mapping[str, Any], outputs: Mapping[str, Any]) -> dict[str, str]:
-        """The stamp of every fan-out whose list ``outputs`` holds, or holds none of because no step returned it."""
+        """The stamp of every fan-out whose items ``outputs`` holds, or holds none of because no step returned them."""
         stamps: dict[str, str] = {}
         for child_spec in self._spec.children:
             boundary = self._provenance.boundary_node(child_spec)
             provenance = None if boundary is None else self._provenance.node_provenance(boundary, values)
             if child_spec.map_input is not None and provenance is not None:
-                stamps[child_spec.map_input] = self._provenance.boundary_provenance_value(
-                    provenance, outputs.get(child_spec.map_input), child_spec.identity
-                )
+                stamps[child_spec.map_input] = self._provenance.boundary_provenance_value(provenance, len(outputs.get(child_spec.map_input, ())))
         return stamps
 
     def recorded_fan_out_stamps(self, row: Mapping[str, Any]) -> dict[str, str]:

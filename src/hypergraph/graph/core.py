@@ -94,20 +94,22 @@ def _identity_map_item_fields(map_node: HyperNode, producer: HyperNode) -> tuple
     """Field names of an identity-mode mapped node's item schema.
 
     Prefers the explicit ``schema=`` recorded by ``map_over``; falls back to
-    the producer's ``list[Item]`` return annotation, mirroring
-    ``HyperTable.visualize``'s ``fanout_map_fields``. Imported lazily: the
+    the producer's ``dict[K, Item]`` return annotation. The identity comes
+    first: the dict's key supplies it. Imported lazily: the
     helpers are stdlib-only, and identity-mode map nodes only ever come from
     the HyperTable idiom, so materialization is present whenever this runs.
     """
     from hypergraph.materialization._schema import item_schema_fields, return_type
 
-    schema = (getattr(map_node, "_map_config", None) or {}).get("schema")
+    config = getattr(map_node, "_map_config", None) or {}
+    schema = config.get("schema")
     if schema is None:
         try:
             schema = return_type(producer)
         except Exception:
             return ()
-    return item_schema_fields(schema)
+    fields = item_schema_fields(schema)
+    return tuple(dict.fromkeys((config["identity"], *fields))) if fields else ()
 
 
 def _item_inputs(node: HyperNode, siblings: Iterable[HyperNode]) -> frozenset[str]:
@@ -1745,6 +1747,12 @@ class Graph:
         takers = [(node, _item_inputs(node, self._nodes.values())) for node in active_nodes.values()]
         return frozenset(param for param in self.inputs.all if all(param in items for node, items in takers if param in node.inputs))
 
+    def _row_supplied_dicts(self, active_nodes: dict[str, HyperNode]) -> tuple[str, ...]:
+        """The names ``map_over(identity=...)`` steps map over that no step returns: each row of a table brings that dict."""
+        configs = [getattr(node, "map_execution_config", None) for node in active_nodes.values()]
+        names = dict.fromkeys(name for config in configs if config is not None and config.identity for name in config.params)
+        return tuple(name for name in names if all(name not in node.outputs for node in self._nodes.values()))
+
     def describe(self, *, show_types: bool = True) -> str:
         """Return a compact human-readable summary of the configured graph."""
         active_nodes, active_subgraph = _compute_active_scope(
@@ -1758,8 +1766,9 @@ class Graph:
         bound_in_scope = tuple(name for name in self.inputs.bound if name in active_input_names)
         bound_names = set(bound_in_scope)
 
-        item_supplied = self._item_supplied_inputs()
-        required_inputs = tuple(param for param in self.inputs.required if param not in item_supplied)
+        row_supplied = self._row_supplied_dicts(active_nodes)
+        item_supplied = self._item_supplied_inputs() | set(row_supplied)
+        required_inputs = (*(param for param in self.inputs.required if param not in item_supplied), *row_supplied)
         if required_inputs:
             formatted = ", ".join(self._describe_input(param, active_nodes, show_types=show_types) for param in required_inputs)
             lines.append(f"    required: {formatted}")

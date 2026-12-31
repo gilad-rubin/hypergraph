@@ -1,9 +1,9 @@
 """A colliding child identity is refused, not silently merged (#499, #519).
 
-A child row is keyed by ``(parent identity, child identity)``, so two mapped
-items under one parent that produce the same child identity used to occupy ONE
-child row: both child graphs ran and one item's derived values were silently
-lost. The write is now refused with ``DuplicateChildIdentityError`` before any
+A child row is keyed by ``(parent identity, child identity)``, compared as
+text, so two keys of a fan-out's dict that read the same (``1`` and ``"1"``)
+used to occupy ONE child row: both child graphs ran and one item's derived
+values were silently lost. The write is now refused with ``DuplicateChildIdentityError`` before any
 child graph runs and before any child row of that parent is written, restamped
 or retired — for every child table of the row, checked together:
 
@@ -11,7 +11,7 @@ or retired — for every child table of the row, checked together:
 - ``on_error="store"``: the row is stored as a total-loss ERROR row whose error
   names the collision, and the other rows of the same call proceed.
 
-Every site that turns a fan-out's item list into child rows refuses: the
+Every site that turns a fan-out's items into child rows refuses: the
 whole-graph derive (fresh insert and sync), the column-scoped reconcile that
 re-runs a boundary, the whole-graph repair of a boundary that also produces a
 parent column, the resume of an answered interrupt, and ``rederive()``. The
@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, ClassVar, TypedDict
 
@@ -34,7 +35,7 @@ import pytest
 
 import hypergraph
 import hypergraph.exceptions
-from hypergraph import AsyncRunner, DuplicateChildIdentityError, Graph, GraphConfigError, SyncRunner, interrupt, node
+from hypergraph import AsyncRunner, ChildItemsError, DuplicateChildIdentityError, Graph, GraphConfigError, SyncRunner, interrupt, node
 from hypergraph.materialization import RowStatus, SqliteTableStore, WriteOutcome
 from hypergraph.materialization._provenance import split_boundary_provenance
 from hypergraph.materialization._recipe_journal import JOURNAL_TABLE
@@ -65,47 +66,56 @@ def _settle(result: Any) -> Any:
 
 
 class Word(TypedDict):
-    word_id: str
     text: str
 
 
 class Tag(TypedDict):
-    tag_id: str
     text: str
 
 
+class Reading:
+    """A key that reads as a word but is not that ``str``, as the int 1 reads as "1"."""
+
+    def __init__(self, word: str) -> None:
+        self.word = word
+
+    def __str__(self) -> str:
+        return self.word
+
+
+def by_content(words: list[str], item: Callable[..., object]) -> dict:
+    """Items keyed by their own word. A dict cannot hold one key twice, so a repeated word comes back as a ``Reading`` of it."""
+    keyed: dict = {}
+    for word in words:
+        keyed[Reading(word) if word in keyed else word] = item(text=word)
+    return keyed
+
+
 @node(output_name="words")
-def split_by_content(text: str) -> list[Word]:
+def split_by_content(text: str) -> dict[str, Word]:
     """The child identity is the word itself, so a repeated word collides."""
     executions["split"] += 1
-    return [Word(word_id=word, text=word) for word in text.split()]
+    return by_content(text.split(), Word)
 
 
 @node(output_name=("words", "word_count"))
-def split_by_content_counting(text: str) -> tuple[list[Word], str]:
+def split_by_content_counting(text: str) -> tuple[dict[str, Word], str]:
     """The fan-out boundary ALSO produces the stored parent column ``word_count``."""
     executions["split"] += 1
     words = text.split()
-    return [Word(word_id=word, text=word) for word in words], str(len(words))
+    return by_content(words, Word), str(len(words))
 
 
 @node(output_name="words")
-def split_by_position(text: str) -> list[Word]:
+def split_by_position(text: str) -> dict[str, Word]:
     """The child identity is the position: unique per item."""
     executions["split"] += 1
-    return [Word(word_id=f"w{index}", text=word) for index, word in enumerate(text.split())]
-
-
-@node(output_name="words")
-def split_without_identity(text: str) -> list[dict[str, str]]:
-    """No item carries the child identity field."""
-    executions["split"] += 1
-    return [{"text": word} for word in text.split()]
+    return {f"w{index}": Word(text=word) for index, word in enumerate(text.split())}
 
 
 @node(output_name="tags")
-def tag_by_content(text: str) -> list[Tag]:
-    return [Tag(tag_id=word, text=word) for word in text.split()]
+def tag_by_content(text: str) -> dict[str, Tag]:
+    return by_content(text.split(), Tag)
 
 
 @node(output_name="upper")
@@ -152,7 +162,7 @@ def _physical(store, table: str) -> list[tuple[Any, ...]]:
 def test_the_error_is_a_public_value_error_with_its_parts():
     assert hypergraph.DuplicateChildIdentityError is hypergraph.exceptions.DuplicateChildIdentityError
     assert "DuplicateChildIdentityError" in hypergraph.__all__
-    assert issubclass(DuplicateChildIdentityError, ValueError)
+    assert issubclass(DuplicateChildIdentityError, ChildItemsError) and issubclass(ChildItemsError, ValueError)
 
     error = DuplicateChildIdentityError(table="word", identity="word_id", value="alpha", parent="d1")
 
@@ -160,7 +170,7 @@ def test_the_error_is_a_public_value_error_with_its_parts():
     message = str(error)
     assert message.startswith("Child table 'word' got two items with word_id='alpha' under parent 'd1'.")
     assert "No child graph ran and no child row of this parent was written." in message
-    assert "How to fix: derive word_id from something unique per item" in message
+    assert "How to fix: give every item a word_id of its own, and keep all the keys one type." in message
 
 
 # ---------------------------------------------------------------------------
@@ -207,19 +217,6 @@ def test_under_store_the_colliding_row_is_an_error_row_and_its_siblings_proceed(
     assert executions["shout"] == 2, "only d2's two words ran the child graph"
     assert {row["_parent_id"] for row in store.read_rows("word")} == {"d2"}, "no child row of d1 was written"
     assert table.get("d2")["doc_id"] == "d2"
-
-
-def test_items_missing_the_identity_field_collide_on_the_empty_identity(store):
-    table = _table(store, splitter=split_without_identity)
-
-    with pytest.raises(DuplicateChildIdentityError) as caught:
-        table.insert(doc_id="d1", text="alpha beta")
-
-    assert caught.value.value == ""
-    assert "got two items with no word_id under parent 'd1': the field is missing or empty on both" in str(caught.value)
-    assert "How to fix: set word_id on every mapped item" in str(caught.value)
-    assert executions["shout"] == 0
-    assert store.read_rows("word") == []
 
 
 @pytest.mark.parametrize("runner", RUNNERS)
@@ -354,9 +351,9 @@ def ask_for_words(text: str) -> WordsQuestion:
 
 
 @node(output_name="words")
-def split_answer(answer: str) -> list[Word]:
+def split_answer(answer: str) -> dict[str, Word]:
     executions["split"] += 1
-    return [Word(word_id=word, text=word) for word in answer.split()]
+    return by_content(answer.split(), Word)
 
 
 @pytest.mark.parametrize("on_error", ["raise", "store"])
@@ -385,9 +382,9 @@ def clean(text: str) -> str:
 
 
 @node(output_name="words")
-def split_clean(clean_text: str) -> list[Word]:
+def split_clean(clean_text: str) -> dict[str, Word]:
     executions["split"] += 1
-    return [Word(word_id=word, text=word) for word in clean_text.split()]
+    return by_content(clean_text.split(), Word)
 
 
 @pytest.mark.parametrize("on_error", ["raise", "store"])
@@ -447,16 +444,10 @@ def test_two_fan_outs_sharing_one_child_table_are_refused_at_analysis(store, sec
     assert executions["split"] == 0, "refused at analysis, before anything ran"
 
 
-class Token(TypedDict):
-    word_id: str
-    token_id: str
-    text: str
-
-
 @node(output_name="tokens")
-def split_tokens(text: str) -> list[Token]:
+def split_tokens(text: str) -> dict[str, Word]:
     executions["split"] += 1
-    return [Token(word_id=f"w{index}", token_id=f"t{index}", text=word) for index, word in enumerate(text.split())]
+    return {f"t{index}": Word(text=word) for index, word in enumerate(text.split())}
 
 
 def test_falsifier_distinct_identities_over_one_input_work_and_settle(store):
@@ -505,7 +496,7 @@ def test_a_child_table_named_like_the_root_table_is_refused_at_analysis(store, t
     ``child(...)`` raised ``KeyError: '_parent_id'``."""
 
     @node(output_name="parts")
-    def split(text: str) -> list[dict[str, str]]:
+    def split(text: str) -> dict[str, dict[str, str]]:
         executions["split"] += 1
         return [{child_identity: f"p{index}", "text": word} for index, word in enumerate(text.split())]
 
@@ -533,20 +524,19 @@ def test_a_child_table_named_like_the_root_table_is_refused_at_analysis(store, t
 @pytest.mark.parametrize(
     ("first", "second"),
     [
-        pytest.param(None, "None", id="None-vs-str"),
+        pytest.param(True, "True", id="bool-vs-str"),
         pytest.param(1, "1", id="int-vs-str"),
+        pytest.param("1", 1, id="str-vs-int"),
     ],
 )
 def test_identities_that_differ_only_in_type_collide_as_the_store_keys_them(store, first, second):
-    """A child row is keyed by ``str`` of its identity, so ``None`` and
-    ``"None"`` (or ``1`` and ``"1"``) name ONE child row. Keyed by the raw
-    value they would look distinct: ``None``/``"None"`` then folded into one
-    readable row, and ``1``/``"1"`` failed in the store instead of here."""
+    """A child row is keyed by ``str`` of its identity, so ``1`` and ``"1"``
+    name ONE child row, though they are two keys of the dict."""
 
     @node(output_name="words")
-    def split(text: str) -> list[dict[str, Any]]:
+    def split(text: str) -> dict[str, dict[str, Any]]:
         executions["split"] += 1
-        return [{"word_id": first, "text": "a"}, {"word_id": second, "text": "b"}]
+        return {first: {"text": "a"}, second: {"text": "b"}}
 
     table = Graph(
         [split, shout_word.as_node(name="shout_words").map_over("words", identity="word_id")],
@@ -592,7 +582,7 @@ def test_a_child_table_named_like_the_recipe_journal_is_refused_at_analysis(stor
     child rows into the journal: 3 rows for 2 items, one of them a journal row."""
 
     @node(output_name="parts")
-    def split(text: str) -> list[dict[str, str]]:
+    def split(text: str) -> dict[str, dict[str, str]]:
         executions["split"] += 1
         return [{f"{JOURNAL_TABLE}_id": f"p{index}", "text": word} for index, word in enumerate(text.split())]
 

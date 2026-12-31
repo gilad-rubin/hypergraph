@@ -49,6 +49,14 @@ analyzed `TableStore` boundary for application-owned catalog or maintenance
 operations. Accessing `store` opens the table schema first; callers do not need
 to invoke private analysis methods.
 
+Every `map_over` step of the graph itself makes a child table, so `as_table()`
+refuses, with a `GraphConfigError`, one that cannot: it has no `identity=`, it
+maps over more than one name, or no row can bring the name it maps over (see
+[A dict that each row brings](#a-dict-that-each-row-brings)). To keep
+only what a later step makes of the mapped results, put the map and that step in
+one graph and add it with `as_node()`; a `map_over` inside such a graph needs no
+identity.
+
 ### When the graph gains a step
 
 Open a stored table with a graph that has one more step, and the first write to
@@ -381,10 +389,15 @@ receipt = await uploads.insert(upload_id="u-1", path="/in/a.pdf")
 
 Derive a list without deleting identities not present in that list.
 
+Every row names its identity. A row that leaves it out, or gives `None`, is
+refused with a `ValueError` that names the column, before anything from the call
+is written. `sync()` and `Table.append()` do the same.
+
 ### `update(id, **changes) -> RowReceipt`
 
 - source changes re-derive affected downstream columns;
 - answer changes answer an interrupt and continue downstream;
+- a row that is not stored raises `KeyError`;
 - metadata-only changes persist without derivation and report `UPDATED`
   (the row is rewritten, so the receipt does not claim a skip);
 - a column a node computes is refused with `ValueError`, and nothing is
@@ -414,9 +427,9 @@ When the recorded count matches the child rows present and every one is
 complete, the row is a zero-execution, zero-write `SKIPPED`; when a child is
 damaged, only that child runs the child graph — present children and parent
 derived columns are not re-derived, and present child rows stay where they are,
-at their own write generation. A physically missing row leaves nothing to rebuild the
-item list from, so the fan-out boundary re-runs once to regenerate it; a stored
-error row still carries its own item, so the stored list is reused and the
+at their own write generation. A physically missing row leaves nothing to rebuild its
+item from, so the fan-out boundary re-runs once to return the items again; a stored
+error row still carries its own item, so the stored items are reused and the
 boundary does not re-run. A stale recorded count, or a boundary that now
 produces a different number of child identities, leaves a count that disagrees
 with the healthy children present; that is damage too. The boundary re-runs,
@@ -460,9 +473,10 @@ rejected too, because the next derivation would overwrite the value.
 ### `rederive(column, *, missing_only=False) -> TableReceipt`
 
 Derive one column across every row, or only rows whose value is missing. A step
-that reads a `map_over` list cannot run on its own, because no row stores the
-list: that raises `RuntimeError`, and `rederive_row()` runs it. So does a row
-where two gates that lead to one step both have to run again.
+that reads the dict another step returns for a `map_over` cannot run on its own, because no row
+stores the dict: that raises `RuntimeError`, and `rederive_row()` runs it. So does a row
+where two gates that lead to one step both have to run again. A dict that each row brings is read back from
+the child rows instead.
 
 ### `rederive_row(identity_value, **sources) -> RowReceipt`
 
@@ -633,39 +647,121 @@ from a changed item, as `update()` keeps a root row's metadata; a column the
 row holds no value for takes the item's. A `where` predicate may reference parent columns; the handle
 joins matching parent identities before reading child rows.
 
-A child identity must be unique within one parent row. The logical child key
-is `(parent identity, child identity)`, so two mapped items that produce the
-same identity under the same parent would occupy one child row and one item's
-derived values would be lost. Such a write is refused:
+#### The step returns a dict
+
+The step a table fans out over returns a dict. Each key becomes the identity of
+one child row, and each value is that row's item: a dict, a dataclass or a
+Pydantic model whose fields the child graph reads.
 
 ```python
-@node(output_name="words")
-def split_words(text: str) -> list[dict]:
-    return [{"word_id": word, "text": word} for word in text.split()]  # the word is the identity
+from dataclasses import dataclass
 
-# tag_word is any child graph over one word's text
-table = Graph([split_words, tag_word.as_node().map_over("words", identity="word_id")]).as_table(
-    identity="doc_id", store=SqliteTableStore()
-)
-table.insert(doc_id="d1", text="alpha beta alpha")
-# DuplicateChildIdentityError: Child table 'word' got two items with word_id='alpha' under parent 'd1'.
+from hypergraph import Graph, node
+from hypergraph.materialization import SqliteTableStore
+
+
+@dataclass
+class Page:
+    text: str
+
+
+@node(output_name="pages")
+def split_pages(text: str) -> dict[int, Page]:
+    return {number: Page(text=page) for number, page in enumerate(text.split("|"), start=1)}
+
+
+@node(output_name="heading")
+def draw_page(page_number: int, text: str) -> str:
+    return f"Page {page_number}: {text}"
+
+
+draw_pages = Graph([draw_page], name="page").as_node().map_over("pages", identity="page_number")
+documents = Graph([split_pages, draw_pages]).as_table(identity="doc_id", store=SqliteTableStore())
+documents.insert(doc_id="d1", text="Intro|Results")
+
+page = documents.child("page_number").get("d1", 2)
+assert page == {"page_number": 2, "text": "Results", "heading": "Page 2: Results", "doc_id": "d1"}
 ```
 
-`DuplicateChildIdentityError` is a `ValueError` exported from `hypergraph`; it
-carries `table`, `identity`, `value` and `parent`. It is raised before any child
-graph runs and before any child row of that parent is written, restamped or
-retired, and every child table of the row is checked together, so a collision
-in one leaves the others untouched. Under `on_error="raise"` the write raises
-and nothing for that row is written. Under `on_error="store"` the row is stored
-as an `ERROR` row whose `error` names the collision, `errors()` lists it, and
-the other rows of the same call proceed. Every write that produces the item
-list refuses it — `insert()`, `update()`, `sync()`, `rederive()`, answering a
-waiting row, and a Materialization Branch's `sync()` (which raises). An item
-without the identity field counts as the empty identity, so two such items
-collide too. Identities are compared the way the child table keys them, as
-text, so `1` and `"1"`, or `None` and `"None"`, collide as well. Derive the
-identity from something unique per item — the loop index, a primary key — not
-from content that can repeat.
+- The item needs no field for the identity. A child step that takes
+  `page_number` gets the key, both when the row is new and when it is derived
+  again.
+- The key's type in the annotation is the column's type: `dict[int, Page]`
+  stores integers and `dict[str, Page]` text. A step without such an annotation
+  has text keys.
+- `{}` means the parent has no child rows, and retires the ones it had. A step
+  that a gate turned off has none either.
+- A dict holds one item per key, so two items given the same key are one before
+  the table sees them. Take the key from something unique per item — the loop
+  index, a primary key — not from content that can repeat.
+- A `map_over` in a graph that is not a table still takes lists.
+
+#### A dict that each row brings
+
+When no step returns the name that `map_over` maps over, it is a source of the
+table: each row brings the dict, and everything above holds for it too.
+
+```python
+scans = Graph([draw_pages]).as_table(identity="doc_id", store=SqliteTableStore())
+scans.insert(doc_id="d1", pages={1: Page("Intro"), 2: Page("Results")})
+scans.update("d1", pages={1: Page("Intro"), 3: Page("Notes")})
+
+assert [(page["page_number"], page["heading"]) for page in scans.child("page_number").rows()] == [
+    (1, "Page 1: Intro"),
+    (3, "Page 3: Notes"),
+]
+```
+
+- The dict is kept in the child rows. The document's own row has no `pages`
+  column, only an internal fingerprint of the dict, so an unchanged `sync()` runs nothing.
+- `update("d1", pages=...)` adds, changes and retires child rows by key. A write
+  that leaves `pages` out keeps them: `update("d1", title=...)`, `rederive_row("d1")`,
+  the answer to a question. `pages={}` retires them all. A new row without `pages`
+  is refused, because that is not the same as no pages.
+- An item field left out takes the child step's default (`lang: str | None = "en"`),
+  and `None` is a value of its own. A write that leaves `pages` out keeps that difference.
+- The key type is the one the child graph declares for the identity
+  (`page_number: int`), or a step of the table's own graph for the dict
+  (`pages: dict[int, Page]`), and text when neither says. When they disagree,
+  the table is refused with a `GraphConfigError`.
+- A step of the table's own graph may read the dict. When a write leaves it out,
+  the step gets it back from the child rows, which hold only the item fields the
+  child graph reads. If the items had other fields, or a child row was deleted,
+  the write is refused with `ChildItemsError`: pass `pages` again.
+- Its child rows are derived also when a step of the document fails under
+  `on_error="store"`, or asks a question, because nothing else keeps the dict.
+- `as_node()` takes the dict as an input. `attach()` works when the branch graph
+  maps over the same name with the same identity and reads only item fields that
+  the table's own child graph reads.
+- The name cannot be the table's identity, a value bound on the graph, or
+  something that another `map_over` makes.
+
+#### What is refused
+
+Anything that cannot become child rows is refused with a `ChildItemsError`, a
+`ValueError` exported from `hypergraph` that carries `table`, `identity` and
+`parent`:
+
+- a value that is no dict, such as a list, or `None` from a step that ran;
+- a key that is `None` or `""`, or of another type than the identity column;
+- an item without named fields, such as a plain `str` or a list, empty ones included;
+- an item that has the identity field itself, with another value than its key;
+- two keys with the same text, such as `1` and `"1"`: a child row is keyed by
+  the text of its identity, so they would share one row. This one is a
+  `DuplicateChildIdentityError`, a `ChildItemsError` that also carries `value`;
+- keys of another type than the child table's identity column, also when the table has no rows;
+- a new row that leaves out a dict it has to bring.
+
+It is raised before any child graph runs and before any child row of that parent
+is written, restamped or retired, and every child table of the row is checked
+together, so a refusal in one leaves the others untouched. Under
+`on_error="raise"` the write raises and nothing for that row is written. Under
+`on_error="store"` the row is stored as an `ERROR` row whose `error` names the
+problem, `errors()` lists it, and the other rows of the same call proceed. Every
+write that runs the step refuses it — `insert()`, `update()`, `sync()`,
+`rederive()`, answering a waiting row, and a Materialization Branch's `sync()`
+(which raises). A row that an earlier version stored under the empty identity
+stays readable.
 
 A row stored by an earlier version over colliding items keeps its one child row
 until a write re-runs its fan-out boundary; that write meets the refusal, so
@@ -677,15 +773,17 @@ stamp before it probes the children, which re-stamps the stored child rows and
 retires an older duplicate copy of one; only then does the refusal store the
 `ERROR` row, so on that path child rows are restamped and retired after all.
 
+#### Continuing the rows of an earlier version
+
 A new parent row makes all-new child rows: every step of every child runs, even
 when the parent is a new version of a document whose pages barely changed.
-`map_over(..., lineage=("document_id", "page_number"))` names the item fields a
+`map_over(..., lineage=("document_id", "page_number"))` names the fields a
 new child row shares with the row it continues under another parent. A child
 row with no stored row of its own reconciles against the newest complete child
 row holding the same values in those fields, under any parent, so each node
 whose inputs did not change is reused instead of run, exactly as when a row
-re-derives against its own last derivation. A lineage field must be a source
-field of the items (a child graph input, or a field of the `schema=` type),
+re-derives against its own last derivation. A lineage field must be the child
+identity or a source field of the items (a child graph input, or a field of the `schema=` type),
 or analysis raises `GraphConfigError`; a field the store keeps no column for
 matches nothing, so no row is reused.
 

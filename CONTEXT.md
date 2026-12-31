@@ -369,7 +369,7 @@ A persistent, incremental table built on a Hypergraph graph. Wraps a graph + a s
 _Avoid_: Derived table (that's the earlier abstraction)
 
 **Grain**:
-One row-cardinality level in a HyperTable. The root has one row per root identity; each `map_over` boundary creates a child Grain with one row per mapped identity.
+One row-cardinality level in a HyperTable. The root has one row per root identity; each `map_over` boundary creates a child Grain with one row per key of the dict it maps over.
 _Avoid_: Stage, pipeline table
 
 **Lineage**:

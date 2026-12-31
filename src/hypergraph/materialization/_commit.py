@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from itertools import islice
 from typing import Any, cast
 
-from hypergraph.exceptions import DuplicateChildIdentityError
+from hypergraph.exceptions import ChildItemsError
 from hypergraph.materialization._fingerprint import recorded_values
 from hypergraph.materialization._schema import PARENT_LINK_COLUMN, RECIPE_COLUMN, TableSpec, record_columns
 from hypergraph.materialization._table_store import RowPredicate, TableStore, _physical_columns
@@ -172,48 +172,55 @@ def drop_superseded_hits(store: TableStore, table: str, key: tuple[str, ...], hi
 
 
 def normalize_to_dict(item: Any) -> dict[str, Any]:
-    """Convert a mapped child item to a plain dict if it is not one already."""
-    if isinstance(item, dict):
-        return item
+    """A mapped child item as a plain dict; ``TypeError`` without named fields, where ``dict()`` takes ``""`` as empty and ``["ab"]`` as a pair."""
     if hasattr(item, "model_dump"):
         return item.model_dump(mode="python")
     if hasattr(item, "__dataclass_fields__"):
         from dataclasses import asdict
 
         return asdict(item)
-    return dict(item)
+    if not hasattr(item, "keys"):
+        raise TypeError(f"{type(item).__name__} has no named fields")
+    fields = item if isinstance(item, dict) else dict(item)
+    if not all(isinstance(name, str) for name in fields):
+        raise TypeError(f"{type(item).__name__} has a field whose name is not a str")
+    return fields
 
 
-def distinct_child_identities(items: Sequence[Any], identity: str) -> int:
-    """How many child rows ``items`` can occupy once ``dedup_child_rows`` has run.
+def _stored_key_type(store: TableStore, table: str, column: str) -> str | None:
+    """The Python type name a table declares for an identity column, ``None`` before it exists.
+    A store that does not report column types is asked for a stored key instead."""
+    import pyarrow as pa
 
-    A parent row records this number at a fan-out boundary and every freshness
-    check compares it against ``len(dedup_child_rows(...))``. Two items that
-    share an identity occupy ONE child row, so a raw ``len(items)`` could never
-    agree with what the store holds (#470). Since #499 such a list is refused
-    before it is written (``refuse_colliding_identities``), so for every write
-    accepted today this equals ``len(items)``; the stamps a store recorded
-    before the refusal were counted this way and still compare against it.
+    declared = store.column_type(table, column)
+    if declared is not None:
+        is_text = pa.types.is_string(declared) or pa.types.is_large_string(declared)
+        return "str" if is_text else "int" if pa.types.is_integer(declared) else str(declared)
+    stored = store._read_projected(table, limit=1, columns=[column])
+    return type(stored[0][column]).__name__ if stored and stored[0][column] is not None else None
+
+
+def require_stored_key_type(store: TableStore, table: str, child_spec: TableSpec, parent: object, checked: set[str]) -> None:
+    """Refuse a fan-out whose keys have another type than ``table`` holds its identities in. Each table is asked until it is in ``checked``.
+
+    SQLite matches the key ``1`` to a stored ``"1"`` and would keep the text, so the child graph would get a ``str`` where it asked for an ``int``.
     """
-    return len({str(normalize_to_dict(item).get(identity, "")) for item in items})
-
-
-def refuse_colliding_identities(items: Sequence[Any], identity: str, *, table: str, parent: Any) -> None:
-    """Refuse an item list in which two items would occupy one child row (#499).
-
-    Keyed exactly like ``dedup_child_rows`` — ``str`` of the value, a missing
-    field as ``""`` — because that is the key the child table stores under.
-    Every site that turns a fan-out's items into child rows calls this for
-    every child table of the parent before its first child write, so a refused
-    parent has no child row written, restamped or retired. For every write this
-    accepts, ``distinct_child_identities(items, identity) == len(items)``.
-    """
-    seen: set[str] = set()
-    for item in items:
-        value = str(normalize_to_dict(item).get(identity, ""))
-        if value in seen:
-            raise DuplicateChildIdentityError(table=table, identity=identity, value=value, parent=str(parent))
-        seen.add(value)
+    if table in checked:
+        return
+    identity = child_spec.identity
+    held, wanted = _stored_key_type(store, table, identity), child_spec.key_type.__name__
+    if held is None:
+        return
+    if (held == "str") is not (wanted == "str"):
+        other_name = "or give the child rows another identity name, which starts a new child table."
+        if child_spec.from_source:
+            problem = f"stores {identity} as {held}, and {child_spec.map_input!r} takes {wanted} keys"
+            fix = f"pass {held} keys and declare {identity}: {held} in the child graph, {other_name}"
+        else:
+            problem = f"stores {identity} as {held}, and the step returns {wanted} keys"
+            fix = f"return {held} keys (dict[{held}, Item]), {other_name}"
+        raise ChildItemsError(table=child_spec.name, identity=identity, parent=str(parent), problem=problem, fix=fix)
+    checked.add(table)
 
 
 def fill_nulls(rows: list[dict[str, Any]], names: Collection[str]) -> list[dict[str, Any]]:
@@ -448,7 +455,7 @@ class TableCommitter:
         )
 
     def cleanup_children(self, identity_value: Any, child_gens: ChildGenerations, retained: Collection[str] = ()) -> None:
-        """Delete the child rows this mutation replaced; ``retained`` names the ``map_over`` lists whose child rows it left as they are."""
+        """Delete the child rows this mutation replaced; ``retained`` names the ``map_over`` inputs whose child rows it left as they are."""
         for child_spec in self._spec.children:
             if child_spec.map_input in retained:
                 continue

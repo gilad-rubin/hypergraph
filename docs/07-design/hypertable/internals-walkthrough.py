@@ -30,7 +30,6 @@ def to_markdown(json_data: str) -> str: ...
 
 
 class Utterance(TypedDict):
-    utterance_id: str
     text: str
     speaker: str
     start: float
@@ -38,10 +37,11 @@ class Utterance(TypedDict):
 
 
 @node(output_name="utterances")
-def split_utterances(json_data: str) -> list[Utterance]: ...
+def split_utterances(json_data: str) -> dict[str, Utterance]: ...
 
 
-# Typed return lets HyperTable infer child schema at construction (no runtime execution needed)
+# Each key is one utterance's utterance_id, so the item needs no field for it. The typed return lets HyperTable
+# infer the child schema, the key's type included, at construction (no runtime execution needed)
 
 
 @node(output_name="clean_text")
@@ -98,7 +98,7 @@ footage = (
 #   transcribe:      inputs=["audio_path", "model"], outputs=["json_data"] → derived column "json_data"
 #                    ("model" is in graph.inputs.bound → component, not a column)
 #   to_markdown:     inputs=["json_data"],  outputs=["markdown"]      → derived column "markdown"
-#   split_utterances: inputs=["json_data"], outputs=["utterances"]    → list output, but NOT a column...
+#   split_utterances: inputs=["json_data"], outputs=["utterances"]    → dict of items, but NOT a column...
 
 # Step 3: Detect grain boundaries at map_over nodes.
 #
@@ -114,7 +114,8 @@ footage = (
 #     clean.data_outputs → ["clean_text"]                # child derived column
 #     embed.data_outputs → ["vector"]                    # child derived column
 #
-#   Child table source columns = fields from the split_utterances output dicts
+#   Child table identity = the keys of the dict split_utterances returns, with their annotated type (str).
+#   Child table source columns = fields from that dict's items
 #   that the subgraph consumes ("text") + any extra fields ("speaker", "start", "end").
 
 # Step 4: Build the TableSpec for each grain.
@@ -255,15 +256,15 @@ footage.insert(video_id="v1", path="/data/meeting.mp4", title="Q3 Planning")
 #
 #   Node: split_utterances
 #     Input columns:  json_data = '{"segments": [...]}'
-#     Execute:        split_utterances(json_data=...) → [
-#                       {"utterance_id": "v1:u0", "text": "Hello", "speaker": "Alice", "start": 0.0, "end": 3.5},
-#                       {"utterance_id": "v1:u1", "text": "Let's begin", "speaker": "Bob", "start": 3.5, "end": 7.2},
-#                     ]
+#     Execute:        split_utterances(json_data=...) → {
+#                       "v1:u0": {"text": "Hello", "speaker": "Alice", "start": 0.0, "end": 3.5},
+#                       "v1:u1": {"text": "Let's begin", "speaker": "Bob", "start": 3.5, "end": 7.2},
+#                     }
 #     This is the map_over boundary → creates child rows in the utterance table.
 
 # Step 5: Process the map_over — for each utterance, run the subgraph.
 #
-#   Each utterance dict becomes a row in the utterance table.
+#   Each key and its item become a row in the utterance table.
 #   _parent_id is auto-stamped from the root row's identity.
 #
 #   Utterance "v1:u0":
@@ -483,8 +484,8 @@ footage.count("utterance")  # child table row count
 #       sink.write(result)       # write immediately, row by row
 #
 # At the map_over boundary (split_utterances → process_utterance):
-#   utterances = result["utterances"]   # list from split_utterances
-#   for utt_result in runner.map_iter(process_utterance, utterances, map_over="utterance"):
+#   utterances = result["utterances"]   # dict from split_utterances
+#   for utt_result in runner.map_iter(process_utterance, utterances.values(), map_over="utterance"):
 #       child_sink.write(utt_result)    # write each utterance immediately
 #
 # Simple, predictable, good for debugging.

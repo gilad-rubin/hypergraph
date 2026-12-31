@@ -136,13 +136,12 @@ class TestSearch:
 
 
 class Page(TypedDict):
-    page_id: str
     page_text: str
 
 
 @node(output_name="pages")
-def split_pages(text: str) -> list[Page]:
-    return [Page(page_id=f"p{i}", page_text=part) for i, part in enumerate(text.split("|"))]
+def split_pages(text: str) -> dict[str, Page]:
+    return {f"p{i}": Page(page_text=part) for i, part in enumerate(text.split("|"))}
 
 
 @node(output_name="page_vector")
@@ -336,8 +335,8 @@ class TestLanceDBStoreOpenAbsentVsError:
 
 def _paged_table(store):
     @node(output_name="pages")
-    def split_pages(text: str) -> list[dict]:
-        return [{"page_id": f"p{index}", "page_text": part} for index, part in enumerate(text.split())]
+    def split_pages(text: str) -> dict[str, dict]:
+        return {f"p{index}": {"page_text": part} for index, part in enumerate(text.split())}
 
     @node(output_name="loud")
     def shout(page_text: str) -> str:
