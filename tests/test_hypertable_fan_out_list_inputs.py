@@ -697,7 +697,7 @@ async def test_a_gate_asks_about_the_draft_that_a_changed_step_makes(store, orde
 
 @pytest.mark.parametrize(
     ("drafting", "together"),
-    [("one step", True), ("one step", False), ("two steps", True), ("two steps", False), ("behind another gate", False)],
+    [(drafting, together) for drafting in ("one step", "two steps", "behind another gate") for together in (True, False)],
 )
 @pytest.mark.parametrize("choosing", CHOOSING)
 @pytest.mark.parametrize("order", ["label first", "label last"])
@@ -767,6 +767,150 @@ async def test_a_draft_that_a_gate_turned_off_is_neither_published_nor_asked_abo
 
     await table.update("d1", drafted=True)
     assert [waiting.pause.value.prompt for waiting in table.waiting()] == [table.get("d1")["draft"]]
+
+
+@node(output_name="polished")
+def polish_draft(draft: str) -> str:
+    CALLS["polish"] += 1
+    return f"polished {draft}"
+
+
+@node(output_name="published")
+def publish_draft(draft: str) -> str:
+    CALLS["publish"] += 1
+    return f"published {draft}"
+
+
+@node(output_name="published")
+def publish_polished(polished: str) -> str:
+    CALLS["publish"] += 1
+    return f"published {polished}"
+
+
+@ifelse(when_true="write_draft", when_false="rewrite_draft")
+def is_first_version(drafted: bool) -> bool:
+    return drafted
+
+
+def _publish_and_label(publisher):
+    @route(targets=[publisher, "label"], multi_target=True)
+    def choose_publisher(enabled: bool) -> list[str]:
+        return [publisher, "label"]
+
+    return choose_publisher
+
+
+TWO_GATES = {
+    "two writers": [is_first_version, write_draft, rewrite_draft, publish_draft, label, _publish_and_label("publish_draft")],
+    "one writer": [is_drafted, write_draft, polish_draft, publish_polished, label, _publish_and_label("publish_polished")],
+}
+
+
+@pytest.mark.parametrize("order", ["012345", "012435", "012543", "501243", "134502", "415320"])
+@pytest.mark.parametrize("changed", [{"text": "beta", "station": "south"}, {"text": "beta"}, {"station": "south"}], ids=["both", "text", "station"])
+@pytest.mark.parametrize("gates", TWO_GATES)
+async def test_a_write_that_two_gates_decide_runs_each_step_once_and_stores_what_it_ran(store, gates, changed, order):
+    steps = [TWO_GATES[gates][int(place)] for place in order]
+    table = _table(store, *steps, runner=AsyncRunner())
+    await table.insert(**_approval_row(steps))
+    before = CALLS.copy()
+
+    receipt = await table.update("d1", **changed)
+
+    row, calls = table.get("d1"), CALLS - before
+    source = f"polished {row['draft']}" if gates == "one writer" else row["draft"]
+    assert (receipt.status, row["published"], table.status().is_fresh) == (RowStatus.COMPLETE, f"published {source}", True)
+    assert row.get("polished", source) == source
+    assert row["label"] == changed.get("station", "north").upper()
+    assert max(calls.values()) == 1
+    assert calls["draft"] == 1 or "text" not in changed
+
+
+@pytest.mark.parametrize("order", ["01234", "12034", "13042", "42130"])
+async def test_a_step_that_runs_again_with_its_gate_replaces_what_the_row_kept_from_before(store, order):
+    steps = [[is_first_version, write_draft, rewrite_draft, publish_draft, label][int(place)] for place in order]
+    table = _table(store, *steps, runner=AsyncRunner())
+    await table.insert(**_approval_row(steps))
+
+    for station in ("south", "east"):
+        await table.update("d1", station=station)
+        row = table.get("d1")
+        assert (row["published"], row["label"]) == (f"published {row['draft']}", station.upper())
+
+
+@pytest.mark.parametrize("order", ["0123", "1230", "1023", "3210"])
+async def test_a_gate_that_turns_a_draft_off_clears_what_was_made_from_it_in_any_order(store, order):
+    steps = [[is_drafted, write_draft, approve_draft, publish][int(place)] for place in order]
+    table = _table(store, *steps, runner=AsyncRunner())
+    await table.insert(**_approval_row(steps))
+    await table.update("d1", approval="yes")
+
+    await table.update("d1", drafted=False)
+    assert (table.get("d1")["draft"], table.get("d1")["published"], table.waiting()) == (None, None, ())
+
+    await table.update("d1", drafted=True)
+    assert [waiting.pause.value.prompt for waiting in table.waiting()] == [table.get("d1")["draft"]] == ["draft v2"]
+
+
+@pytest.mark.parametrize("order", ["label first", "label last"])
+async def test_a_gate_keeps_the_first_answer_while_the_row_waits_for_the_second(store, order):
+    @interrupt(answer_name="second")
+    def ask_second(approval: str) -> Approval:
+        return Approval(prompt=f"after {approval}")
+
+    @node(output_name="published")
+    def publish_both(draft: str, approval: str, second: str) -> str:
+        return f"{draft}: {approval}, {second}"
+
+    others = [write_draft, approve_draft, ask_second, publish_both]
+    table = _table(store, choose_both, *([label, *others] if order == "label first" else [*others, label]), runner=AsyncRunner())
+    await table.insert(**_approval_row([]))
+    await table.update("d1", approval="yes")
+
+    for station in ("south", "east"):
+        receipt = await table.update("d1", station=station)
+        assert (receipt.pause.value.prompt, table.get("d1")["approval"], CALLS["approve"]) == ("after yes", "yes", 1)
+
+    await table.update("d1", second="sure")
+    assert table.get("d1")["published"] == "draft v1: yes, sure"
+
+
+@pytest.mark.parametrize("order", ["012345", "543210", "240513"])
+async def test_a_gate_inside_another_gates_slice_leaves_the_steps_outside_both_alone(store, order):
+    @ifelse(when_true="label", when_false="is_first_version")
+    def is_enabled(enabled: bool) -> bool:
+        return enabled
+
+    @node(output_name="title")
+    def title_of(metadata: str) -> str:
+        CALLS["title"] += 1
+        return f"{metadata} v{CALLS['title']}"
+
+    steps = [[is_enabled, is_first_version, write_draft, rewrite_draft, label, title_of][int(place)] for place in order]
+    table = _table(store, *steps, runner=AsyncRunner())
+    await table.insert(**_approval_row(steps, enabled=False, metadata="report"))
+    before = CALLS.copy()
+
+    await table.update("d1", text="beta")
+    row, calls = table.get("d1"), CALLS - before
+    assert (row["draft"], row["label"], row["title"], calls) == ("draft v2", None, "report v1", {"draft": 1})
+
+    await table.update("d1", enabled=True)
+    await table.update("d1", text="gamma")
+    row = table.get("d1")
+    assert (row["draft"], row["label"], row["title"], CALLS["draft"]) == (None, "NORTH", "report v1", 2)
+
+
+@pytest.mark.parametrize("order", ["label first", "label last"])
+async def test_a_row_whose_question_was_never_asked_runs_each_step_once(store, order):
+    table = _table(store, *_approval_steps("ifelse", order, [write_draft]), runner=AsyncRunner())
+    await table.insert(**_approval_row([], enabled=False))
+    before = CALLS.copy()
+
+    await table.update("d1", text="beta")
+
+    row = table.get("d1")
+    assert (row["draft"], row["published"], row["label"], (CALLS - before)["draft"]) == ("draft v2", None, "NORTH", 1)
 
 
 async def test_an_answer_with_a_new_source_counts_when_the_draft_comes_out_the_same(store):
