@@ -454,6 +454,13 @@ was recreated, so they are not links.
   Materialization Branches, and a workflow that is resumed after a stop, whichever `on_error` the table uses. Rows an
   earlier version saved this way still read as complete: fill one in with `rederive(column, missing_only=True)`.
 
+- **HyperTable: a value derived from other inputs no longer counts as fresh.** A row could end `COMPLETE` with a step's
+  result beside an input it was not derived from. It happened when a stop, a failure or a second question ended a write
+  after some steps had new values and others still held their old ones: after a loop that a stop cut short, on a branch
+  the row no longer takes, and when a changed answer led to another question. The next write now derives such a step
+  again. While a row waits for the later question, the columns after it read as `None`. A row whose stale step is in or
+  after a loop runs its whole graph again; that write used to fail with "Cyclic graphs require an explicit entrypoint".
+
 - **HyperTable: a step added to a stored table keeps its results.** Reopening a table with one more step and inserting a row
   reported `COMPLETE`, but the new column was dropped until `rederive(column, missing_only=True)` created it. The first
   write to a table now adds every column its graph gained, in the root table and in child tables, with `None` in the rows

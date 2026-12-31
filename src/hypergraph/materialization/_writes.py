@@ -965,11 +965,9 @@ class WritePlanner:
             self._error_parent(item, source_inputs, write_gen, failure, existing)
             return RowReceipt(str(item[self._identity]), outcome, RowStatus.ERROR, error=error)
         computed = {name: value for name, value in outputs.items() if name in degradation.values}
-        stamps = dict(provenances) if provenances is not None else self._rows.provenances_for_values({**item, **computed})
-        if kept is not None:
-            for name in outputs:
-                if name not in stamps and kept.get(f"_provenance_{name}") is not None:
-                    stamps[name] = kept[f"_provenance_{name}"]
+        derived = provenances if provenances is not None else self._rows.provenances_for_values({**item, **computed})
+        recorded = kept if kept is not None else {}
+        stamps = {name: derived.get(name) if name in computed else recorded.get(f"{PROVENANCE_PREFIX}{name}") for name in outputs}
         self._rows.evolve_for_metadata(item)
         row = self._rows.parent_row(
             item,
@@ -977,7 +975,7 @@ class WritePlanner:
             outputs,
             write_gen,
             RowStatus.PARTIAL,
-            provenances={name: stamp for name, stamp in stamps.items() if stamp is not None and name in outputs},
+            provenances={name: stamp for name, stamp in stamps.items() if stamp is not None},
             error=error,
             changes=changes,
         )
@@ -1034,10 +1032,11 @@ class WritePlanner:
                 error=f"{type(error).__name__}: {error}",
             )
 
+        rerun = {output for node in graph.nodes.values() for output in node.data_outputs}
         outputs = {
             column.name: normalize_value(existing[column.name])
             for column in self._provenance.derived_columns()
-            if column.name in existing and not self._provenance.column_is_null(existing[column.name])
+            if column.name not in rerun and column.name in existing and not self._provenance.column_is_null(existing[column.name])
         }
         stop = read_stop(graph, result)
         if stop is not None:
