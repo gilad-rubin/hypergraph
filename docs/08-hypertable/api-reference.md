@@ -718,6 +718,8 @@ assert [(page["page_number"], page["heading"]) for page in scans.child("page_num
   that leaves `pages` out keeps them: `update("d1", title=...)`, `rederive_row("d1")`,
   the answer to a question. `pages={}` retires them all. A new row without `pages`
   is refused, because that is not the same as no pages.
+- An item field left out takes the child step's default (`lang: str | None = "en"`),
+  and `None` is a value of its own. A write that leaves `pages` out keeps that difference.
 - The key type is the one the child graph declares for the identity
   (`page_number: int`), or a step of the table's own graph for the dict
   (`pages: dict[int, Page]`), and text when neither says. When they disagree,

@@ -722,7 +722,7 @@ class WritePlanner:
                 selected.append((child_spec, self._rows.fan_out_items(item, outputs, child_spec, parent_id)))
             else:
                 stale_rows = self._keep_current_children(parent_id, child_spec, child_gens)
-                selected.append((child_spec, self._rows.rebuild_child_items(stale_rows, child_spec)))
+                selected.append((child_spec, self._rows.rebuild_child_items(stale_rows, child_spec, source)))
         self._require_stored_key_types(parent_id)
         unfinished: list[TableSpec] = []
         for child_spec, child_items in selected:
@@ -832,7 +832,9 @@ class WritePlanner:
         unfinished: list[TableSpec] = []
         for selection in reconciled.children:
             if isinstance(selection, RebuildChildren):
-                child_items = self._rows.rebuild_child_items(self._keep_current_children(identity_value, selection.spec, child_gens), selection.spec)
+                stale_rows = self._keep_current_children(identity_value, selection.spec, child_gens)
+                source = item[selection.spec.map_input] if selection.spec.from_source else None
+                child_items = self._rows.rebuild_child_items(stale_rows, selection.spec, source)
             elif isinstance(selection, (DerivedChildren, GivenChildren)):
                 child_items = selection.items
             else:

@@ -20,6 +20,7 @@ from hypergraph import AsyncRunner, ChildItemsError, Graph, GraphConfigError, Sy
 from hypergraph.materialization import LanceDBStore, RowStatus, SqliteTableStore, WriteOutcome
 
 RUNS: Counter[str] = Counter()
+NO_INK: set[str] = set()
 
 
 @dataclass
@@ -101,6 +102,7 @@ def runner(request):
 @pytest.fixture(autouse=True)
 def _reset():
     RUNS.clear()
+    NO_INK.clear()
 
 
 def _settle(result):
@@ -238,6 +240,142 @@ def test_a_field_that_a_changed_item_leaves_out_takes_the_default_and_not_its_la
 
     (row,) = table.child("page_number").rows()
     assert (row["caption"], row["drawing"]) == (None, "two none")
+
+
+def _draw_in(text, lang):
+    RUNS["draw"] += 1
+    if text in NO_INK:
+        raise RuntimeError("no ink")
+    return f"{text}/{lang}"
+
+
+@node(output_name="drawing")
+def draw_untyped(page_number: int, text: str, lang="en") -> str:
+    return _draw_in(text, lang)
+
+
+@node(output_name="drawing")
+def redraw_untyped(page_number: int, text: str, lang="en") -> str:
+    return "v2 " + _draw_in(text, lang)
+
+
+@node(output_name="drawing")
+def draw_typed(page_number: int, text: str, lang: str = "en") -> str:
+    return _draw_in(text, lang)
+
+
+@node(output_name="drawing")
+def redraw_typed(page_number: int, text: str, lang: str = "en") -> str:
+    return "v2 " + _draw_in(text, lang)
+
+
+@node(output_name="drawing")
+def draw_nullable(page_number: int, text: str, lang: str | None = "en") -> str:
+    return _draw_in(text, lang)
+
+
+@node(output_name="drawing")
+def redraw_nullable(page_number: int, text: str, lang: str | None = "en") -> str:
+    return "v2 " + _draw_in(text, lang)
+
+
+def _shown(pages):
+    return repr([(key, sorted(page.items())) for key, page in pages.items()])
+
+
+@node(output_name="contents")
+def show_pages(title: str, pages: dict) -> str:
+    return _shown(pages)
+
+
+def _nested(step):
+    return Graph([step], name="inner").as_node(name="inner")
+
+
+DEFAULTED = {
+    "untyped": (draw_untyped, redraw_untyped),
+    "typed": (draw_typed, redraw_typed),
+    "nested": (_nested(draw_typed), _nested(redraw_typed)),
+    "nullable": (draw_nullable, redraw_nullable),
+}
+LEFT_OUT = {1: {"text": "one"}}
+MIXED = {3: {"text": "three", "lang": "fr"}, 1: {"text": "one"}, 2: {"text": "two", "lang": None}}
+
+
+@pytest.mark.parametrize("later", ["rederive_row", "failed child", "changed step"])
+@pytest.mark.parametrize(
+    ("kind", "pages", "drawn"),
+    [
+        *((kind, LEFT_OUT, {1: "one/en"}) for kind in DEFAULTED),
+        ("nullable", {1: {"text": "one", "lang": None}}, {1: "one/None"}),
+        ("nullable", MIXED, {1: "one/en", 2: "two/None", 3: "three/fr"}),
+    ],
+    ids=[*DEFAULTED, "given-as-none", "mixed"],
+)
+def test_a_write_without_the_dict_tells_a_field_left_out_from_one_given_as_none(store, runner, kind, pages, drawn, later):
+    first, changed = DEFAULTED[kind]
+    if later == "failed child":
+        NO_INK.add("one")
+    table = _table(store, show_pages, _map(first), runner=runner, on_error="store")
+    _settle(table.insert(doc_id="d1", title="guide", pages=pages))
+    assert table.get("d1")["contents"] == _shown(pages)
+    NO_INK.clear()
+    if later == "changed step":
+        table = _table(store, show_pages, _map(changed), runner=runner, on_error="store")
+        drawn = {key: f"v2 {drawing}" for key, drawing in drawn.items()}
+
+    _settle(table.rederive_row("d1") if later == "rederive_row" else table.update("d1", title="atlas"))
+
+    assert (_pages(table), table.get("d1")["contents"]) == (drawn, _shown(pages))
+    assert table.status().is_fresh and all(child.is_fresh for child in table.status().children)
+    title = table.get("d1")["title"]
+    assert _receipt(table.sync([{"doc_id": "d1", "title": title, "pages": pages}])).outcome is WriteOutcome.SKIPPED
+    assert _pages(table) == drawn
+
+
+@pytest.mark.parametrize("kind", DEFAULTED)
+def test_a_field_that_a_child_step_reads_later_takes_its_default_in_stored_rows(store, runner, kind):
+    row = {"doc_id": "d1", "title": "guide", "pages": LEFT_OUT}
+    _settle(_table(store, make_heading, DRAW, runner=runner).insert(**row))
+    table = _table(store, make_heading, _map(DEFAULTED[kind][0]), runner=runner)
+
+    _settle(table.update("d1", title="atlas"))
+
+    assert _pages(table) == {1: "one/en"}
+    assert _receipt(table.sync([{**row, "title": "atlas"}])).outcome is WriteOutcome.SKIPPED
+
+
+def test_an_update_from_a_field_left_out_to_none_and_back_reaches_every_child_table(store, runner):
+    @node(output_name="copied")
+    def copy_page(copy_number: int, lang: str | None = "en") -> str:
+        return str(lang)
+
+    copies = _map(copy_page, identity="copy_number").with_name("copy_pages")
+    table = _table(store, make_heading, _map(draw_nullable), copies, runner=runner)
+    _settle(table.insert(doc_id="d1", title="guide", pages=LEFT_OUT))
+
+    for pages, lang in (({1: {"text": "one", "lang": None}}, "None"), (LEFT_OUT, "en")):
+        assert _receipt(table.update("d1", pages=pages)).outcome is WriteOutcome.UPDATED
+        _settle(table.update("d1", title=lang))
+        _settle(table.rederive_row("d1"))
+        assert (_pages(table), table.child("copy_number").rows()[0]["copied"]) == ({1: f"one/{lang}"}, lang)
+
+
+@pytest.mark.parametrize("runner", [SyncRunner, AsyncRunner], ids=["sync", "async"])
+def test_a_branch_tells_a_field_left_out_from_one_given_as_none(tmp_path, runner):
+    @node(output_name="label")
+    def label_page(page_number: int, text: str, lang: str | None = "en") -> str:
+        return f"{text} in {lang}"
+
+    store = LanceDBStore(tmp_path / "lance")
+    table = _table(store, _map(draw_nullable), runner=runner)
+    _settle(table.insert(doc_id="d1", pages=MIXED))
+    branch = table.attach("labels", graph=Graph([_map(label_page)], name="doc"), outputs={"text": "label"})
+
+    _settle(branch.sync())
+
+    label = branch.output("text")
+    assert {row["page_number"]: row[label.column] for row in store.read_rows(label.table)} == {1: "one in en", 2: "two in None", 3: "three in fr"}
 
 
 @pytest.mark.parametrize("again", ["rederive_row", "rederive", "update"])

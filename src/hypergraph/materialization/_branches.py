@@ -22,7 +22,7 @@ from hypergraph.materialization._branch_registry import (
 from hypergraph.materialization._commit import dedup_child_rows, dedup_rows, require_stored_key_type, write_generation
 from hypergraph.materialization._fingerprint import recorded_values
 from hypergraph.materialization._indexes import BranchIndexBinding, IndexPolicy
-from hypergraph.materialization._provenance import Provenance, normalize_child_items, normalize_value, split_boundary_provenance
+from hypergraph.materialization._provenance import FanOutSource, Provenance, normalize_child_items, normalize_value, split_boundary_provenance
 from hypergraph.materialization._recipe_journal import RecipeJournal
 from hypergraph.materialization._schema import (
     PARENT_LINK_COLUMN,
@@ -684,6 +684,8 @@ class MaterializationBranch:
                 stored_provenance, stored_count = split_boundary_provenance(stored)
                 if grain.spec.from_source or (stored_provenance == provenance and stored_count == len(child_rows)):
                     items = [self._source_item(grain, grain.key, self._record, row) for row in child_rows]
+                    if isinstance(source := values.get(str(grain.spec.map_input)), FanOutSource):
+                        items = source.drop_omitted(items, grain.spec.identity)
                 elif provenance is None or self._layout.provenance.lacks_fan_out_list(
                     self._layout.provenance.node_params(grain.boundary_node), values
                 ):

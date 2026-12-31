@@ -115,13 +115,22 @@ class FanOutSource:
     def count(self) -> int:
         return int(self.stamp.rpartition("#")[2])
 
-    def beside_child_rows(self) -> tuple[list[int], list[str]] | None:
-        """The key order and the item fields its child rows do not hold; ``None`` when a step made the dict, which records neither."""
+    def beside_child_rows(self) -> tuple[list[int], list[str], dict[str, list[str]]] | None:
+        """The key order, the item fields its child rows do not hold, and by key the fields given as null.
+        ``None`` when a step made the dict, which records none of them."""
         _, separator, beside = self.fingerprint.partition(":")
         if not separator:
             return None
-        order, unstored = json.loads(beside)
-        return order, unstored
+        order, unstored, *null_fields = json.loads(beside)
+        return order, unstored, null_fields[0] if null_fields else {}
+
+    def drop_omitted(self, items: Collection[dict[str, object]], identity: str) -> list[dict[str, object]]:
+        """Items read back from child rows, without each ``None`` the dict did not give: the item left that field out."""
+        beside = self.beside_child_rows()
+        null_fields = {} if beside is None else beside[2]
+        return [
+            {name: value for name, value in item.items() if value is not None or name in null_fields.get(str(item[identity]), ())} for item in items
+        ]
 
 
 def normalize_child_items(values: Mapping[str, object], child_spec: TableSpec, *, parent: object) -> tuple[dict[str, object], ...]:

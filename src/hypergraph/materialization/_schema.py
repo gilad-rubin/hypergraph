@@ -267,16 +267,6 @@ def mapped_record_type(graph: Graph, name: str) -> object | None:
     return None
 
 
-def inputs_without_none(graph: Graph) -> frozenset[str]:
-    """The inputs of ``graph`` whose declared type does not take ``None``."""
-
-    def takes_none(hint: object) -> bool:
-        tp, nullable = bare_type(hint)
-        return nullable or tp in (Any, object, None, types.NoneType) or types.NoneType in typing.get_args(tp)
-
-    return frozenset(name for name, hint in _input_types(graph).items() if not takes_none(hint))
-
-
 def item_schema_fields(schema: Any) -> tuple[str, ...]:
     """Field names of a mapped-item schema, or ``()`` when it has none.
 

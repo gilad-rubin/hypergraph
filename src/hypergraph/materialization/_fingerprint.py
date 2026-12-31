@@ -19,6 +19,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import math
 import warnings
 from collections.abc import Collection, Iterable, Iterator, Mapping
 from typing import Any
@@ -421,10 +422,16 @@ def child_key_order(key: object) -> tuple[int, str]:
 
 def compute_fan_out_fingerprint(items: Mapping[object, Mapping[str, object]], stored: Collection[str]) -> str:
     """Content identity of a dict a row brings, then what its child rows cannot tell: each key's place in sorted order
-    (empty when they are sorted) and the item fields that are not ``stored``."""
+    (empty when they are sorted), the item fields that are not ``stored``, and by key the fields given as null, if any."""
     contents = {str(key): compute_payload_hash(_provenance_input(dict(fields))) for key, fields in items.items()}
     places = {key: place for place, key in enumerate(sorted(items, key=child_key_order))}
     order = [places[key] for key in items]
     unstored = sorted({name for fields in items.values() for name in fields} - set(stored))
+    null_fields = {
+        str(key): names
+        for key, fields in items.items()
+        if (names := sorted(name for name, value in fields.items() if value is None or (isinstance(value, float) and math.isnan(value))))
+    }
     content = compute_payload_hash(json.dumps(contents, sort_keys=True))
-    return f"{content}:{json.dumps([[] if order == sorted(order) else order, unstored])}"
+    beside = [[] if order == sorted(order) else order, unstored, *([null_fields] if null_fields else [])]
+    return f"{content}:{json.dumps(beside, sort_keys=True)}"

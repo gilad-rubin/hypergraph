@@ -28,7 +28,6 @@ from hypergraph.materialization._schema import (
     RECIPE_COLUMN,
     TableSpec,
     dead_bound_names,
-    inputs_without_none,
     is_internal_column,
     mapped_record_type,
     python_type_to_arrow,
@@ -278,7 +277,7 @@ class RowBuilder:
         return row
 
     @staticmethod
-    def rebuild_child_items(rows: list[dict[str, Any]], child_spec: TableSpec) -> list[dict[str, Any]]:
+    def rebuild_child_items(rows: list[dict[str, object]], child_spec: TableSpec, source: FanOutSource | None = None) -> list[dict[str, object]]:
         """Recover the source items of stored child rows, dropping derived columns.
 
         A name the child graph binds is recipe, so a legacy store's dead column
@@ -287,20 +286,19 @@ class RowBuilder:
         depending on whether it came from a fresh fan-out or a rebuild. Only the
         NULL residue drops — a declared column or a populated user annotation of
         the same name is real data and survives the rebuild as before.
-        In a dict the row brought, a ``None`` its declared type refuses was absent.
+        A NULL reads as ``None``, except in a dict the row brought: its ``source`` knows which fields an item left out.
         """
         derived = {column.name for column in child_spec.columns if column.role == "derived"}
-        absent_if_none = set(dead_bound_names(child_spec))
-        if child_spec.from_source:
-            absent_if_none |= inputs_without_none(child_spec.child_graph)
-        return [
+        dead = dead_bound_names(child_spec)
+        items = [
             {
                 key: normalize_value(value)
                 for key, value in row.items()
-                if key not in derived and not (key in absent_if_none and value is None) and key != "_parent_id" and not is_internal_column(key)
+                if key not in derived and not (key in dead and value is None) and key != "_parent_id" and not is_internal_column(key)
             }
             for row in dedup_child_rows(rows, child_spec.identity)
         ]
+        return items if source is None else source.drop_omitted(items, child_spec.identity)
 
     def fan_out_items(
         self, item: Mapping[str, object], outputs: Mapping[str, object], child_spec: TableSpec, parent_id: object
@@ -315,7 +313,7 @@ class RowBuilder:
         """What this write brought, else what the stored child rows hold."""
         if source.value is not None:
             return source.items[child_spec.name]
-        return self.rebuild_child_items(self._commit.read_rows(child_spec.name, ((PARENT_LINK_COLUMN, "eq", parent_id),)), child_spec)
+        return self.rebuild_child_items(self._commit.read_rows(child_spec.name, ((PARENT_LINK_COLUMN, "eq", parent_id),)), child_spec, source)
 
     def fan_out_value(self, name: str, source: FanOutSource, graph: Graph, parent_id: object) -> dict[object, object]:
         """The dict a root step of ``graph`` reads, each item as the model or dataclass the step declares for it."""
@@ -328,7 +326,7 @@ class RowBuilder:
         specs = self._provenance.fan_out_specs(name)
         rows = [self._source_items(source, spec, parent_id) for spec in specs]
         beside = source.beside_child_rows()
-        order, unstored = beside if beside is not None else ([], [])
+        order, unstored, _ = beside if beside is not None else ([], [], {})
         problem = None
         if beside is None:
             problem = f"was filled by a step, and may not hold all of {name!r},"
