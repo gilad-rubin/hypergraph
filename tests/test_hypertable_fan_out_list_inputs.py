@@ -1047,6 +1047,165 @@ async def test_a_dict_the_row_brings_stays_beside_two_gates(store, is_read, orde
         assert (calls["shout"], calls["draft"], max(calls.values())) == (1 if "items" in change else 0, 1, 1)
 
 
+@route(targets=["publish_draft", "label"], multi_target=True)
+def choose_when_enabled(enabled: bool) -> list[str]:
+    return ["publish_draft", "label"] if enabled else ["label"]
+
+
+@ifelse(when_true="publish_draft", when_false=END)
+def is_urgent(urgent: bool) -> bool:
+    return urgent
+
+
+@pytest.mark.parametrize("runner", [SyncRunner, AsyncRunner])
+@pytest.mark.parametrize("order", ["0123456", "6543210", "5162034", "3506142"])
+@pytest.mark.parametrize(("enabled", "urgent"), [(False, True), (True, False), (True, True), (False, False)])
+@pytest.mark.parametrize("change", [{"text": "beta"}, {"drafted": False}, {"station": "south"}, "published", "draft", "label"], ids=str)
+async def test_a_step_that_one_of_its_two_gates_chooses_runs(store, change, enabled, urgent, order, runner):
+    steps = _in_order([*TWO_GATES["two writers"][:5], choose_when_enabled, is_urgent], order)
+    table = _table(store, *steps, runner=runner())
+    await _call(table.insert(**_approval_row(steps, enabled=enabled, urgent=urgent)))
+    before = CALLS.copy()
+
+    await _call(table.rederive(change) if isinstance(change, str) else table.update("d1", **change))
+
+    row, calls = table.get("d1"), CALLS - before
+    assert row["published"] == (f"published {row['draft']}" if enabled or urgent else None)
+    assert row["draft"].startswith("rewritten") == (change == {"drafted": False})
+    assert (row["label"], max(calls.values())) == ("SOUTH" if change == {"station": "south"} else "NORTH", 1)
+
+
+@node(output_name="published")
+def publish_title(title: str) -> str:
+    CALLS["publish"] += 1
+    return f"published title {title}"
+
+
+@ifelse(when_true="publish_title", when_false="publish_draft")
+def is_titled(titled: bool) -> bool:
+    return titled
+
+
+@node(output_name="summary")
+def summarize_draft(draft: str, label: str) -> str:
+    CALLS["summary"] += 1
+    return f"{draft} at {label}"
+
+
+@pytest.mark.parametrize("runner", [SyncRunner, AsyncRunner])
+@pytest.mark.parametrize("order", ["01234567", "76543210", "41203756", "24716035"])
+@pytest.mark.parametrize("beside", [[], [is_labelled, label, summarize_draft]], ids=["alone", "beside a turned-off gate"])
+async def test_a_column_that_another_gates_step_also_makes_follows_a_turned_off_draft(store, beside, order, runner):
+    steps = [is_drafted, write_draft, is_titled, publish_title, publish_draft, *beside]
+    steps = [steps[int(place)] for place in order if int(place) < len(steps)]
+    table = _table(store, *steps, runner=runner())
+    await _call(table.insert(**_approval_row(steps, titled=False, title="t1", labelled=False)))
+
+    for change in ({"drafted": False}, {"titled": True}, {"title": "t2"}, {"titled": False}, {"drafted": True}, {"text": "beta"}):
+        before = CALLS.copy()
+        await _call(table.update("d1", **change))
+
+        row, calls = table.get("d1"), CALLS - before
+        assert (row["draft"] is None) == (not row["drafted"])
+        drafted = f"published {row['draft']}" if row["drafted"] else None
+        assert row["published"] == (f"published title {row['title']}" if row["titled"] else drafted)
+        assert max(calls.values(), default=0) <= 1
+
+
+@node(output_name=("draft", "notes"))
+def draft_with_notes(text: str) -> tuple[str, str]:
+    CALLS["draft"] += 1
+    return f"plain {text}", f"notes on {text}"
+
+
+@node(output_name="draft")
+def polish_notes(notes: str) -> str:
+    CALLS["polish"] += 1
+    return f"polished {notes}"
+
+
+@ifelse(when_true="polish_notes", when_false=END)
+def is_polished(polished: bool) -> bool:
+    return polished
+
+
+@pytest.mark.parametrize("runner", [SyncRunner, AsyncRunner])
+@pytest.mark.parametrize("order", ["012345", "543210", "210534", "431025"])
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_a_gated_step_that_replaces_an_ungated_steps_column_gives_it_back_when_turned_off(store, enabled, order, runner):
+    steps = _in_order([draft_with_notes, polish_notes, is_polished, publish_draft, choose_when_enabled, label], order)
+    table = _table(store, *steps, runner=runner())
+    await _call(table.insert(**_approval_row(steps, polished=True, enabled=enabled)))
+
+    for change in ({"polished": False}, {"text": "beta"}, {"polished": True}, {"station": "south"}):
+        await _call(table.update("d1", **change))
+
+        row = table.get("d1")
+        assert row["draft"] == ("polished notes on " if row["polished"] else "plain ") + row["text"]
+        assert row["published"] in ([f"published {row['draft']}"] if enabled and row["polished"] else [None, f"published {row['draft']}"])
+        assert row["label"] == row["station"].upper()
+
+    for column in ("draft", "label"):
+        with pytest.raises(RuntimeError, match=r"rederive_row\(\)"):
+            await _call(table.rederive(column))
+    await _call(table.rederive_row("d1"))
+    assert table.get("d1")["draft"] == "polished notes on beta"
+
+
+@node(output_name="items")
+def split_text(text: str) -> dict[str, dict]:
+    CALLS["items"] += 1
+    return {"i0": {"body": f"all of {text}"}}
+
+
+@ifelse(when_true="split_text", when_false="split_items")
+def is_whole(whole: bool) -> bool:
+    return whole
+
+
+@pytest.mark.parametrize("runner", [SyncRunner, AsyncRunner])
+@pytest.mark.parametrize("order", ["012345", "543210", "231054", "340512"])
+async def test_a_dict_that_another_gates_step_also_makes_follows_a_turned_off_draft(store, order, runner):
+    steps = _in_order([is_drafted, write_draft, is_whole, split_text, split_items, SHOUTS], order)
+    table = _table(store, *steps, runner=runner())
+    await _call(table.insert(**_approval_row(steps, whole=False)))
+
+    for change in ({"drafted": False}, {"whole": True}, {"whole": False}, {"drafted": True}, {"text": "beta"}):
+        await _call(table.update("d1", **change))
+
+        row = table.get("d1")
+        body = f"all of {row['text']}" if row["whole"] else row["draft"]
+        assert _loud(table) == ({"i0": body.upper()} if body else {})
+
+
+@node(output_name="notice", wait_for="report")
+def notify(title: str) -> str:
+    CALLS["notify"] += 1
+    return f"notice of {title}"
+
+
+@pytest.mark.parametrize("runner", [SyncRunner, AsyncRunner])
+@pytest.mark.parametrize("order", ["01234567", "76543210", "61702534", "57310462"])
+@pytest.mark.parametrize("gated", [True, False])
+async def test_a_step_outside_the_gates_waits_for_another_step(store, gated, order, runner):
+    steps = [notify, report_metadata, write_draft, label, *([rewrite_draft, is_first_version, publish_draft, choose_when_enabled] * gated)]
+    steps = [steps[int(place)] for place in order if int(place) < len(steps)]
+    table = _table(store, *steps, runner=runner())
+    await _call(table.insert(**_approval_row(steps, metadata="m1", title="t1", enabled=False)))
+
+    await _call(table.update("d1", title="t2"))
+    assert (table.get("d1")["notice"], table.get("d1")["report"]) == ("notice of t2", "report m1")
+
+    with pytest.raises(RuntimeError, match=r"rederive_row\(\)"):
+        await _call(table.rederive("notice"))
+
+    before = CALLS.copy()
+    await _call(table.update("d1", metadata="m2"))
+    await _call(table.rederive("report"))
+    assert (table.get("d1")["report"], table.get("d1")["notice"]) == ("report m2", "notice of t2")
+    assert ((CALLS - before)["report"], (CALLS - before)["notify"]) == (2, 0)
+
+
 @pytest.mark.parametrize("order", ["01234", "12034", "13042", "42130"])
 async def test_a_step_that_runs_again_with_its_gate_replaces_what_the_row_kept_from_before(store, order):
     steps = [[is_first_version, write_draft, rewrite_draft, publish_draft, label][int(place)] for place in order]

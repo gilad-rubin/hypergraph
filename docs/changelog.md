@@ -523,13 +523,16 @@ was recreated, so they are not links.
   changed, a gate and what it chooses could run before a step they read, on the value that step had returned before. A step
   that two gates lead to could also run twice in one write, and the row kept one result beside what was made from the other.
   Both were stored as complete and up to date, and whether they happened depended on the order in which the steps were
-  listed. A write now decides which gates run before it runs any step, and the steps they read run first. Gates that lead
-  to one step run together, once. A gate's steps run without the rest of the graph, so a step outside them that reads
-  nothing that changed keeps its value, and `rederive(column)` works on such a row. The whole graph still runs, and
-  `rederive(column)` raises `RuntimeError` and points to `rederive_row()`, when a gate leads into a loop, or to a step with
-  `wait_for` on a step the gate does not lead to, or when a step that has to run reads a dict that another step returns for
-  a `map_over`. A gate that turns a step off now also clears what the row had from it when the gate is listed after that
-  step.
+  listed. A write now decides which gates run before it runs any step, and the steps they read run first. Gates that choose
+  one step, or lead to steps that return one column, run together, once, so a step runs when any of its gates chooses it.
+  A gate's steps run without the rest of the graph, so a step outside them that reads nothing that changed keeps its value,
+  and `rederive(column)` works on such a row. The whole graph still runs, and `rederive(column)` raises `RuntimeError` and
+  points to `rederive_row()`, when a gate leads into a loop, or to a step with `wait_for` on a step the gate does not lead
+  to; when a step with `wait_for` that no gate leads to has to run, where `update()` raised `GraphConfigError` before; when
+  a column that has to be made again comes from several steps that no one group of gates leads to, which on some graphs is
+  every write, also of a source or column that has nothing to do with it; or when a step that has
+  to run reads a dict that another step returns for a `map_over`. A gate that turns a step off now also clears what the row
+  had from it when the gate is listed after that step.
 
 - **HyperTable: a write that runs several gates, or a gate with several child tables, keeps what each run returned.** The
   second run of one write replaced what the first had returned for steps not stored yet. With two `map_over` child tables

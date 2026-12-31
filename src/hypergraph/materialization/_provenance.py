@@ -1134,11 +1134,13 @@ class Provenance:
     def _plan_slices(self, state: ReconcileState) -> ReconcileState | None:
         """``state`` with the gates' slices this write runs. ``None`` when only a run of the whole graph makes every step run
         once, on what the row is going to store. Asked before the first step runs, so none runs here and again with the whole graph.
-        Steps outside the slices run first: a slice holds everything its gates lead to, so none of them reads one."""
+        Steps outside the slices run first: a slice holds everything its gates lead to, so none of them reads one. A slice also
+        holds every gate that leads to a step another of its gates chooses, or to another producer of a column it makes."""
         graph, values = state.graph, _thaw(state.values)
         gates = [node for node in graph.nodes.values() if node.is_gate]
         reach = {gate.name: self.node_names_downstream({gate.name}, graph) for gate in gates}
-        changing = self.node_names_downstream(self._stale_steps(state), graph)
+        stale = self._stale_steps(state)
+        changing = self.node_names_downstream(stale, graph)
         selected: set[str] = set()
         for name in sorted(graph.nodes, key=lambda name: sum(name in steps for steps in reach.values())):
             if name in changing and not any(name in reach[gate] for gate in selected):
@@ -1150,10 +1152,18 @@ class Provenance:
             decision = normalize_value(values.get(gate.data_outputs[0]))
             targets = {target for target in gate.targets if target in graph.nodes and not self._gate_chose(gate, target, decision)}
             turned_off[gate.name] = self.node_names_downstream(targets, graph)
+        made = {output for node in graph.nodes.values() for output in node.data_outputs}
+        makers = [{name for name, node in graph.nodes.items() if output in node.data_outputs} for output in made]
+        rival_producers = [names for names in makers if len(names) > 1]
         undecided = selected
         while undecided:
             uncovered = {name: steps for name, steps in turned_off.items() if name not in selected}
             undecided = {name for name, steps in uncovered.items() if any(name not in reach[gate] and steps & reach[gate] for gate in selected)}
+            inside = {step for gate in selected for step in reach[gate]}
+            gated = {step for step in inside if inside.intersection(graph.controlled_by.get(step, ()))}
+            rivals = {step for names in rival_producers if names & inside for step in names - inside}
+            joining = {name for name in uncovered if gated.intersection(graph.nodes[name].targets) or rivals & reach[name]}
+            undecided |= joining - inside
             selected |= undecided
 
         outer = [name for name in reach if name in selected and not any(name in reach[gate] and gate not in reach[name] for gate in selected)]
@@ -1161,6 +1171,13 @@ class Provenance:
         groups = [frozenset(group) for group in nx.connected_components(overlaps)]
         slices = [routed for group in groups if (routed := self.routed_graph(group, graph, state.spec.name)) is not None]
         if len(slices) < len(groups):
+            return None
+        remade = {output for name in changing for output in graph.nodes[name].data_outputs}
+        running = {name for name in changing if name in stale or remade.intersection(graph.nodes[name].inputs)}
+        alone = running.difference(*(routed.nodes for routed in slices))
+        running.update(*(routed.nodes for routed in slices))
+        is_split = any(names & running and not any(names <= set(routed.nodes) for routed in slices) for names in rival_producers)
+        if is_split or any(graph.nodes[name].wait_for for name in alone):
             return None
         run_order = dict.fromkeys(changing, 1)
         for place, routed in enumerate(slices, start=2):

@@ -476,9 +476,16 @@ Derive one column across every row, or only rows whose value is missing. A step
 that reads the dict another step returns for a `map_over` cannot run on its own, because no row
 stores the dict: that raises `RuntimeError`, and `rederive_row()` runs it. A dict that each row brings is read back from
 the child rows instead. A step behind a gate runs with that gate and everything the gate leads to, together with any
-other gate that leads to one of the same steps and has to run; steps outside them keep their values.
-When such a gate leads into a loop, or to a step with `wait_for` on a step the gate does not lead to, only
-`rederive_row()` can run it, and `rederive()` raises the same `RuntimeError`.
+other gate that has a say in what those steps store: one that chooses one of the same steps, one that turned one of them
+off, or one that leads to another step that returns the same column. Steps outside these gates keep their values.
+
+`rederive()` raises the same `RuntimeError`, and only `rederive_row()` can run the step, when:
+
+- such a gate leads into a loop, or to a step with `wait_for` on a step the gate does not lead to;
+- a step that has to run has `wait_for` and no gate leads to it;
+- a column that has to be made again comes from several steps, and no gate, or group of gates that run together, leads to
+  all of them: a step with no gate returns `draft`, for example, and a step behind a gate can replace it. Such a column
+  can count as out of date on every write, and then `rederive()` of any column of that row raises too.
 
 ### `rederive_row(identity_value, **sources) -> RowReceipt`
 
