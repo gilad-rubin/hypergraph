@@ -461,7 +461,8 @@ rejected too, because the next derivation would overwrite the value.
 
 Derive one column across every row, or only rows whose value is missing. A step
 that reads a `map_over` list cannot run on its own, because no row stores the
-list: that raises `RuntimeError`, and `rederive_row()` runs it.
+list: that raises `RuntimeError`, and `rederive_row()` runs it. So does a row
+where two gates that lead to one step both have to run again.
 
 ### `rederive_row(identity_value, **sources) -> RowReceipt`
 

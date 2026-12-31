@@ -44,6 +44,7 @@ from hypergraph.materialization._recipe_journal import (
 from hypergraph.materialization._schema import (
     PROVENANCE_PREFIX,
     RECIPE_COLUMN,
+    ColumnSpec,
     TableSpec,
     graph_bound_names,
     input_names,
@@ -51,6 +52,9 @@ from hypergraph.materialization._schema import (
     node_func,
     record_columns,
 )
+from hypergraph.materialization._types import RowStatus
+from hypergraph.nodes.base import HyperNode
+from hypergraph.nodes.gate import GateNode, IfElseNode
 
 _Items = tuple[tuple[str, Any], ...]
 
@@ -163,6 +167,9 @@ class ReconcileState:
     The three ``routed_*`` fields carry one routed run forward: after the
     gate's slice has run, every node it settled is named in ``routed_scope``
     and is settled from ``routed_outputs`` without asking the runner again.
+
+    ``slices`` are the gates' slices this write runs, decided before its first
+    step runs; ``None`` until then.
     """
 
     spec: TableSpec
@@ -180,6 +187,7 @@ class ReconcileState:
     routed_scope: frozenset[str] = frozenset()
     routed_outputs: _Items = ()
     routed_executed: frozenset[str] = frozenset()
+    slices: tuple[Graph, ...] | None = None
     #: The row was derived under today's child recipe: a node it recorded no provenance for is judged by its inputs.
     recorded_under_today: bool = False
 
@@ -259,7 +267,8 @@ class Provenance:
         self._records: dict[str, dict[str, Any]] = {}
         self._bound_by_node: dict[int, tuple[Mapping[str, Any], frozenset[str]]] | None = None
         self._answer_graphs: dict[tuple[str, ...], Any] = {}
-        self._routed_graphs: dict[tuple[str, str], Any] = {}
+        self._routed_graphs: dict[tuple[str, str], Graph | None] = {}
+        self._remaining_graphs: dict[frozenset[str], Graph] = {}
 
     def derived_columns(self, spec: TableSpec | None = None) -> list[Any]:
         target = spec or self.spec
@@ -612,7 +621,7 @@ class Provenance:
             frontier = predecessors
         return None
 
-    def routed_graph(self, gate: Any, source: Any, table_name: str) -> Any | None:
+    def routed_graph(self, gate: HyperNode, source: Graph, table_name: str) -> Graph | None:
         """The slice a gate decides: the gate and everything it can reach. ``None`` when that holds a loop,
         which stored values cannot start part way: only a run of the whole graph enters it where it begins."""
         cache_key = (table_name, gate.name)
@@ -631,6 +640,120 @@ class Provenance:
         )
         self._routed_graphs[cache_key] = graph
         return graph
+
+    def remaining_graph(self, values: Mapping[str, object], existing: Mapping[str, object]) -> tuple[Graph, dict[str, object]]:
+        """The whole graph without the up-to-date steps before a question the row asked, and the stored outputs of those steps.
+        A step that ran again could return something else than the question was about."""
+        excluded = frozenset(self._steps_before_questions(values, existing))
+        if not excluded:
+            return self.graph, {}
+        if excluded not in self._remaining_graphs:
+            nodes = [node for name, node in self.graph.nodes.items() if name not in excluded]
+            self._remaining_graphs[excluded] = self._rebind(
+                Graph(nodes, name=f"{self.spec.name}__remaining"),
+                {**self.components, **self.graph._bound},
+            )
+        columns = {column.name for name in excluded for column in self.node_columns(self.graph.nodes[name])}
+        return self._remaining_graphs[excluded], {name: values[name] for name in columns}
+
+    def _steps_before_questions(self, values: Mapping[str, object], existing: Mapping[str, object]) -> set[str]:
+        excluded: set[str] = set()
+        if not nx.is_directed_acyclic_graph(self.graph.nx_graph):
+            return excluded
+        for column in self._answer_columns():
+            if not self._question_is_unchanged(column, values, existing):
+                continue
+            upstream = self._upstream_nodes(self.column_producers(column)[0], self.graph)
+            if all(self._node_is_unchanged(node, values, existing) for node in upstream):
+                steps = {node.name for node in upstream if not node.is_gate and not node.is_interrupt}
+                excluded = self._add_exclusive_gates(excluded | steps) or excluded
+        return excluded
+
+    def _add_exclusive_gates(self, steps: set[str]) -> set[str] | None:
+        """``steps`` and the gates that lead only to them. ``None`` when the rest of the graph cannot run without them:
+        a gate chooses between the two, or a node waits for one of them."""
+        nodes = self.graph.nodes
+        targets = {name: {target for target in node.targets if target in nodes} for name, node in nodes.items() if node.is_gate}
+        excluded = set(steps)
+        while gates := {name for name, choices in targets.items() if name not in excluded and choices and choices <= excluded}:
+            excluded |= gates
+        if any(choices & excluded for name, choices in targets.items() if name not in excluded):
+            return None
+        awaited = {output for name, node in nodes.items() if name not in excluded for output in node.wait_for}
+        return None if any(awaited & set(nodes[name].outputs) for name in excluded) else excluded
+
+    def reusable_answers(
+        self,
+        graph: Graph,
+        values: Mapping[str, object],
+        existing: Mapping[str, object],
+        provided: Collection[str] = (),
+        settled: Collection[str] = (),
+    ) -> dict[str, object]:
+        """The answers a run of ``graph`` takes instead of asking: one whose question cannot come out differently in that run,
+        and one ``provided`` now, unless it replies to a pending question that the run makes again. A step before the question
+        that ``graph`` leaves out has to be up to date, or ``settled`` earlier in this write."""
+        answers: dict[str, object] = {}
+        for column in self._answer_columns():
+            question = self.column_producers(column)[0]
+            if question.name not in graph.nodes:
+                continue
+            upstream = self._upstream_nodes(question, graph)
+            outside = [node for node in self._upstream_nodes(question, self.graph) if node.name not in graph.nodes and node.name not in settled]
+            steps = {node.name for node in upstream if not node.is_gate and not node.is_interrupt}
+            is_reusable = (
+                self._question_is_unchanged(column, values, existing)
+                and not steps
+                and question not in upstream
+                and not self.column_is_null(values.get(column.name))
+                and self._is_chosen(question, existing)
+                and all(self._node_is_unchanged(node, values, existing) for node in upstream)
+                and all(self._is_recorded_for(node, values, existing) for node in outside)
+            )
+            reruns_question = not steps <= self.node_names_downstream({question.name}, graph)
+            if is_reusable or (column.name in provided and not (reruns_question and self._is_pending(column, values, existing))):
+                answers[column.name] = values[column.name]
+        return answers
+
+    def _answer_columns(self) -> list[ColumnSpec]:
+        return [column for column in self.spec.columns if column.role == "answer"]
+
+    def _upstream_nodes(self, node: HyperNode, graph: Graph) -> list[HyperNode]:
+        """Every node that runs before ``node`` in ``graph``, which is one of them when it is in a loop."""
+        direct = set(graph.nx_graph.predecessors(node.name))
+        return [self.graph.nodes[name] for name in direct.union(*(nx.ancestors(graph.nx_graph, name) for name in direct))]
+
+    def _question_is_unchanged(self, column: ColumnSpec, values: Mapping[str, object], existing: Mapping[str, object]) -> bool:
+        """Whether an answer column's question reads what it read when the row recorded it."""
+        producers = self.column_producers(column)
+        provenance = self.node_provenance(producers[0], values) if len(producers) == 1 else None
+        return provenance is not None and existing.get(f"{PROVENANCE_PREFIX}{column.name}") == provenance
+
+    def _is_pending(self, column: ColumnSpec, values: Mapping[str, object], existing: Mapping[str, object]) -> bool:
+        """Whether the row waits for this answer, to a question that reads in ``values`` what it read when it was asked."""
+        is_waiting = RowStatus.of_stored(existing) is RowStatus.WAITING and self.column_is_null(existing.get(column.name))
+        return is_waiting and self._question_is_unchanged(column, values, existing)
+
+    def _is_recorded_for(self, node: HyperNode, values: Mapping[str, object], existing: Mapping[str, object]) -> bool:
+        """Whether every column ``node`` has on the row was derived from ``values``."""
+        provenance = self.node_provenance(node, values)
+        return provenance is not None and self.node_is_fresh(node, provenance, existing)
+
+    def _node_is_unchanged(self, node: HyperNode, values: Mapping[str, object], existing: Mapping[str, object]) -> bool:
+        """Whether the row stores everything ``node`` returns for ``values``, and ``node`` ran for it."""
+        stored = {column.name for column in self.node_columns(node)}
+        return stored >= set(node.data_outputs) and self._is_recorded_for(node, values, existing) and self._is_chosen(node, existing)
+
+    def _is_chosen(self, node: HyperNode, existing: Mapping[str, object]) -> bool:
+        """Whether the row's stored gate decisions lead to ``node``; an answer stays on a row whose gate turned its question off."""
+        gates = [self.graph.nodes[name] for name in self.graph.controlled_by.get(node.name, ())]
+        return not gates or any(self._gate_chose(gate, node.name, normalize_value(existing.get(gate.data_outputs[0]))) for gate in gates)
+
+    @staticmethod
+    def _gate_chose(gate: GateNode, name: str, decision: object) -> bool:
+        if isinstance(gate, IfElseNode):
+            return isinstance(decision, bool) and name == (gate.when_true if decision else gate.when_false)
+        return name in decision if isinstance(decision, list) else name == decision
 
     @staticmethod
     def stored_values(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -737,16 +860,10 @@ class Provenance:
             provenance = self.node_provenance(node, values, current.spec)
             if provenance is None:
                 return current, ReconcileUnavailable()
-            if getattr(node, "is_interrupt", False):
-                answer_columns = self.node_columns(node, current.spec)
-                if answer_columns and all(column.name in current.incoming_names for column in answer_columns):
-                    current = self._advance_column(
-                        current,
-                        node,
-                        provenance,
-                        {column.name: values[column.name] for column in answer_columns},
-                    )
-                    continue
+            if self._takes_answer(current, node, provenance):
+                answers = {column.name: values[column.name] for column in self.node_columns(node, current.spec)}
+                current = self._advance_column(current, node, provenance, answers)
+                continue
             # Before freshness, not after: a node the last routed run already
             # settled must never be asked whether its STORED stamp is fresh —
             # the value it now carries was produced moments ago and has not
@@ -754,12 +871,13 @@ class Provenance:
             if node.name in current.routed_scope:
                 current = self._settle_routed(current, node, provenance)
                 continue
-            fresh = self.node_is_fresh(node, provenance, existing, current.spec) or (
-                current.recorded_under_today and self.unrecorded_but_fresh(node, provenance, existing, current.spec)
-            )
-            if not fresh:
-                if self._needs_whole_graph(current, node, values, existing):
-                    return current, ReconcileUnavailable()
+            if not self._is_up_to_date(current, node, provenance):
+                if current.slices is None:
+                    planned = self._plan_slices(current)
+                    if planned is None:
+                        return current, ReconcileUnavailable()
+                    current = planned
+                    continue
                 return self._run_or_route(
                     current,
                     RunNode(
@@ -792,8 +910,12 @@ class Provenance:
                     children=(*current.children, RebuildChildren(child_spec)),
                 )
                 continue
-            if self._needs_whole_graph(current, boundary, values, existing):
-                return current, ReconcileUnavailable()
+            if current.slices is None:
+                planned = self._plan_slices(current)
+                if planned is None:
+                    return current, ReconcileUnavailable()
+                current = planned
+                continue
             return self._run_or_route(
                 current,
                 RunNode(
@@ -814,34 +936,93 @@ class Provenance:
             )
         )
 
+    def _takes_answer(self, state: ReconcileState, node: HyperNode, provenance: str) -> bool:
+        """Whether this write answers ``node``'s question. A reply to the question the row waits for does not count
+        when a step before it has returned something else since: that question is asked again."""
+        columns = self.node_columns(node, state.spec)
+        if not node.is_interrupt or not columns or any(column.name not in state.incoming_names for column in columns):
+            return False
+        existing, values = _thaw(state.existing), _thaw(state.values)
+        asked = {**self.stored_values(existing), **{name: values[name] for name in state.incoming_names}}
+        return not any(
+            existing.get(f"{PROVENANCE_PREFIX}{column.name}") != provenance and self._is_pending(column, asked, existing) for column in columns
+        )
+
+    def _is_up_to_date(self, state: ReconcileState, node: HyperNode, provenance: str) -> bool:
+        existing = _thaw(state.existing)
+        return self.node_is_fresh(node, provenance, existing, state.spec) or (
+            state.recorded_under_today and self.unrecorded_but_fresh(node, provenance, existing, state.spec)
+        )
+
     @staticmethod
     def _boundary_is_fresh(state: ReconcileState, child_spec: TableSpec, provenance: str, existing: Mapping[str, Any]) -> bool:
         stored_provenance, stored_count = split_boundary_provenance(existing.get(f"{PROVENANCE_PREFIX}{child_spec.map_input}"))
         return stored_provenance == provenance and stored_count == dict(state.boundary_counts).get(child_spec.name, 0)
 
-    def _needs_whole_graph(self, state: ReconcileState, stale: Any, values: Mapping[str, Any], existing: Mapping[str, Any]) -> bool:
-        """Whether a step that reads a ``map_over`` list, which only the whole graph makes, must run or runs after ``stale``.
-        Asked before ``stale`` runs, so no step runs here and then again with the whole graph."""
-        running: set[str] = set()
-        starts = {stale.name}
-        while not starts <= running:
-            running |= self.node_names_downstream(starts, state.graph)
-            starts = {gate.name for name in running if (gate := self.routing_gate(state.graph.nodes[name], state.graph)) is not None}
-        steps = [(node, None) for node in state.nodes] + [(self.boundary_node(child_spec), child_spec) for child_spec in state.spec.children]
-        for node, child_spec in steps:
-            if node is None or not self.lacks_fan_out_list(self.node_params(node), values, state.spec):
-                continue
+    def _plan_slices(self, state: ReconcileState) -> ReconcileState | None:
+        """``state`` with the gates' slices this write runs. ``None`` when only a run of the whole graph makes every step run
+        once, on what the row is going to store. Asked before the first step runs, so none runs here and again with the whole graph."""
+        graph, values = state.graph, _thaw(state.values)
+        gates = [node for node in graph.nodes.values() if node.is_gate]
+        reach = {gate.name: self.node_names_downstream({gate.name}, graph) for gate in gates}
+        changing = self.node_names_downstream(self._stale_steps(state), graph)
+        selected: set[str] = set()
+        for name in sorted(graph.nodes, key=lambda name: sum(name in steps for steps in reach.values())):
+            if name in changing and not any(name in reach[gate] for gate in selected):
+                gate = self.routing_gate(graph.nodes[name], graph)
+                selected |= {gate.name} if gate is not None else set()
+
+        turned_off: dict[str, set[str]] = {}
+        for gate in gates:
+            decision = normalize_value(values.get(gate.data_outputs[0]))
+            targets = {target for target in gate.targets if target in graph.nodes and not self._gate_chose(gate, target, decision)}
+            turned_off[gate.name] = self.node_names_downstream(targets, graph)
+        undecided = selected
+        while undecided:
+            uncovered = {name: steps for name, steps in turned_off.items() if name not in selected}
+            undecided = {name for name, steps in uncovered.items() if any(name not in reach[gate] and steps & reach[gate] for gate in selected)}
+            selected |= undecided
+
+        outer = [name for name in reach if name in selected and not any(name in reach[gate] and gate not in reach[name] for gate in selected)]
+        sliced = [name for gate in outer for name in reach[gate]]
+        if len(sliced) > len(set(sliced)):
+            return None
+        slices = [routed for gate in outer if (routed := self.routed_graph(graph.nodes[gate], graph, state.spec.name)) is not None]
+        if len(slices) < len(outer):
+            return None
+        running = changing.union(sliced)
+        nodes = (*state.nodes[: state.node_index], *sorted(state.nodes[state.node_index :], key=lambda node: node.name in running))
+        in_order = [node.name for node in nodes if node.name in changing]
+        if any(self._starts_before_what_it_reads(routed, in_order, graph) for routed in slices):
+            return None
+        reads = [self.node_params(node) for node in (*nodes, *(boundary for boundary, _ in self._boundaries(state))) if node.name in running]
+        if any(self.lacks_fan_out_list(names, values, state.spec) for names in (*reads, *(routed.inputs.all for routed in slices))):
+            return None
+        return replace(state, nodes=nodes, slices=tuple(slices))
+
+    def _stale_steps(self, state: ReconcileState) -> set[str]:
+        """The steps not settled yet whose stored result this write cannot keep."""
+        values, existing = _thaw(state.values), _thaw(state.existing)
+        stale: set[str] = set()
+        for node in state.nodes[state.node_index :]:
             provenance = self.node_provenance(node, values, state.spec)
-            if provenance is None or node.name in running:
-                return True
-            fresh = (
-                self.node_is_fresh(node, provenance, existing, state.spec)
-                if child_spec is None
-                else self._boundary_is_fresh(state, child_spec, provenance, existing)
-            )
-            if not fresh:
-                return True
-        return False
+            if provenance is None or not (self._takes_answer(state, node, provenance) or self._is_up_to_date(state, node, provenance)):
+                stale.add(node.name)
+        for boundary, child_spec in self._boundaries(state):
+            provenance = self.node_provenance(boundary, values, state.spec)
+            if provenance is None or not self._boundary_is_fresh(state, child_spec, provenance, existing):
+                stale.add(boundary.name)
+        return stale
+
+    def _boundaries(self, state: ReconcileState) -> list[tuple[HyperNode, TableSpec]]:
+        """The steps that return the ``map_over`` lists of the child tables, each with its table."""
+        found = [(self.boundary_node(child_spec), child_spec) for child_spec in state.spec.children]
+        return [(boundary, child_spec) for boundary, child_spec in found if boundary is not None and boundary.name in state.graph.nodes]
+
+    def _starts_before_what_it_reads(self, routed: Graph, changing: list[str], graph: Graph) -> bool:
+        """Whether one of the ``changing`` steps, in the order they run, leads into ``routed`` from outside and comes after its first step."""
+        first = next((index for index, name in enumerate(changing) if name in routed.nodes), len(changing))
+        return any(name not in routed.nodes and self.node_names_downstream({name}, graph) & set(routed.nodes) for name in changing[first:])
 
     def _run_or_route(
         self,
@@ -849,19 +1030,20 @@ class Provenance:
         request: RunNode,
         values: Mapping[str, Any],
     ) -> tuple[ReconcileState, ReconcileStep]:
-        """Ask for one node, or — when a gate decides it — for the gate's slice."""
-        gate = self.routing_gate(request.node, state.graph)
-        if gate is None:
+        """Ask for one node, or — when a gate decides it — for the gate's slice, whose results replace all that its steps had."""
+        graph = next((routed for routed in state.slices or () if request.node.name in routed.nodes), None)
+        if graph is None:
             return state, request
-        graph = self.routed_graph(gate, state.graph, state.spec.name)
-        if graph is None or self.lacks_fan_out_list(graph.inputs.all, values, state.spec):
-            return state, ReconcileUnavailable()
-        remaining = {node.name for node in state.nodes[state.node_index :]}
-        return state, RunRoutedGraph(
+        settled, remaining = state.nodes[: state.node_index], state.nodes[state.node_index :]
+        inputs = {name: values[name] for name in self.run_input_names(graph, state.spec) if name in values}
+        if state.spec is self.spec:
+            inputs.update(self.reusable_answers(graph, values, _thaw(state.existing), settled={node.name for node in settled}))
+        replaced = {column.name for node in settled if node.name in graph.nodes for column in self.node_columns(node, state.spec)}
+        return replace(state, outputs=tuple(item for item in state.outputs if item[0] not in replaced)), RunRoutedGraph(
             request=request,
             graph=graph,
-            inputs=_freeze({name: values[name] for name in self.run_input_names(graph, state.spec) if name in values}),
-            scope=frozenset(self.node_names_downstream({gate.name}, state.graph) & remaining),
+            inputs=_freeze(inputs),
+            scope=frozenset(node.name for node in remaining if node.name in graph.nodes),
         )
 
     def apply_routed_result(
@@ -871,12 +1053,16 @@ class Provenance:
         run_outputs: Mapping[str, Any],
         executed: frozenset[str] | set[str],
     ) -> ReconcileState:
-        """Settle the node the routed run was reached for, and arm the rest.
+        """Settle the node the routed run was reached for and what the run made of the nodes settled before it, and arm the rest.
 
         The node that triggered the gate is settled with its OWN provenance,
         unlike every other node in the scope (see ``_settle_routed``). That
         asymmetry is today's stored behaviour and is preserved deliberately.
         """
+        run_values = {**_thaw(state.values), **run_outputs}
+        for node in state.nodes[: state.node_index]:
+            if node.name in executed and (provenance := self.node_provenance(node, run_values, state.spec)) is not None:
+                state = replace(self._advance_column(state, node, provenance, run_outputs), node_index=state.node_index)
         settled = self.apply_reconcile_result(
             state,
             request.request,
@@ -947,6 +1133,7 @@ class Provenance:
             if column.name in node_outputs:
                 outputs[column.name] = node_outputs[column.name]
                 values[column.name] = node_outputs[column.name]
+            values.setdefault(column.name, None)
             provenances[column.name] = provenance
         return replace(
             state,

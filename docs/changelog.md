@@ -464,6 +464,27 @@ was recreated, so they are not links.
   the answer. When the new answer completes the row again, the child rows now stay, unless the list itself comes after the
   answer, and an unrelated update runs only the steps that read the changed source.
 
+- **HyperTable: an unrelated update keeps the answer a row waited for.** Once a waiting row was answered, the next update of
+  any other source could ask the question again and drop the answer. It happened when a step after the answer reads a
+  `map_over` list that has a default, and when a gate chooses between the question and another step. The answer now stays
+  while its question reads the same values and its gate still chooses it, and the list is made for the steps that read it.
+  Steps before the question are not run again, so an approval stays with the draft it was given for, also when the answer
+  and another source arrive in one `update()`. When a step before a waiting question has to run again and returns something
+  else, the question is asked again about the new value, also when a reply to the old one arrives in the same `update()`.
+  An unrelated update still asks again when a gate chooses between two steps that make what the question is about: the
+  step it did not choose always counts as out of date, so the chosen one runs again.
+
+- **HyperTable: a gate and the steps it chooses read what the steps before them return now.** When a source or a step
+  changed, a gate and what it chooses could run before a step they read, on the value that step had returned before. A step
+  that two gates lead to could also run twice in one write, and the row kept one result beside what was made from the other.
+  Both were stored as complete and up to date, and whether they happened depended on the order in which the steps were
+  listed. A write now decides which gates run before it runs any step. One gate's steps run alone when every step outside
+  them that they read is up to date or comes first. Otherwise the whole graph runs once, which also runs steps that read
+  nothing that changed. That is so on every update of a row where two gates lead to one step and each of them has a step
+  that it did not choose. `rederive(column)` does not run the whole graph, so it raises `RuntimeError` for such a row and
+  points to `rederive_row()`. A gate that turns a step off now also clears what the row had from it when the gate is listed
+  after that step.
+
 - **`Graph.describe()` leaves out what each mapped item supplies.** For a `map_over(..., identity=...)` graph it listed the
   item's own fields as inputs that somebody has to pass. It now lists only what the caller passes, which includes an input
   of the mapped graph that the item type does not declare. When the item type is not declared, by `schema=` or by the

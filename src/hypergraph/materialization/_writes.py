@@ -320,6 +320,21 @@ class WritePlanner:
         accepted = self._provenance.run_input_names(self._graph) | accepted_answers
         return {key: value for key, value in item.items() if key in accepted}
 
+    def _whole_run(
+        self, item: Mapping[str, object], provided: set[str], existing: Mapping[str, object] | None
+    ) -> tuple[Graph, dict[str, object], dict[str, object]]:
+        """The graph that derives a whole row, its inputs, and what the row keeps beside its outputs:
+        the answers it takes and the steps it leaves out."""
+        if existing is None:
+            return self._graph, self._graph_inputs(item, provided), {}
+        values = {**self._provenance.stored_values(existing), **item}
+        graph, stored_outputs = self._provenance.remaining_graph(values, existing)
+        answers = self._provenance.reusable_answers(graph, values, existing, provided)
+        accepted = self._provenance.run_input_names(graph)
+        inputs = {name: value for name, value in item.items() if name in accepted}
+        inputs.update({name: value for name, value in stored_outputs.items() if name in graph.inputs.all})
+        return graph, {**inputs, **answers}, {**stored_outputs, **answers}
+
     def _answer_inputs(
         self,
         graph: Graph,
@@ -1250,8 +1265,9 @@ class WritePlanner:
     ) -> Generator[RunGraph, Any, RowReceipt]:
         """Run the whole graph for one row and store what it produced; ``fresh`` runs every child's graph too."""
         identity_value = item[self._identity]
+        graph, inputs, reused = self._whole_run(item, provided_names, None if fresh else existing)
         try:
-            result = yield RunGraph(self._graph, self._graph_inputs(item, provided_names), degrade=self._degrade())
+            result = yield RunGraph(graph, inputs, degrade=self._degrade())
         except Exception as error:
             if self._on_error == "raise":
                 raise
@@ -1260,8 +1276,9 @@ class WritePlanner:
             self._error_parent(item, source_inputs, write_gen, error, existing)
             return RowReceipt(str(identity_value), outcome, RowStatus.ERROR, error=f"{type(error).__name__}: {error}")
 
-        degradation = self._run_degradation(self._graph, result)
+        degradation = self._run_degradation(graph, result)
         if degradation is not None:
+            degradation = replace(degradation, values={**reused, **degradation.values})
             if degradation.stopped:
                 if fresh and existing is not None and not degradation.values and self._row_unchanged(item, existing):
                     return self._receipt_for_row(identity_value, WriteOutcome.SKIPPED, existing)
@@ -1270,7 +1287,7 @@ class WritePlanner:
                 return self._unchanged_parent_receipt(identity_value, before)
             return self._degraded_parent(item, source_inputs, write_gen, existing, outcome, degradation)
 
-        outputs = _run_values(result)
+        outputs = {**reused, **_run_values(result)}
         pause = _run_pause(result)
         if pause is not None:
             provenances = self._rows.provenances_for_values({**item, **outputs}, pause)
