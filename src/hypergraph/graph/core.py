@@ -110,6 +110,25 @@ def _identity_map_item_fields(map_node: HyperNode, producer: HyperNode) -> tuple
     return item_schema_fields(schema)
 
 
+def _item_inputs(node: HyperNode, siblings: Iterable[HyperNode]) -> frozenset[str]:
+    """Inputs of ``node`` that ``map_over(identity=...)`` items supply: the identity and the fields their type declares.
+    With no declared type, every input the mapped graph leaves open, since a table reads each from the item."""
+    graph = getattr(node, "graph", None)
+    if graph is None:
+        return frozenset()
+    supplied = set(graph._item_supplied_inputs())
+    config = getattr(node, "_map_config", None) or {}
+    if config.get("identity"):
+        from hypergraph.materialization._schema import item_schema_fields
+
+        fields: set[str] = set()
+        for param in getattr(node, "_map_over", None) or ():
+            producer = next((sibling for sibling in siblings if sibling is not node and param in sibling.outputs), None)
+            fields.update(item_schema_fields(config.get("schema") or (producer.get_output_type(param) if producer else None)))
+        supplied |= {config["identity"], *(fields or graph.inputs.all)}
+    return frozenset(address for address in node.inputs if supplied.issuperset(node.map_inputs_to_params({address: None})))
+
+
 def _add_identity_fanout_edges(G: nx.DiGraph, nodes: list[HyperNode], lookup: dict[str, str]) -> None:
     """Synthesize the fan-out edge for identity-mode mapped nodes in one scope.
 
@@ -1720,6 +1739,12 @@ class Graph:
             name=name,
         )
 
+    def _item_supplied_inputs(self) -> frozenset[str]:
+        """This graph's inputs that only mapped items supply (``map_over(identity=...)``), at any depth."""
+        active_nodes, _ = _compute_active_scope(self._nodes, self._nx_graph, entrypoints=self._entrypoints, selected=self._selected)
+        takers = [(node, _item_inputs(node, self._nodes.values())) for node in active_nodes.values()]
+        return frozenset(param for param in self.inputs.all if all(param in items for node, items in takers if param in node.inputs))
+
     def describe(self, *, show_types: bool = True) -> str:
         """Return a compact human-readable summary of the configured graph."""
         active_nodes, active_subgraph = _compute_active_scope(
@@ -1733,10 +1758,12 @@ class Graph:
         bound_in_scope = tuple(name for name in self.inputs.bound if name in active_input_names)
         bound_names = set(bound_in_scope)
 
-        if self.inputs.required:
-            formatted = ", ".join(self._describe_input(param, active_nodes, show_types=show_types) for param in self.inputs.required)
+        item_supplied = self._item_supplied_inputs()
+        required_inputs = tuple(param for param in self.inputs.required if param not in item_supplied)
+        if required_inputs:
+            formatted = ", ".join(self._describe_input(param, active_nodes, show_types=show_types) for param in required_inputs)
             lines.append(f"    required: {formatted}")
-        optional_inputs = tuple(param for param in self.inputs.optional if param not in bound_names)
+        optional_inputs = tuple(param for param in self.inputs.optional if param not in bound_names | item_supplied)
         if optional_inputs:
             formatted = ", ".join(self._describe_input(param, active_nodes, show_types=show_types) for param in optional_inputs)
             lines.append(f"    optional: {formatted}")
@@ -1765,7 +1792,7 @@ class Graph:
 
         formatted_types: list[str] = []
         for node in nodes.values():
-            if param not in node.inputs:
+            if param not in node.inputs or param in _item_inputs(node, self._nodes.values()):
                 continue
             input_type = node.get_input_type(param)
             if input_type is None:

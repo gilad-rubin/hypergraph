@@ -460,6 +460,11 @@ was recreated, so they are not links.
   several steps can return the list. A step behind an answer can read the list too; it used to fail with
   `MissingInputError`. The first change to a row stored by an earlier version runs its whole graph once more.
 
+- **`Graph.describe()` leaves out what each mapped item supplies.** For a `map_over(..., identity=...)` graph it listed the
+  item's own fields as inputs that somebody has to pass. It now lists only what the caller passes, which includes an input
+  of the mapped graph that the item type does not declare. When the item type is not declared, by `schema=` or by the
+  annotation of the step that returns the list, every open input of the mapped graph counts as an item field.
+
 - **HyperTable: a stopped run no longer saves unfinished rows as complete.** Stopping a run while rows were being derived
   stored each one `COMPLETE` with its later columns empty, so no later run filled them in. If the stop came before a
   fan-out, the stored child rows were deleted as well. Now `on_error` decides. With the default `"raise"`, a stop saves

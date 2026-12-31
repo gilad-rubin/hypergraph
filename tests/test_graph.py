@@ -1,10 +1,23 @@
 """Tests for graph.py - InputSpec and Graph classes."""
 
+from typing import TypedDict
+
 import pytest
 
 from hypergraph import InputSpec
 from hypergraph.graph import Graph, GraphConfigError
 from hypergraph.nodes.function import node
+
+
+class DescribedItem(TypedDict):
+    item_number: str
+    body: str
+    tone: str
+
+
+@node(output_name="described")
+def describe_item(item_number: str, body: str, tone: str = "calm") -> str:
+    return f"{item_number}:{body}:{tone}"
 
 
 class TestInputSpec:
@@ -200,6 +213,71 @@ class TestGraphDescribe:
         graph = Graph([single], name="simple")
 
         assert graph.describe(show_types=False) == ("# simple\n  Inputs:\n    required: x\n  Outputs: result\n  Nodes: single")
+
+    @staticmethod
+    def _inputs(graph, **options) -> dict[str, str]:
+        lines = graph.describe(**options).split("  Outputs:")[0].splitlines()[2:]
+        return {kind.strip(): names.strip() for kind, _, names in (line.partition(":") for line in lines)}
+
+    @pytest.mark.parametrize(
+        ("returns", "outputs", "schema"),
+        [
+            (list[DescribedItem], "items", None),
+            (list, "items", DescribedItem),
+            (list[dict], "items", None),
+            (tuple[list[DescribedItem], int], ("items", "count"), None),
+        ],
+    )
+    def test_describe_leaves_out_what_each_mapped_item_supplies(self, returns, outputs, schema):
+        def produce(text: str):
+            return []
+
+        produce.__annotations__["return"] = returns
+        mapped = Graph([describe_item], name="described").as_node().map_over("items", identity="item_number", schema=schema)
+
+        assert self._inputs(Graph([node(output_name=outputs)(produce), mapped])) == {"required": "text (str)"}
+
+    def test_describe_keeps_what_the_caller_passes_to_a_mapped_graph(self):
+        @node(output_name="styled")
+        def style_item(body: str, style: str, volume: int = 3) -> str:
+            return body
+
+        @node(output_name="items")
+        def produce(text: str) -> list[DescribedItem]:
+            return []
+
+        child = Graph([describe_item, style_item], name="described")
+        mapped = child.as_node().map_over("items", identity="item_number")
+
+        assert self._inputs(Graph([produce, mapped])) == {"required": "text (str), style (str)", "optional": "volume (int)"}
+        assert self._inputs(Graph([produce, mapped]).bind(style="plain")) == {
+            "required": "text (str)",
+            "optional": "volume (int)",
+            "bound": "style",
+        }
+        wrapped = Graph([child.as_node()], name="wrapped").as_node().map_over("items", identity="item_number")
+        assert self._inputs(Graph([produce, wrapped])) == {"required": "text (str), style (str)", "optional": "volume (int)"}
+        nested = Graph([produce, mapped], name="nested")
+        assert self._inputs(Graph([nested.as_node()])) == {"required": "text (str), style (str)", "optional": "volume (int)"}
+        assert self._inputs(Graph([nested.as_node(namespaced=True)])) == {
+            "required": "nested.text (str), nested.style (str)",
+            "optional": "nested.volume (int)",
+        }
+
+    def test_describe_keeps_an_item_field_that_another_step_takes_from_the_caller(self):
+        @node(output_name="items")
+        def produce(body: bytes) -> list[DescribedItem]:
+            return []
+
+        mapped = Graph([describe_item], name="described").as_node().map_over("items", identity="item_number")
+
+        assert self._inputs(Graph([produce, mapped])) == {"required": "body (bytes)"}
+
+    @pytest.mark.parametrize("mapped_inputs", [("item_number",), ("item_number", "body")])
+    def test_describe_keeps_the_lists_a_plain_map_over_takes(self, mapped_inputs):
+        graph = Graph([Graph([describe_item], name="described").as_node().map_over(*mapped_inputs)])
+
+        assert self._inputs(graph, show_types=False) == {"required": "item_number, body", "optional": "tone"}
 
 
 class TestGraphConstruction:
