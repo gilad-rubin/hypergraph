@@ -10,7 +10,6 @@ from hypergraph.materialization import LanceDBStore
 
 
 class Chunk(TypedDict):
-    chunk_id: str
     chunk_text: str
 
 
@@ -26,8 +25,8 @@ class Embedder:
 
 
 @node(output_name="chunks")
-def split_chunks(text: str) -> list[Chunk]:
-    return [Chunk(chunk_id=f"c-{index}", chunk_text=part) for index, part in enumerate(text.split())]
+def split_chunks(text: str) -> dict[str, Chunk]:
+    return {f"c-{index}": Chunk(chunk_text=part) for index, part in enumerate(text.split())}
 
 
 @node(output_name="vector")

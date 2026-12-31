@@ -16,6 +16,7 @@ from hypergraph.materialization._schema import (
     is_internal_column,
     python_type_to_arrow,
     require_public_changes,
+    require_row_identity,
 )
 from hypergraph.materialization._table_store import TableStore
 from hypergraph.materialization._types import RowReceipt, RowStatus, TableReceipt, WriteOutcome
@@ -111,6 +112,7 @@ class Table:
     def append(self, *args: Any, **kwargs: Any) -> RowReceipt | TableReceipt:
         """Append in one write the rows whose identities are absent; one already stored, or earlier in the list, is skipped."""
         items, single = self._items(*args, **kwargs)
+        require_row_identity("Table.append()", self._identity, items)
         present = {
             row[self._identity]
             for lookup in _key_lookups(items, (self._identity,))

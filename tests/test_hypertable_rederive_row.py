@@ -23,9 +23,9 @@ ENRICHED: list[str] = []
 
 
 @node(output_name="pages")
-def split_pages(text: str) -> list[dict]:
+def split_pages(text: str) -> dict[str, dict]:
     CALLS["split"] += 1
-    return [{"page_id": f"p{i}", "page_text": part} for i, part in enumerate(text.split("|"))]
+    return {f"p{i}": {"page_text": part} for i, part in enumerate(text.split("|"))}
 
 
 @node(output_name="summary")

@@ -30,7 +30,7 @@ from typing import Any
 import networkx as nx
 
 from hypergraph import Graph
-from hypergraph.exceptions import DuplicateChildIdentityError
+from hypergraph.exceptions import ChildItemsError
 from hypergraph.materialization._commit import (
     ChildGenerations,
     ChildWrites,
@@ -38,8 +38,7 @@ from hypergraph.materialization._commit import (
     TableCommitter,
     dedup_child_rows,
     dedup_rows,
-    normalize_to_dict,
-    refuse_colliding_identities,
+    require_stored_key_type,
     write_generation,
 )
 from hypergraph.materialization._fingerprint import record_data
@@ -52,6 +51,7 @@ from hypergraph.materialization._provenance import (
     ReconcileResult,
     ReconcileUnavailable,
     RunRoutedGraph,
+    normalize_child_items,
     normalize_value,
     split_boundary_provenance,
 )
@@ -79,7 +79,6 @@ from hypergraph.runners import PauseInfo, RunStatus
 
 __all__ = [
     "WritePlanner",
-    "normalize_to_dict",
 ]
 
 
@@ -307,6 +306,7 @@ class WritePlanner:
         self._page_max_concurrency = page_max_concurrency
         self._commit = TableCommitter(store, spec, identity, columns)
         self._rows = RowBuilder(self._commit, spec, identity, provenance)
+        self._key_types_checked: set[str] = set()
 
     @property
     def journal(self) -> RecipeJournal:
@@ -413,7 +413,7 @@ class WritePlanner:
         boundary that also produces a stored parent column forces.
 
         Repair work is the other case — either the fan-out boundary re-ran to
-        rebuild the child item list (``rebuilt``), or a child row was derived.
+        return the child items again (``rebuilt``), or a child row was derived.
         A repair is ``HEALED`` when everything it derived landed healthy, and
         plain ``UPDATED`` when a child is still stored in error: a heal that
         did not heal is not a heal (#204, #314).
@@ -508,15 +508,6 @@ class WritePlanner:
     # -- children ------------------------------------------------------------
 
     @staticmethod
-    def _child_items(outputs: Mapping[str, Any], child_spec: TableSpec) -> list[Any] | None:
-        if not child_spec.child_graph or child_spec.map_input is None:
-            return None
-        child_items = outputs.get(child_spec.map_input)
-        if not child_items or not isinstance(child_items, list):
-            return None
-        return child_items
-
-    @staticmethod
     def _child_annotations(existing: Mapping[str, Any] | None, spec: TableSpec) -> dict[str, Any]:
         """What a child row holds besides its content: every column that is not a source, a derived value or internal.
 
@@ -556,7 +547,7 @@ class WritePlanner:
     def _insert_child_item(
         self,
         parent_id: Any,
-        raw_item: Any,
+        child_item: dict[str, object],
         child_spec: TableSpec,
         bound_graph: Graph,
         child_gens: ChildGenerations,
@@ -564,7 +555,6 @@ class WritePlanner:
     ) -> Generator[RunGraph, Any, bool]:
         """Write one mapped item's row; ``False`` when a stop left it unfinished."""
         write_gen = child_gens.for_table(child_spec.name)
-        child_item = {child_spec.identity: "", **normalize_to_dict(raw_item)}
         child_identity = child_item[child_spec.identity]
         child_inputs = {
             column.name: child_item[column.name]
@@ -678,7 +668,7 @@ class WritePlanner:
     def _insert_children_items(
         self,
         parent_id: Any,
-        child_items: list[Any],
+        child_items: Collection[dict[str, object]],
         child_spec: TableSpec,
         child_gens: ChildGenerations,
         fresh: bool = False,
@@ -695,6 +685,11 @@ class WritePlanner:
         operations = tuple(self._insert_child_item(parent_id, item, child_spec, bound_graph, child_gens, fresh) for item in child_items)
         return all((yield RunOperations(operations, self._page_max_concurrency))) if operations else True
 
+    def _require_stored_key_types(self, parent_id: object) -> None:
+        """Refuse a key type the child tables do not store, before any of them is written."""
+        for child_spec in self._spec.children:
+            require_stored_key_type(self._commit.store, child_spec.name, child_spec, parent_id, self._key_types_checked)
+
     def _insert_children(
         self,
         parent_id: Any,
@@ -702,15 +697,14 @@ class WritePlanner:
         child_gens: ChildGenerations,
         fresh: bool = False,
     ) -> Generator[RunGraph, Any, list[TableSpec]]:
-        """Write every child table's rows from the item lists one parent run produced.
+        """Write every child table's rows from the items one parent run produced.
 
-        Every list is checked before the first child write, so a colliding
-        child identity in any child table leaves all of them untouched (#499).
+        Every fan-out's items are normalized before the first child write, so
+        a refusal in any child table leaves all of them untouched (#499).
         Returns the child tables a stop left with unfinished rows.
         """
-        selected = [(child_spec, items) for child_spec in self._spec.children if (items := self._child_items(outputs, child_spec)) is not None]
-        for child_spec, child_items in selected:
-            refuse_colliding_identities(child_items, child_spec.identity, table=child_spec.name, parent=parent_id)
+        selected = [(child_spec, normalize_child_items(outputs, child_spec, parent=parent_id)) for child_spec in self._spec.children]
+        self._require_stored_key_types(parent_id)
         unfinished: list[TableSpec] = []
         for child_spec, child_items in selected:
             if not (yield from self._insert_children_items(parent_id, child_items, child_spec, child_gens, fresh)):
@@ -754,7 +748,7 @@ class WritePlanner:
         """Whether rewriting an unchanged parent as ``row`` changes what a reader sees (R13).
 
         It does when a fan-out boundary's stamp moved — the run derived a
-        different item list than the one recorded — or when a derived column's
+        different set of items than the one recorded — or when a derived column's
         value differs from the stored one, as a node whose output varies
         between runs can make it. Either is a rebuild, reported the way the
         plain shape reports one. A rewrite that only moves recipe or column
@@ -784,19 +778,14 @@ class WritePlanner:
         outputs = reconciled.output_values()
         provenances = reconciled.provenance_values()
         identity_value = item[self._identity]
-        # Every re-derived item list is checked before the first child write
-        # (#499). A rebuilt list comes from deduplicated stored rows, so it is
-        # unique by construction.
-        for selection in reconciled.children:
-            if isinstance(selection, DerivedChildren):
-                refuse_colliding_identities(selection.items, selection.spec.identity, table=selection.spec.name, parent=identity_value)
+        self._require_stored_key_types(identity_value)
         unfinished: list[TableSpec] = []
         for selection in reconciled.children:
             if isinstance(selection, RebuildChildren):
                 rows = self._commit.read_rows(selection.spec.name, (("_parent_id", "eq", identity_value),))
                 child_items = self._rows.rebuild_child_items(rows, selection.spec)
             elif isinstance(selection, DerivedChildren):
-                child_items = list(selection.items)
+                child_items = selection.items
             else:
                 raise TypeError(f"unsupported child selection: {type(selection).__name__}")
             if not (yield from self._insert_children_items(identity_value, child_items, selection.spec, child_gens)):
@@ -1162,8 +1151,8 @@ class WritePlanner:
         except RunStopped:
             self._commit.discard_children(identity_value, child_gens)
             return stopped_receipt(identity_value, WriteOutcome.SKIPPED)
-        except DuplicateChildIdentityError as error:
-            # Every arm refuses a colliding item list before its first child
+        except ChildItemsError as error:
+            # Every arm refuses a fan-out's items before its first child
             # write, so nothing below this parent was touched. The refusal is
             # a per-row data failure: a total-loss ERROR row, even for a parent
             # that was COMPLETE and would otherwise have been skipped (#499).
@@ -1192,6 +1181,8 @@ class WritePlanner:
         existing = plan.row
         try:
             reconciled = yield from self._reconcile(item, existing, provided=provided_names)
+        except ChildItemsError:
+            raise
         except Exception as error:
             if self._on_error == "raise":
                 raise
@@ -1241,7 +1232,7 @@ class WritePlanner:
             return stopped_receipt(identity_value, outcome)
         if plan.parent_skipped:
             # A DerivedChildren selection means the fan-out boundary re-ran to
-            # regenerate the item list, so this pass DID derive — even when
+            # return the items again, so this pass DID derive — even when
             # every child row it then wrote was an unchanged re-stamp and the
             # only other effect was retiring a stale row (an extra child row
             # left behind by an interrupted write).
@@ -1344,7 +1335,11 @@ class WritePlanner:
     ) -> tuple[dict[str, Any], dict[str, Any], bool, int]:
         existing = self._commit.read_one(self._spec.name, self._identity, identity_value)
         if existing is None:
-            raise KeyError(identity_value)
+            raise KeyError(
+                f"HyperTable row does not exist.\n\nIdentity: {self._identity}={identity_value!r}\n\n"
+                "Nothing from this call was written.\n\n"
+                "How to fix: insert the row before updating it, or use an existing identity."
+            )
         item: dict[str, Any] = {self._identity: identity_value}
         for column in self._spec.columns:
             if column.role not in ("source", "answer") or column.name not in existing:
@@ -1606,7 +1601,7 @@ class WritePlanner:
                 self._commit.discard_children(existing[self._identity], child_gens)
                 receipts.append(stopped_receipt(existing[self._identity], WriteOutcome.SKIPPED))
                 continue
-            except DuplicateChildIdentityError as error:
+            except ChildItemsError as error:
                 if self._on_error == "raise":
                     raise
                 self._error_parent(item, source_inputs, write_gen, error, existing)

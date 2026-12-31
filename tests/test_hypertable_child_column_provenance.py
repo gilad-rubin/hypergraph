@@ -41,21 +41,20 @@ class Embedder:
 
 
 class Page(TypedDict):
-    page_id: str
     page_text: str
 
 
 @node(output_name="pages")
-def split_pages(text: str) -> list[Page]:
+def split_pages(text: str) -> dict[str, Page]:
     CALLS["split"] += 1
-    return [Page(page_id=f"p{i}", page_text=part) for i, part in enumerate(text.split("|"))]
+    return {f"p{i}": Page(page_text=part) for i, part in enumerate(text.split("|"))}
 
 
 @node(output_name="pages")
-def split_pages_v2(text: str) -> list[Page]:
+def split_pages_v2(text: str) -> dict[str, Page]:
     CALLS["split_v2"] += 1
     parts = text.split("|")  # different code, same pages
-    return [Page(page_id=f"p{i}", page_text=part) for i, part in enumerate(parts)]
+    return {f"p{i}": Page(page_text=part) for i, part in enumerate(parts)}
 
 
 @node(output_name="summary")

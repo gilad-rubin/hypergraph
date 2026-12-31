@@ -14,13 +14,17 @@ import dataclasses
 import inspect
 import types
 import typing
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, RootModel
 
 from hypergraph.graph import GraphConfigError
+from hypergraph.nodes import GraphNode
+
+if TYPE_CHECKING:
+    from hypergraph import Graph
 
 # --- Reserved / internal column names (one source of truth) ---
 
@@ -83,6 +87,18 @@ def require_public_changes(verb: str, identity: str, names: Iterable[str]) -> No
         )
 
 
+def require_row_identity(verb: str, identity: str, rows: Iterable[Mapping[str, object]]) -> None:
+    """Refuse a call in which a row does not name the identity it is stored under."""
+    for position, row in enumerate(rows):
+        if row.get(identity) is None:
+            raise ValueError(
+                f"{verb} needs {identity!r} for each row.\n\n"
+                f"Row {position} has no {identity!r}, the identity it would be stored under. It has: {', '.join(row) or 'nothing'}. "
+                "Nothing from this call was written.\n\n"
+                f"How to fix: give every row its {identity!r}."
+            )
+
+
 # --- Column / table specs ---
 
 
@@ -106,6 +122,8 @@ class TableSpec:
     map_input: str | None = None
     #: Child grains only: the item fields a new row shares with the row it continues (``map_over(lineage=...)``).
     lineage: tuple[str, ...] = ()
+    #: Child grains only: the type of the keys in the dict its rows come from, as the identity column stores them.
+    key_type: type = str
 
 
 def record_columns(spec: TableSpec) -> dict[str, Any]:
@@ -176,20 +194,40 @@ def return_type(node: Any) -> Any:
     return typing.get_type_hints(func).get("return", str)
 
 
+def mapped_dict_types(annotation: object) -> tuple[object, object] | None:
+    """The key type and the item type of a ``dict[K, Item]`` annotation, or ``None`` for any other."""
+    hint, _ = bare_type(annotation)
+    origin, args = typing.get_origin(hint), typing.get_args(hint)
+    if isinstance(origin, type) and issubclass(origin, Mapping) and len(args) == 2:
+        return args[0], args[1]
+    return None
+
+
+def _child_key_type(graph: Graph, map_input: str) -> type:
+    """The type of the identity column a fan-out's keys go into: ``int`` when a step returning it says so, else ``str``."""
+    for node in graph.nodes.values():
+        mapped = mapped_dict_types(node.get_output_type(map_input))
+        if mapped is not None:
+            return int if bare_type(mapped[0])[0] is int else str
+    return str
+
+
 def item_schema_fields(schema: Any) -> tuple[str, ...]:
     """Field names of a mapped-item schema, or ``()`` when it has none.
 
     Used by the fan-out viz to tell an inner input that is fed by an item
-    field (``page_text`` off a ``list[PageItem]``) apart from a genuine
+    field (``page_text`` off a ``dict[int, PageItem]``) apart from a genuine
     external input. Accepts either the item type directly (``PageItem``) or
-    the producer's ``list[PageItem]`` annotation. Only mapping-like schemas
-    (TypedDicts, dataclasses, Pydantic models) expose fields; a ``list[str]``
+    the producer's ``dict[int, PageItem]`` annotation. Only mapping-like schemas
+    (TypedDicts, dataclasses, Pydantic models) expose fields; a ``dict[int, str]``
     item has none, so the caller falls back to the entrypoint.
     """
     if schema is None:
         return ()
     origin = typing.get_origin(schema)
-    if origin in (list, tuple):
+    if (mapped := mapped_dict_types(schema)) is not None:
+        schema = mapped[1]
+    elif origin in (list, tuple):
         args = typing.get_args(schema)
         if not args:
             return ()
@@ -450,9 +488,7 @@ def analyze_table(
     # that resolve to one name (#519), would write one physical table.
     fan_outs: dict[str, tuple[str, str]] = {}
     for map_node in map_over_nodes:
-        spec = _analyze_map_over(map_node, components)
-        if spec is None:
-            continue
+        spec = _analyze_map_over(map_node, components, graph)
         fan_out = getattr(map_node, "name", None) or repr(map_node)
         if spec.name == JOURNAL_TABLE:
             raise GraphConfigError(
@@ -511,7 +547,7 @@ def analyze_table(
     derived_cols = [c for c in root_columns if c.role in ("derived", "answer")]
     prov_cols = [_column(f"{PROVENANCE_PREFIX}{c.name}", role="internal") for c in derived_cols]
     # One boundary provenance column per map_over input: the recipe hash (+ distinct child-identity count)
-    # of the node producing the mapped items. Child specs over one input share it; the items list itself
+    # of the node producing the mapped items. Child specs over one input share it; the dict of items
     # is never stored.
     boundary_inputs = dict.fromkeys(cs.map_input for cs in child_specs if cs.map_input)
     boundary_prov_cols = [_column(f"{PROVENANCE_PREFIX}{map_input}", role="internal") for map_input in boundary_inputs]
@@ -534,14 +570,49 @@ def analyze_table(
     return TableSpec(name=table_name, identity=identity, columns=final_columns, children=child_specs)
 
 
-def _analyze_map_over(map_node: Any, components: dict[str, Any]) -> TableSpec | None:
-    config = map_node._map_config if hasattr(map_node, "_map_config") else {}
-    identity = config.get("identity", "item_id")
-    inner_graph = getattr(map_node, "graph", None) or getattr(map_node, "_graph", None)
-    raw_map_over = getattr(map_node, "_map_over", None)
-    map_input = raw_map_over[0] if isinstance(raw_map_over, list) and raw_map_over else config.get("map_over")
+def table_fan_outs(graph: Graph) -> list[GraphNode]:
+    """The graph's own ``map_over`` steps, one per child table; one that cannot make a child table is refused."""
+    fan_outs: list[GraphNode] = []
+    map_inputs: list[str] = []
+    for node in graph.nodes.values():
+        if not isinstance(node, GraphNode) or (config := node.map_execution_config) is None:
+            continue
+        over = ", ".join(repr(name) for name in config.params)
+        if len(config.params) > 1:
+            raise GraphConfigError(
+                f"HyperTable cannot make one child table from map_over({over}) on step {node.name!r}.\n\n"
+                "A child table has one row for each key of one dict, so it maps over one name.\n\n"
+                "How to fix: return one dict whose items hold the fields of both, and map over that name."
+            )
+        if not config.identity:
+            raise GraphConfigError(
+                f"HyperTable needs identity= in map_over({over}) on step {node.name!r}.\n\n"
+                "Each mapped item becomes a child row, and nothing says which column names that row.\n\n"
+                f'How to fix: pass it, e.g. map_over({over}, identity="item_id"), and return a dict of item_id to item for {over}. '
+                "To store only what a later step makes of the mapped results, put the map and that step in one Graph and add it with as_node()."
+            )
+        fan_outs.append(node)
+        map_inputs.extend(config.params)
+    returned = {name for node in graph.nodes.values() if node not in fan_outs for name in node.data_outputs}
+    for node, name in zip(fan_outs, map_inputs, strict=True):
+        if name not in returned:
+            raise GraphConfigError(
+                f"HyperTable cannot fill the child table of map_over({name!r}) on step {node.name!r}.\n\n"
+                f"No other step of this graph returns {name!r}, so the table would have no items and stay empty.\n\n"
+                f"How to fix: add a step that returns {name!r} as a dict of child identity to item, or map over the name of one that does. "
+                "A step inside another map_over runs once per child row, so its result belongs to that child table."
+            )
+    return fan_outs
 
-    child_columns = [_column(identity, role="identity"), _column(PARENT_LINK_COLUMN, role="parent_link")]
+
+def _analyze_map_over(map_node: Any, components: dict[str, Any], graph: Graph) -> TableSpec:
+    config = map_node.map_execution_config
+    identity = config.identity
+    (map_input,) = config.params
+    inner_graph = map_node.graph
+    key_type = _child_key_type(graph, map_input)
+
+    child_columns = [_column(identity, role="identity", python_type=key_type), _column(PARENT_LINK_COLUMN, role="parent_link")]
 
     if inner_graph:
         input_types = _input_types(inner_graph)
@@ -568,13 +639,13 @@ def _analyze_map_over(map_node: Any, components: dict[str, Any]) -> TableSpec | 
 
     child_columns.extend(_internal_columns())
 
-    lineage = tuple(config.get("lineage") or ())
-    held = set(item_schema_fields(config.get("schema"))) | {column.name for column in child_columns if column.role == "source"}
+    lineage = tuple(map_node._map_config.get("lineage") or ())
+    held = {identity, *item_schema_fields(config.schema), *(column.name for column in child_columns if column.role == "source")}
     if unknown := [name for name in lineage if name not in held]:
         raise GraphConfigError(
             "map_over(lineage=...) names fields the child rows do not hold.\n\n"
             f"Unknown: {', '.join(unknown)}\n\n"
-            "How to fix: name source fields of the mapped items (the child graph's inputs, or their schema's fields)."
+            "How to fix: name the identity or source fields of the mapped items (the child graph's inputs, or their schema's fields)."
         )
     return TableSpec(
         name=identity.replace("_id", ""),
@@ -584,4 +655,5 @@ def _analyze_map_over(map_node: Any, components: dict[str, Any]) -> TableSpec | 
         child_graph=inner_graph,
         map_input=map_input,
         lineage=lineage,
+        key_type=key_type,
     )

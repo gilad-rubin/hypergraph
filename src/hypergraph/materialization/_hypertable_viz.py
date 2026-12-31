@@ -6,8 +6,9 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from hypergraph.graph import Graph
+from hypergraph.graph.core import _identity_map_item_fields
 from hypergraph.materialization._provenance import find_boundary_node
-from hypergraph.materialization._schema import TableSpec, item_schema_fields, return_type
+from hypergraph.materialization._schema import TableSpec
 
 
 def fanout_viz_edges(
@@ -41,14 +42,7 @@ def fanout_map_fields(
         producer = find_boundary_node(graph, child_spec)
         if producer is None:
             continue
-        config = getattr(map_node, "_map_config", None) or {}
-        schema = config.get("schema")
-        if schema is None:
-            try:
-                schema = return_type(producer)
-            except Exception:
-                schema = None
-        fields[(producer.name, map_node.name)] = item_schema_fields(schema)
+        fields[(producer.name, map_node.name)] = _identity_map_item_fields(map_node, producer)
     return fields
 
 

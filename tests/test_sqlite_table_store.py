@@ -185,14 +185,13 @@ def test_a_key_that_is_not_a_column_is_ignored_and_the_callers_row_is_unchanged(
 
 
 class SpokenUtterance(TypedDict):
-    utterance_id: str
     text: str
     speaker: str
 
 
 @node(output_name="utterances")
-def split_spoken(transcript: str) -> list[SpokenUtterance]:
-    return [SpokenUtterance(utterance_id=f"u{i}", text=word, speaker="Alice") for i, word in enumerate(transcript.split())]
+def split_spoken(transcript: str) -> dict[str, SpokenUtterance]:
+    return {f"u{i}": SpokenUtterance(text=word, speaker="Alice") for i, word in enumerate(transcript.split())}
 
 
 @node(output_name="loud")

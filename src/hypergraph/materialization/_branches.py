@@ -19,10 +19,10 @@ from hypergraph.materialization._branch_registry import (
     load_branch_records,
     save_branch_record,
 )
-from hypergraph.materialization._commit import dedup_child_rows, dedup_rows, refuse_colliding_identities, write_generation
+from hypergraph.materialization._commit import dedup_child_rows, dedup_rows, require_stored_key_type, write_generation
 from hypergraph.materialization._fingerprint import recorded_values
 from hypergraph.materialization._indexes import BranchIndexBinding, IndexPolicy
-from hypergraph.materialization._provenance import Provenance, normalize_value, split_boundary_provenance
+from hypergraph.materialization._provenance import Provenance, normalize_child_items, normalize_value, split_boundary_provenance
 from hypergraph.materialization._recipe_journal import RecipeJournal
 from hypergraph.materialization._schema import (
     PARENT_LINK_COLUMN,
@@ -32,11 +32,12 @@ from hypergraph.materialization._schema import (
     ColumnSpec,
     TableSpec,
     analyze_table,
+    table_fan_outs,
 )
 from hypergraph.materialization._table_store import RowPredicate
 from hypergraph.materialization._types import RowReceipt, RowStatus, TableReceipt, TableStatus, WriteOutcome
 from hypergraph.materialization._write_actions import RunGraph, WriteOperation
-from hypergraph.materialization._writes import normalize_to_dict, read_stop, stopped_receipt
+from hypergraph.materialization._writes import read_stop, stopped_receipt
 
 if TYPE_CHECKING:
     from hypergraph.materialization._hypertable import HyperTable
@@ -138,7 +139,7 @@ def _build_layout(graph: Graph, identity: str, root_name: str) -> _Layout:
             f"Graph: {graph.name or 'unnamed'}\n\n"
             "How to fix: pass the complete configured search-index recipe Graph."
         )
-    mapped = [node for node in graph_nodes if getattr(node, "_map_config", None)]
+    mapped = table_fan_outs(graph)
     if mapped:
         root_graph = Graph([node for node in graph_nodes if node not in mapped], name=graph.name)
         root_bindings = {key: value for key, value in components.items() if key in set(root_graph.inputs.all)}
@@ -168,7 +169,7 @@ def _build_layout(graph: Graph, identity: str, root_name: str) -> _Layout:
             raise GraphConfigError(
                 "HyperTable.attach() could not resolve a child-grain boundary.\n\n"
                 f"Child table: {child_spec.name!r}\n\n"
-                "How to fix: produce the mapped item list from one named graph node before map_over()."
+                "How to fix: produce the dict of mapped items from one named graph node before map_over()."
             )
         boundary_lineage = _node_lineage(provenance, boundary, root_lineages, child_spec.map_input)
         grain_lineage = _digest("child-grain", root_grain.lineage, boundary_lineage, child_spec.identity)
@@ -635,6 +636,7 @@ class MaterializationBranch:
         deleted = 0
         root_gen = self._root._store.max_write_gen(self._root.table_name) + 1
         child_gens: dict[str, int] = {}
+        key_types_checked: set[str] = set()
         for root_row in root_rows:
             parent_id = root_row[self._root._identity]
             values = self._logical_values(root_grain, "root", root_row)
@@ -663,23 +665,19 @@ class MaterializationBranch:
                 elif self._layout.provenance.lacks_fan_out_list(self._layout.provenance.node_params(grain.boundary_node), values):
                     raise RuntimeError(f"Materialization Branch boundary {grain.spec.map_input!r} is missing stored inputs")
                 else:
-                    boundary_input = grain.spec.map_input
-                    assert boundary_input is not None
                     boundary_graph = self._layout.provenance.column_graph(grain.boundary_node)
                     result = yield RunGraph(boundary_graph, self._layout.provenance.node_inputs(grain.boundary_node, values))
                     stopped = read_stop(boundary_graph, result) is not None
                     if stopped:
                         break
-                    raw_items = _run_values(result).get(boundary_input)
-                    items = [normalize_to_dict(item) for item in raw_items] if isinstance(raw_items, list) else []
-                    stamp = self._layout.provenance.boundary_provenance_value(provenance, items, grain.spec.identity)
+                    items = list(normalize_child_items(_run_values(result), grain.spec, parent=parent_id))
+                    stamp = self._layout.provenance.boundary_provenance_value(provenance, len(items))
                     boundary_stamps[grain.key] = {f"{PROVENANCE_PREFIX}{plan.boundary_physical}": stamp}
                     self._record_recipe(grain.boundary_node)
+                require_stored_key_type(self._root._store, table_name, grain.spec, parent_id, key_types_checked)
                 selected.append((grain, table_name, child_rows, items))
-            # Every grain's item list is checked before the first child write,
-            # so a colliding child identity leaves this root row untouched (#499).
-            for grain, _table_name, _child_rows, items in selected:
-                refuse_colliding_identities(items, grain.spec.identity, table=grain.spec.name, parent=parent_id)
+            # Every grain's items were normalized before the first child write,
+            # so a refused fan-out leaves this root row untouched (#499).
             superseded: list[tuple[str, RowPredicate]] = []
             retired: list[tuple[str, RowPredicate]] = []
             for grain, table_name, child_rows, items in selected:

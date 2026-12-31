@@ -238,7 +238,6 @@ def test_a_value_that_does_not_fit_its_model_fails_the_row(open_store):
 
 
 class Page(BaseModel):
-    page_id: str
     section: Section
     note: str | None = None
 
@@ -249,9 +248,9 @@ class Verdict(BaseModel):
 
 
 @node(output_name="pages")
-def split_pages(text: str) -> list[Page]:
+def split_pages(text: str) -> dict[str, Page]:
     CALLS.append("split")
-    return [Page(page_id=f"p{index}", section=Section(heading=part)) for index, part in enumerate(text.split())]
+    return {f"p{index}": Page(section=Section(heading=part)) for index, part in enumerate(text.split())}
 
 
 @node(output_name="verdict")
@@ -299,8 +298,8 @@ def test_mapped_items_carry_models_in_and_out(open_store):
 
 
 @node(output_name=("meta", "pages"))
-def read_both(text: str) -> tuple[Meta, list[dict]]:
-    return Meta(title=text), [{"page_id": f"p{index}", "page_text": part} for index, part in enumerate(text.split())]
+def read_both(text: str) -> tuple[Meta, dict[str, dict]]:
+    return Meta(title=text), {f"p{index}": {"page_text": part} for index, part in enumerate(text.split())}
 
 
 @node(output_name="loud")

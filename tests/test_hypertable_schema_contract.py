@@ -241,13 +241,12 @@ def test_an_added_source_column_takes_its_declared_type_not_its_first_value(reop
 
 
 class Page(TypedDict):
-    page_id: str
     page_text: str
 
 
 @node(output_name="pages")
-def split_pages(text: str) -> list[Page]:
-    return [Page(page_id=f"p{index}", page_text=word) for index, word in enumerate(text.split())]
+def split_pages(text: str) -> dict[str, Page]:
+    return {f"p{index}": Page(page_text=word) for index, word in enumerate(text.split())}
 
 
 @node(output_name="loud")

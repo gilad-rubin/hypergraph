@@ -69,13 +69,12 @@ def _matches(row: dict[str, Any], where) -> bool:
 
 
 class Utterance(TypedDict):
-    utterance_id: str
     text: str
 
 
 @node(output_name="utterances")
-def split_words(text: str) -> list[Utterance]:
-    return [Utterance(utterance_id=f"u{i}", text=word) for i, word in enumerate(text.split())]
+def split_words(text: str) -> dict[str, Utterance]:
+    return {f"u{i}": Utterance(text=word) for i, word in enumerate(text.split())}
 
 
 @node(output_name="clean_text")
@@ -116,8 +115,8 @@ def test_upsert_writes_new_children_before_deleting_old_children() -> None:
 
 
 @node(output_name="items")
-def one_item(text: str) -> list[Utterance]:
-    return [Utterance(utterance_id="u0", text=text)]
+def one_item(text: str) -> dict[str, Utterance]:
+    return {"u0": Utterance(text=text)}
 
 
 def _single_child_table(store, runner=None):

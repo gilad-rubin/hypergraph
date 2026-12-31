@@ -174,8 +174,8 @@ def test_child_rows_stamp_their_own_child_recipe(tmp_path):
     from hypergraph import Graph
 
     @node(output_name="pages")
-    def split(text: str) -> list[dict]:
-        return [{"page_id": f"p{i}", "page_text": part} for i, part in enumerate(text.split(), start=1)]
+    def split(text: str) -> dict[str, dict]:
+        return {f"p{i}": {"page_text": part} for i, part in enumerate(text.split(), start=1)}
 
     @node(output_name="tagged")
     def tag(page_text: str, tag_value: str) -> str:
@@ -245,8 +245,8 @@ def test_sync_stamps_unstamped_child_rows_via_the_bump_path(tmp_path):
     from hypergraph import Graph
 
     @node(output_name="pages")
-    def split(text: str) -> list[dict]:
-        return [{"page_id": f"p{i}", "page_text": part} for i, part in enumerate(text.split(), start=1)]
+    def split(text: str) -> dict[str, dict]:
+        return {f"p{i}": {"page_text": part} for i, part in enumerate(text.split(), start=1)}
 
     @node(output_name="tagged")
     def tag(page_text: str) -> str:
@@ -279,8 +279,8 @@ def test_sync_stamps_unstamped_child_rows_via_the_bump_path(tmp_path):
 
 def test_drift_names_the_rows_that_drifted(tmp_path):
     @node(output_name="pages")
-    def split(text: str) -> list[dict]:
-        return [{"page_id": f"p{i}", "page_text": part} for i, part in enumerate(text.split(), start=1)]
+    def split(text: str) -> dict[str, dict]:
+        return {f"p{i}": {"page_text": part} for i, part in enumerate(text.split(), start=1)}
 
     @node(output_name="tagged")
     def tag(page_text: str, tag_value: str) -> str:

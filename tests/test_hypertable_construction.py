@@ -16,7 +16,6 @@ from hypergraph.runners import SyncRunner
 
 
 class Utterance(TypedDict):
-    utterance_id: str
     text: str
     speaker: str
     start: float
@@ -38,11 +37,11 @@ class Converter:
     def cache_key(self) -> str:
         return "two-utterances"
 
-    def convert(self, source: str) -> list[Utterance]:
-        return [
-            Utterance(utterance_id="u0", text=f"{source} one", speaker="Alice", start=0.0, end=1.0),
-            Utterance(utterance_id="u1", text=f"{source} two", speaker="Bob", start=1.0, end=2.0),
-        ]
+    def convert(self, source: str) -> dict[str, Utterance]:
+        return {
+            "u0": Utterance(text=f"{source} one", speaker="Alice", start=0.0, end=1.0),
+            "u1": Utterance(text=f"{source} two", speaker="Bob", start=1.0, end=2.0),
+        }
 
 
 @node(output_name="audio_path")
@@ -66,15 +65,12 @@ def embed_text(clean_text: str, embedder: Embedder) -> list[float]:
 
 
 @node(output_name="utterances")
-def split_utterances(transcript: str) -> list[Utterance]:
-    return [
-        Utterance(utterance_id="u0", text="hello", speaker="Alice", start=0.0, end=1.0),
-        Utterance(utterance_id="u1", text="world", speaker="Bob", start=1.0, end=2.0),
-    ]
+def split_utterances(transcript: str) -> dict[str, Utterance]:
+    return {"u0": Utterance(text="hello", speaker="Alice", start=0.0, end=1.0), "u1": Utterance(text="world", speaker="Bob", start=1.0, end=2.0)}
 
 
 @node(output_name="utterances")
-def convert_source(source: str, converter: Converter) -> list[Utterance]:
+def convert_source(source: str, converter: Converter) -> dict[str, Utterance]:
     return converter.convert(source)
 
 

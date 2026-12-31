@@ -1,7 +1,7 @@
 # Example: documents and page rows
 
-A document is the root entity. Splitting produces page items, and a mapped
-child graph derives page-level columns.
+A document is the root entity. Splitting returns a dict of pages, each under its
+`page_id`, and a mapped child graph derives page-level columns.
 
 ```python
 from typing import TypedDict
@@ -11,16 +11,15 @@ from hypergraph.materialization import LanceDBStore
 
 
 class Page(TypedDict):
-    page_id: str
     text: str
 
 
 @node(output_name="pages")
-def split_pages(text: str) -> list[Page]:
-    return [
-        Page(page_id=f"p-{index}", text=page)
+def split_pages(text: str) -> dict[str, Page]:
+    return {
+        f"p-{index}": Page(text=page)
         for index, page in enumerate(text.split("\f"), start=1)
-    ]
+    }
 
 
 @node(output_name="clean_text")

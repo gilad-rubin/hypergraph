@@ -84,16 +84,15 @@ def clean(text: str) -> str:
 
 
 class Utterance(TypedDict):
-    utterance_id: str
     text: str
 
 
 @node(output_name="utterances")
-def split_words(text: str) -> list[Utterance]:
+def split_words(text: str) -> dict[str, Utterance]:
     executions["split"] += 1
     if text in fail_on_text:
         raise ValueError(f"failed on {text}")
-    return [Utterance(utterance_id=f"u{i}", text=word) for i, word in enumerate(text.split())]
+    return {f"u{i}": Utterance(text=word) for i, word in enumerate(text.split())}
 
 
 @node(output_name="clean_word")

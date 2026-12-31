@@ -22,7 +22,6 @@ CALLS = {"enrich": 0, "locate": 0}
 
 
 class Page(TypedDict):
-    page_id: str
     document_id: int
     page_number: int
     page_text: str
@@ -30,11 +29,11 @@ class Page(TypedDict):
 
 
 @node(output_name="pages")
-def split_pages(document_id: int, version: str, text: str) -> list[Page]:
-    return [
-        Page(page_id=f"{document_id}_{version}_p{i}", document_id=document_id, page_number=i, page_text=part, station="onc")
+def split_pages(document_id: int, version: str, text: str) -> dict[str, Page]:
+    return {
+        f"{document_id}_{version}_p{i}": Page(document_id=document_id, page_number=i, page_text=part, station="onc")
         for i, part in enumerate(text.split("|"))
-    ]
+    }
 
 
 @node(output_name="summary")

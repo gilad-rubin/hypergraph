@@ -222,15 +222,16 @@ class TestGraphDescribe:
     @pytest.mark.parametrize(
         ("returns", "outputs", "schema"),
         [
-            (list[DescribedItem], "items", None),
-            (list, "items", DescribedItem),
-            (list[dict], "items", None),
-            (tuple[list[DescribedItem], int], ("items", "count"), None),
+            (dict[int, DescribedItem], "items", None),
+            (dict[int, DescribedItem] | None, "items", None),
+            (dict, "items", DescribedItem),
+            (dict[int, dict], "items", None),
+            (tuple[dict[int, DescribedItem], int], ("items", "count"), None),
         ],
     )
     def test_describe_leaves_out_what_each_mapped_item_supplies(self, returns, outputs, schema):
         def produce(text: str):
-            return []
+            return {}
 
         produce.__annotations__["return"] = returns
         mapped = Graph([describe_item], name="described").as_node().map_over("items", identity="item_number", schema=schema)
@@ -243,8 +244,8 @@ class TestGraphDescribe:
             return body
 
         @node(output_name="items")
-        def produce(text: str) -> list[DescribedItem]:
-            return []
+        def produce(text: str) -> dict[int, DescribedItem]:
+            return {}
 
         child = Graph([describe_item, style_item], name="described")
         mapped = child.as_node().map_over("items", identity="item_number")
@@ -266,8 +267,8 @@ class TestGraphDescribe:
 
     def test_describe_keeps_an_item_field_that_another_step_takes_from_the_caller(self):
         @node(output_name="items")
-        def produce(body: bytes) -> list[DescribedItem]:
-            return []
+        def produce(body: bytes) -> dict[int, DescribedItem]:
+            return {}
 
         mapped = Graph([describe_item], name="described").as_node().map_over("items", identity="item_number")
 

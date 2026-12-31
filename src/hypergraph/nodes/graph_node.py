@@ -743,9 +743,10 @@ class GraphNode(HyperNode):
                     Performance note: clone=True deep-copies every broadcast value
                     on every iteration. For large product-mode maps this can be
                     expensive. Prefer clone=["specific_params"] when possible.
-            identity: HyperTable only: the item field that names a child row.
+            identity: HyperTable only: the child table's identity column. The step
+                that returns the mapped value returns a dict, whose keys go there.
             schema: HyperTable only: the item type, whose fields the child rows hold.
-            lineage: HyperTable only: the item fields a NEW child row shares
+            lineage: HyperTable only: the fields a NEW child row shares
                 with the row it continues under another parent (a document's
                 id and page number, across its versions). The new row
                 reconciles against the newest complete row holding the same

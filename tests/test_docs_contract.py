@@ -368,13 +368,13 @@ def test_hypertable_docs_pin_graph_backed_receipt_contract() -> None:
 def test_hypertable_docs_pin_the_child_identity_refusal() -> None:
     """#499/#519: a colliding child identity is refused, and every page that
     states the uniqueness rule names the error instead of the old merge."""
-    from hypergraph import DuplicateChildIdentityError
+    from hypergraph import ChildItemsError, DuplicateChildIdentityError
 
     parameters = inspect.signature(DuplicateChildIdentityError.__init__).parameters
     assert tuple(parameters) == ("self", "table", "identity", "value", "parent")
     assert all(parameters[name].kind is inspect.Parameter.KEYWORD_ONLY for name in ("table", "identity", "value", "parent"))
-    assert issubclass(DuplicateChildIdentityError, ValueError)
-    assert "DuplicateChildIdentityError" in _hypergraph_all()
+    assert issubclass(DuplicateChildIdentityError, ChildItemsError) and issubclass(ChildItemsError, ValueError)
+    assert {"ChildItemsError", "DuplicateChildIdentityError"} <= set(_hypergraph_all())
 
     pages = {
         "api": _read("docs/08-hypertable/api-reference.md"),
@@ -383,7 +383,7 @@ def test_hypertable_docs_pin_the_child_identity_refusal() -> None:
         "errors": _read("docs/06-api-reference/errors.md"),
     }
     for page in pages.values():
-        assert "DuplicateChildIdentityError" in page
+        assert "DuplicateChildIdentityError" in page and "ChildItemsError" in page
         assert "return only one of them" not in page
     assert "### DuplicateChildIdentityError" in pages["errors"]
     api = " ".join(pages["api"].split())

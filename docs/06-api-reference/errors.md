@@ -203,31 +203,45 @@ series.
 
 ## HyperTable errors
 
+### ChildItemsError
+
+```python
+from hypergraph import ChildItemsError
+```
+
+Raised by a HyperTable write when the value a step returned for
+`map_over(..., identity=...)` cannot become child rows. The step returns a dict
+of child identity to item. Refused are a value that is no dict, a key that is
+missing, empty or of another type than the identity column, an item without
+named fields, and an item whose own identity field differs from its key. The
+write is refused before any child graph runs and before any child row of that
+parent is written, so the rows it already has stay as they are.
+
+```python
+class ChildItemsError(ValueError):
+    table: str      # the child table, e.g. "page_number"
+    identity: str   # the child identity column, e.g. "page_number"
+    parent: str     # the parent row's identity value
+```
+
+Under `on_error="store"` the parent is stored as an `ERROR` row carrying this
+message instead of raising. See
+[Child tables](../08-hypertable/api-reference.md#child-tables).
+
 ### DuplicateChildIdentityError
 
 ```python
 from hypergraph import DuplicateChildIdentityError
 ```
 
-Raised by a HyperTable write when two mapped items under one parent row produce
-the same child identity. The child key is `(parent identity, child identity)`,
-so the two items would share one child row and one item's derived values would
-be lost; the write is refused before any child graph runs and before any child
-row of that parent is written. An item without the identity field counts as the
-empty identity, so two such items collide too.
+The `ChildItemsError` raised when two keys of the dict name one child row. The
+child key is `(parent identity, child identity)` and compares as text, so `1`
+and `"1"` would share one child row and one item's derived values would be lost.
 
 ```python
-class DuplicateChildIdentityError(ValueError):
-    table: str      # the child table, e.g. "word"
-    identity: str   # the child identity field, e.g. "word_id"
-    value: str      # the identity two items shared ("" when missing)
-    parent: str     # the parent row's identity value
+class DuplicateChildIdentityError(ChildItemsError):
+    value: str      # the identity, as text, that two keys share
 ```
-
-Under `on_error="store"` the parent is stored as an `ERROR` row carrying this
-message instead of raising. Derive the child identity from something unique per
-item — an index, a position, a content hash plus index. See
-[Child tables](../08-hypertable/api-reference.md#child-tables).
 
 ## Diagnostic code registry
 

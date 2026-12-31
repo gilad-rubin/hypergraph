@@ -325,9 +325,9 @@ present and reads their status, then runs the child graph only for the
 children that are missing or stored as an error row, reporting the row as
 `healed` instead of `skipped` (or as `updated`, when the retry failed again and
 healed nothing). `insert()` repairs and reports the same way. When the fan-out
-boundary also produces a stored parent column (it returns the item list and,
+boundary also produces a stored parent column (it returns the items and,
 say, a `word_count`), the repair runs the parent's nodes once as well, because
-that is the only way to regenerate the item list.
+that is the only way to get the items again.
 
 ## Read only the columns you need
 
@@ -385,14 +385,24 @@ pages.count()
 Each public child row exposes the parent's named identity column. Predicates
 may reference either child columns or parent columns.
 
-A child row is keyed by its parent's identity plus its own, so the child
-identity must be unique within one parent. Two mapped items that produce the
-same `page_id` for one document would share one child row, so the write is
-refused with `DuplicateChildIdentityError` before any child graph runs; under
-`on_error="store"` the document is stored as an error row instead. An item
-without a `page_id` counts as the empty identity, so two such items collide
-too. Derive the identity from something unique per item, such as the loop
-index, rather than from content that can repeat. Each child table is named
+The step that makes the pages returns a dict: each key is the `page_id` of one
+child row, and each value is that page's item.
+
+```python
+@node(output_name="pages")
+def split_pages(text: str) -> dict[str, Page]:
+    return {f"p-{number}": Page(text=page) for number, page in enumerate(text.split("\f"), start=1)}
+```
+
+A child row is keyed by its parent's identity plus its own. The key's type in
+the annotation (`dict[str, Page]`, `dict[int, Page]`) is the column's type.
+`{}` means no pages. A list, or a key that names no row, is refused with
+`ChildItemsError` before any child graph runs and leaves the stored pages as they
+are. So are two keys with the same text, such as `1` and `"1"`, with its subclass
+`DuplicateChildIdentityError`; under `on_error="store"` the document is stored as an error row instead.
+Take the key from something unique per item, such as the loop
+index, rather than from content that can repeat: a dict keeps only the last item
+given one key. Each child table is named
 after its identity (`page_id` → `page`), so two fan-outs need two identities,
 and a child identity must not resolve to the root table's name
 (`document_id` → `document`) or to `recipe_journal`, the table the store keeps

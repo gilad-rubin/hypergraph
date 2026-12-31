@@ -18,7 +18,7 @@ import pyarrow.compute as pc
 from hypergraph.materialization._commit import _key_lookups, dedup_rows
 from hypergraph.materialization._provenance import normalize_value
 from hypergraph.materialization._schema import TableSpec
-from hypergraph.materialization._table_store import RowPredicate, TableStore, _cas_next_row, _physical_columns
+from hypergraph.materialization._table_store import RowPredicate, TableStore, _cas_next_row, _physical_columns, _plain, _short
 
 try:
     import fcntl
@@ -43,15 +43,22 @@ _PC_OPS = {
 }
 
 
-def _apply_arrow_predicate(table: pa.Table, where: RowPredicate) -> pa.Table:
+def _apply_arrow_predicate(table: pa.Table, where: RowPredicate, table_name: str) -> pa.Table:
     """Filter a PyArrow Table by a RowPredicate."""
     col_names = set(table.column_names)
     for col, op, val in where:
         if col not in col_names:
             return table.slice(0, 0)
         column = pc.fill_null(table.column(col), 0) if col == "_write_gen" else table.column(col)
-        members = pa.array(val, type=None if len(val) else column.type) if op == "in" else None
-        mask = pc.is_in(column, value_set=members) if op == "in" else _PC_OPS[op](column, val)
+        try:
+            members = pa.array(val, type=None if len(val) else column.type) if op == "in" else None
+            mask = pc.is_in(column, value_set=members) if op == "in" else _PC_OPS[op](column, val)
+        except (pa.ArrowException, TypeError, OverflowError) as error:
+            raise TypeError(
+                f"LanceDBStore cannot filter column {col!r} of table {table_name!r} with {op!r} on {type(val).__name__} {_short(val)}.\n\n"
+                f"The column is declared {column.type}.\n\n"
+                "How to fix: filter with a value of the column's type."
+            ) from error
         table = table.filter(mask)
     return table
 
@@ -115,8 +122,47 @@ def _fractions_in_integers(value: Any, arrow_type: pa.DataType, path: str) -> It
             yield from _fractions_in_integers(item, arrow_type.value_type, f"{path}[]")
 
 
+def _is_any_list(arrow_type: pa.DataType) -> bool:
+    return pa.types.is_list(arrow_type) or pa.types.is_fixed_size_list(arrow_type)
+
+
+def _reinterpreted_types(arrow_type: pa.DataType) -> tuple[type, ...]:
+    """The Python types Arrow stores in this type as something else, without an error: text as a list of its characters,
+    bytes as text, text as bytes, a bool as a number."""
+    if _is_any_list(arrow_type):
+        return (str, bytes)
+    if pa.types.is_string(arrow_type) or pa.types.is_large_string(arrow_type):
+        return (bytes,)
+    if pa.types.is_binary(arrow_type) or pa.types.is_large_binary(arrow_type):
+        return (str,)
+    return (bool,) if pa.types.is_floating(arrow_type) else ()
+
+
+def _is_reinterpreted(value: object, arrow_type: pa.DataType) -> bool:
+    """Whether Arrow would store ``value``, or a value inside it, as something else."""
+    if isinstance(value, _reinterpreted_types(arrow_type)):
+        return True
+    if pa.types.is_struct(arrow_type) and isinstance(value, dict):
+        return any(_is_reinterpreted(value.get(field.name), field.type) for field in arrow_type)
+    if not _is_any_list(arrow_type) or not isinstance(value, (list, tuple)):
+        return False
+    if pa.types.is_nested(arrow_type.value_type):
+        return any(_is_reinterpreted(item, arrow_type.value_type) for item in value)
+    item_types = _reinterpreted_types(arrow_type.value_type)
+    return any(isinstance(item, item_types) for item in value)
+
+
+def _wrong_type(table_name: str, column: pa.Field, value: object) -> TypeError:
+    return TypeError(
+        f"LanceDBStore cannot store {type(value).__name__} {_short(value)} in column {column.name!r} of table {table_name!r}.\n\n"
+        f"The column is declared {column.type}; nothing from this call was written.\n\n"
+        f"How to fix: write a {column.type} value to {column.name!r}, or put this value under a new column name."
+    )
+
+
 def _cell(table_name: str, column: pa.Field, value: Any) -> pa.Array:
-    """``value`` as a one-item array of the column's type; a vector with a NaN, or a value that would lose a field or a fraction, is refused."""
+    """``value`` as a one-item array of the column's type. Refused: a value of another type, a vector with a NaN, and a
+    value that would lose a field or a fraction."""
     if lost := _undeclared_fields(value, column.type, column.name):
         raise ValueError(
             f"LanceDBStore cannot store {', '.join(lost)} in table {table_name!r}.\n\n"
@@ -132,15 +178,22 @@ def _cell(table_name: str, column: pa.Field, value: Any) -> pa.Array:
         )
     if value is None:
         return pa.array([None], type=column.type)
+    if _is_reinterpreted(_plain(value), column.type):
+        raise _wrong_type(table_name, column, value)
+    try:
+        if pa.types.is_list(column.type) and not pa.types.is_nested(column.type.value_type) and isinstance(value, list):
+            cell = pa.array([pa.array(value, type=column.type.value_type)], type=column.type)
+        else:
+            cell = pa.array([value], type=column.type)
+    except (pa.ArrowException, TypeError, OverflowError) as error:
+        raise _wrong_type(table_name, column, value) from error
     if pa.types.is_fixed_size_list(column.type) and any(item != item for item in value):
         raise ValueError(
             f"LanceDBStore cannot store a vector with a NaN in column {column.name!r} of table {table_name!r}.\n\n"
             "A vector search cannot measure a distance to it; nothing from this call was written.\n\n"
             "How to fix: store numbers only, or None for a row without a vector."
         )
-    if pa.types.is_list(column.type) and not pa.types.is_nested(column.type.value_type) and isinstance(value, list):
-        return pa.array([pa.array(value, type=column.type.value_type)], type=column.type)
-    return pa.array([value], type=column.type)
+    return cell
 
 
 def _is_vector(value: Any) -> TypeGuard[list[float]]:
@@ -248,7 +301,7 @@ class LanceDBStore(TableStore):
         physical = {field.name for field in tbl.schema}
         at = self._read_arrow(tbl, columns, extra=[name for name in self._predicate_columns(where) if name in physical])
         if where:
-            at = _apply_arrow_predicate(at, where)
+            at = _apply_arrow_predicate(at, where, table_name)
         if limit is not None:
             at = at.slice(0, limit)
         if columns is not None:
@@ -263,7 +316,7 @@ class LanceDBStore(TableStore):
         # to pick the newest generation on crash-leftover duplicates. Both are
         # dropped from the returned row if the caller did not ask for them.
         at = self._read_arrow(tbl, columns, extra=[identity_column, "_write_gen"])
-        at = _apply_arrow_predicate(at, [(identity_column, "eq", identity_value)])
+        at = _apply_arrow_predicate(at, [(identity_column, "eq", identity_value)], table_name)
         if len(at) == 0:
             return None
         generations = pc.fill_null(at.column("_write_gen"), 0)
@@ -400,7 +453,7 @@ class LanceDBStore(TableStore):
         if any(column not in available for column in predicate_columns):
             return 0
         at = self._read_arrow(tbl, predicate_columns, extra=[])
-        matching = len(_apply_arrow_predicate(at, where))
+        matching = len(_apply_arrow_predicate(at, where, table_name))
         if matching == 0:
             return 0
         filter_expr = build_lance_filter(where)
@@ -603,17 +656,23 @@ class LanceDBStore(TableStore):
     def _vector_sample(self, table_name: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
         """``rows[0]``, with each vector it lacks taken from the first later row that has one.
 
-        A later vector is left out when the column stores a list of another length, which could not be cast to it.
+        A later vector is left out when the column stores a list of another length, which could not be cast to it, and
+        any vector when the column stores lists of text.
         """
         tbl = self._tables[table_name]
         tbl.checkout_latest()
         types = {field.name: field.type for field in tbl.schema}
         sample = dict(rows[0])
         for name, vector in _first_vectors(rows).items():
-            if _is_vector(rows[0].get(name)) or name not in types or not _can_become_vector(types[name]):
+            if name not in types or not _can_become_vector(types[name]):
                 continue
-            lengths = (pc.list_value_length(batch.column(name)) for batch in tbl.to_lance().to_batches(columns=[name]))
-            if all(pc.all(pc.equal(length, len(vector))).as_py() is not False for length in lengths):
+            is_text, is_first = pa.types.is_string(types[name].value_type), _is_vector(rows[0].get(name))
+            if is_first and not is_text:
+                continue
+            lengths = [pc.list_value_length(batch.column(name)) for batch in tbl.to_lance().to_batches(columns=[name])]
+            if is_text and any(pc.any(pc.greater(length, 0)).as_py() for length in lengths):
+                sample.pop(name, None)
+            elif not is_first and all(pc.all(pc.equal(length, len(vector))).as_py() is not False for length in lengths):
                 sample[name] = vector
         return sample
 

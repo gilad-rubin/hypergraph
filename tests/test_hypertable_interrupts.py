@@ -257,14 +257,13 @@ def test_routed_same_name_outputs_insert_into_one_lancedb_column(tmp_path) -> No
 
 
 class ChildItem(TypedDict):
-    item_id: str
     text: str
 
 
 def test_child_handle_exposes_parent_identity_and_filters_on_parent_columns(tmp_path) -> None:
     @node(output_name="items")
-    def split(text: str) -> list[ChildItem]:
-        return [ChildItem(item_id="a", text=text), ChildItem(item_id="b", text=f"{text}!")]
+    def split(text: str) -> dict[str, ChildItem]:
+        return {"a": ChildItem(text=text), "b": ChildItem(text=f"{text}!")}
 
     @node(output_name="upper")
     def uppercase(text: str) -> str:

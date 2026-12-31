@@ -7,14 +7,13 @@ import json
 import math
 import os
 import sqlite3
-import sys
 import threading
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from hypergraph.checkpointers.sqlite import SQLITE_BUSY_TIMEOUT_MS, _ensure_wal
-from hypergraph.materialization._table_store import RowPredicate, TableStore, _cas_next_row, _physical_columns
+from hypergraph.materialization._table_store import RowPredicate, TableStore, _cas_next_row, _physical_columns, _plain, _short
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -73,30 +72,9 @@ def _kind(arrow_type: pa.DataType) -> str:
     return "json"
 
 
-def _plain(value: Any) -> Any:
-    """numpy scalars and arrays as plain Python, without importing numpy."""
-    # A numpy value cannot exist unless numpy was imported. The import statement
-    # (not the sys.modules entry) waits out another thread's import in progress.
-    if sys.modules.get("numpy") is not None:
-        import numpy as np
-
-        if isinstance(value, np.ndarray):
-            return value.tolist()
-        if isinstance(value, np.generic):
-            return value.item()
-    if isinstance(value, (bytearray, memoryview)):
-        return bytes(value)
-    return value
-
-
 def _wide_int(value: Any) -> bool:
     """An int SQLite cannot bind: outside the signed 64-bit range."""
     return isinstance(value, int) and not isinstance(value, bool) and not _INT64_MIN <= value <= _INT64_MAX
-
-
-def _short(value: Any) -> str:
-    text = repr(value)
-    return text if len(text) <= 60 else text[:57] + "..."
 
 
 def _cell(table: str, column: str, kind: str, value: Any) -> Any:

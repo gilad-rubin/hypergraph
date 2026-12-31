@@ -18,7 +18,6 @@ from hypergraph.materialization import LanceDBStore, SqliteTableStore, Table, Ta
 
 
 class Page(TypedDict):
-    page_id: str
     body: str
 
 
@@ -28,8 +27,8 @@ def make_title(text: str) -> str:
 
 
 @node(output_name="pages")
-def split_pages(text: str) -> list[Page]:
-    return [Page(page_id=f"p{index}", body=body) for index, body in enumerate(text.split("|"))]
+def split_pages(text: str) -> dict[str, Page]:
+    return {f"p{index}": Page(body=body) for index, body in enumerate(text.split("|"))}
 
 
 @node(output_name="loud")

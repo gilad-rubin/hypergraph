@@ -1245,6 +1245,7 @@ def map_over(
     clone: bool | list[str] = False,
     identity: str | None = None,
     schema: type | None = None,
+    lineage: Sequence[str] | None = None,
 ) -> GraphNode: ...
 ```
 
@@ -1256,6 +1257,8 @@ def map_over(
 - `error_handling` - How to handle failures during mapped execution:
   - `"raise"` (default): Stop on first failure and raise the error
   - `"continue"`: Collect all results, using `None` as placeholder for failed items (preserving list length)
+- `identity`, `schema`, `lineage` - Only for a graph used [as a HyperTable](../08-hypertable/api-reference.md#child-tables),
+  where the step that returns the mapped value returns a dict: `identity` names the child table's key column, which holds the dict's keys
 
 **Returns:** New GraphNode with map_over configuration
 

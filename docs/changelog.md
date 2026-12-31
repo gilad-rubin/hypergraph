@@ -446,6 +446,28 @@ was recreated, so they are not links.
 
 ### Fixed
 
+- **HyperTable: a fan-out step that returns a wrong value no longer empties the child table.** A tuple, a set, `None` or any
+  other value that was not a list counted as "no items": the write reported success and deleted the child rows the parent
+  had. It is now refused with `ChildItemsError`, a `ValueError`, before any child graph runs, and the stored child rows stay.
+  Refused the same way are a `None` or empty key, a key of another type than the column, and an item whose own identity field
+  differs from its key. `DuplicateChildIdentityError` is now a `ChildItemsError`.
+
+- **HyperTable: `as_table()` refuses a `map_over` step that cannot make a child table.** Without `identity=` the mapped results
+  were stored as one list, or failed in the store. With two names only the first was used. With a name no step returns the
+  child table stayed empty. Each is now a `GraphConfigError` that says how to fix it. A `map_over` inside a mounted graph is
+  unchanged.
+
+- **HyperTable: a row without its identity is refused by name.** `insert()`, `sync()` and `Table.append()` raised a bare
+  `KeyError: 'doc_id'`, and stored a row nothing could read back when the identity was `None`. They now raise a `ValueError`
+  that names the column, before anything from the call is written. `update()` and `rederive_row()` of a row that is not
+  stored still raise `KeyError`, now with the identity's column and what to do.
+
+- **HyperTable: `LanceDBStore` names the column when a value has the wrong type.** A step whose output changed from `str` to
+  `int` failed with `ArrowTypeError: Expected bytes, got a 'int' object`. It now raises the `TypeError` that
+  `SqliteTableStore` raises, with the table, the column, both types and the fix, on every write and in `where` filters. Four
+  changes that Arrow stored without an error, as something else, are refused too: text in a list column (it became a list of
+  characters), bytes in a text column, text in a bytes column, and a bool in a float column.
+
 - **HyperTable: a step can read the identity of the row it derives.** A step that took the table's identity, or a child step
   that took the `map_over(identity=...)` field, failed with `MissingInputError`, and one that gave it a default got the
   default instead. Every write now passes it: `insert`, `update`, `sync`, `rederive`, a step behind a gate or an answer, and
@@ -1037,6 +1059,24 @@ was recreated, so they are not links.
   and `client.rerun()` accepts it. (#496)
 
 ### Changed
+
+- **Breaking, HyperTable: the step a `map_over(..., identity=...)` maps over returns a dict, not a list.** Each key is one
+  child row's identity and each value its item, so the item no longer needs a field for it. The key's annotated type is
+  the column's type: `dict[int, Page]` stores integers, and a child step that takes `page_number: int` gets an `int`. `{}` means
+  no child rows. A list is refused with `ChildItemsError`. A `map_over` in a graph that is not a table still takes lists.
+
+  ```python
+  # before
+  def split_pages(text: str) -> list[Page]:
+      return [Page(page_id=f"p{i}", text=part) for i, part in enumerate(text.split("|"))]
+
+  # after
+  def split_pages(text: str) -> dict[str, Page]:
+      return {f"p{i}": Page(text=part) for i, part in enumerate(text.split("|"))}
+  ```
+
+  Keep the same identities and the stored child rows stay: only the step itself runs again. Keys of another type than the
+  stored identities are refused, so keep `str` keys for an existing table, or give the child rows another identity name.
 
 - **HyperTable: `Table.append([...])` writes the whole list in one commit.** It looks identities up at most 1,000 at a time
   and writes the new rows together, instead of one read and one commit for each row. The receipts, their order and what is

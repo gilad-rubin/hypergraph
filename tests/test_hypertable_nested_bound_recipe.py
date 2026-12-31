@@ -30,8 +30,8 @@ from hypergraph.runners import AsyncRunner, SyncRunner
 
 
 @node(output_name="pages")
-def split(text: str) -> list[dict]:
-    return [{"page_id": f"p{i}", "page_text": part} for i, part in enumerate(text.split(), start=1)]
+def split(text: str) -> dict[str, dict]:
+    return {f"p{i}": {"page_text": part} for i, part in enumerate(text.split(), start=1)}
 
 
 @node(output_name="tagged")
@@ -525,8 +525,8 @@ def test_a_child_input_with_a_default_and_no_bind_keeps_its_column(tmp_path):
     it is fed from the item dict, so it is a real column with a real value."""
 
     @node(output_name="pages")
-    def split_with_prefix(text: str) -> list[dict]:
-        return [{"page_id": f"p{i}", "page_text": part, "prefix": part[0].upper()} for i, part in enumerate(text.split(), start=1)]
+    def split_with_prefix(text: str) -> dict[str, dict]:
+        return {f"p{i}": {"page_text": part, "prefix": part[0].upper()} for i, part in enumerate(text.split(), start=1)}
 
     @node(output_name="labeled")
     def label(page_text: str, prefix: str = "p") -> str:

@@ -39,6 +39,8 @@ from hypergraph.materialization._schema import (
     python_type_to_arrow,
     refuse_computed_columns,
     require_public_changes,
+    require_row_identity,
+    table_fan_outs,
 )
 from hypergraph.materialization._types import (
     ErroredRow,
@@ -186,7 +188,7 @@ class ChildTable:
         key = (PARENT_LINK_COLUMN, self._spec.identity)
         return self._parent._declared_columns.newest_rows(self._spec.name, key, child_predicates, limit=limit, columns=columns)
 
-    def get(self, parent_id: str, child_id: str) -> dict[str, Any] | None:
+    def get(self, parent_id: str, child_id: str | int) -> dict[str, Any] | None:
         rows = self._matching_rows([(PARENT_LINK_COLUMN, "eq", parent_id), (self._spec.identity, "eq", child_id)])
         return self._public_row(rows[0]) if rows else None
 
@@ -340,7 +342,7 @@ class HyperTable:
                 "How to fix: add a derivation node, or use hypergraph.materialization.Table "
                 "for a durable table without derivation."
             )
-        self._map_over_nodes = [node for node in graph_nodes if getattr(node, "_map_config", None)]
+        self._map_over_nodes = table_fan_outs(graph)
         if self._map_over_nodes:
             plain_nodes = [node for node in graph_nodes if node not in self._map_over_nodes]
             self._graph = Graph(plain_nodes, name=graph.name)
@@ -1028,6 +1030,7 @@ class HyperTable:
     ) -> RowReceipt | TableReceipt | Awaitable[RowReceipt | TableReceipt]:
         self._ensure_analyzed()
         items = self._insert_items(*args, **kwargs)
+        require_row_identity("HyperTable.insert()", self._identity, items)
         single = not (args and isinstance(args[0], list))
         operation = self._write_planner.insert(items)
         if self._is_async_runner():
@@ -1108,6 +1111,7 @@ class HyperTable:
         derives nothing and stays ``SKIPPED`` too.
         """
         self._ensure_analyzed()
+        require_row_identity("HyperTable.sync()", self._identity, items)
         operation = self._write_planner.sync(items)
         if self._is_async_runner():
             return self._drive_async(operation)

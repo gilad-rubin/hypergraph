@@ -21,8 +21,8 @@ CALLS = {"enrich": 0}
 
 
 @node(output_name="pages")
-def split_pages(text: str) -> list[dict]:
-    return [{"page_id": f"p{i}", "page_text": part} for i, part in enumerate(text.split("|"))]
+def split_pages(text: str) -> dict[str, dict]:
+    return {f"p{i}": {"page_text": part} for i, part in enumerate(text.split("|"))}
 
 
 @node(output_name="summary")

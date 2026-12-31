@@ -21,8 +21,8 @@ CALLS = {"phrase": 0, "double": 0}
 
 
 @node(output_name="pages")
-def split_pages(text: str, n: int) -> list[dict]:
-    return [{"page_id": f"p{i}", "page_text": part, "n": n} for i, part in enumerate(text.split("|"))]
+def split_pages(text: str, n: int) -> dict[str, dict]:
+    return {f"p{i}": {"page_text": part, "n": n} for i, part in enumerate(text.split("|"))}
 
 
 @node(output_name="phrased")

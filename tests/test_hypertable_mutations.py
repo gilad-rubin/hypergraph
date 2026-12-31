@@ -56,17 +56,13 @@ def transcribe(audio_path: str) -> str:
 
 
 class Utterance(TypedDict):
-    utterance_id: str
     text: str
     speaker: str
 
 
 @node(output_name="utterances")
-def split_utterances(transcript: str) -> list[Utterance]:
-    return [
-        Utterance(utterance_id="u0", text="hello", speaker="Alice"),
-        Utterance(utterance_id="u1", text="world", speaker="Bob"),
-    ]
+def split_utterances(transcript: str) -> dict[str, Utterance]:
+    return {"u0": Utterance(text="hello", speaker="Alice"), "u1": Utterance(text="world", speaker="Bob")}
 
 
 process_utterance = Graph([clean, embed_text], name="process_utterance")
@@ -201,9 +197,9 @@ class TestUpdate:
         """Updating a parent source re-derives children."""
 
         @node(output_name="utterances")
-        def split_dynamic(transcript: str) -> list[Utterance]:
+        def split_dynamic(transcript: str) -> dict[str, Utterance]:
             words = transcript.split()
-            return [Utterance(utterance_id=f"u{i}", text=w, speaker="A") for i, w in enumerate(words)]
+            return {f"u{i}": Utterance(text=w, speaker="A") for i, w in enumerate(words)}
 
         table = (
             Graph([extract_audio, transcribe, split_dynamic, process_utterance.as_node().map_over("utterances", identity="utterance_id")])
@@ -605,12 +601,8 @@ class TestChildCascadeOrdering:
         """After updating a parent with children, the new child count is correct."""
 
         @node(output_name="utterances")
-        def split_fixed(transcript: str) -> list[Utterance]:
-            return [
-                Utterance(utterance_id="u0", text="alpha", speaker="A"),
-                Utterance(utterance_id="u1", text="beta", speaker="B"),
-                Utterance(utterance_id="u2", text="gamma", speaker="C"),
-            ]
+        def split_fixed(transcript: str) -> dict[str, Utterance]:
+            return {"u0": Utterance(text="alpha", speaker="A"), "u1": Utterance(text="beta", speaker="B"), "u2": Utterance(text="gamma", speaker="C")}
 
         table = (
             Graph([extract_audio, transcribe, split_fixed, process_utterance.as_node().map_over("utterances", identity="utterance_id")])

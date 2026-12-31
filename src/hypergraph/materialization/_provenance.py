@@ -19,7 +19,8 @@ import networkx as nx
 
 from hypergraph import Graph
 from hypergraph._utils import component_settings_payload
-from hypergraph.materialization._commit import distinct_child_identities
+from hypergraph.exceptions import ChildItemsError, DuplicateChildIdentityError
+from hypergraph.materialization._commit import normalize_to_dict
 from hypergraph.materialization._fingerprint import (
     _component_config_hashes,
     _plain_value_payload,
@@ -95,6 +96,57 @@ def split_boundary_provenance(value: Any) -> tuple[str | None, int | None]:
         return None, None
 
 
+def normalize_child_items(outputs: Mapping[str, object], child_spec: TableSpec, *, parent: object) -> tuple[dict[str, object], ...]:
+    """The child items in a run's ``outputs``, in the dict's order, each holding its key under the child identity.
+
+    Every path from a step's value to child rows goes through here before its first child run or child write. A step
+    that did not run left no output, so it has no items; every value a step returned has to be a dict of items.
+    Two keys are one when their text is, as ``dedup_child_rows`` compares stored rows.
+    """
+    identity, name = child_spec.identity, child_spec.map_input
+
+    def refusal(problem: str, fix: str) -> ChildItemsError:
+        return ChildItemsError(table=child_spec.name, identity=identity, parent=str(parent), problem=problem, fix=fix)
+
+    value = {} if name is None else outputs.get(name, {})
+    if not isinstance(value, dict):
+        raise refusal(
+            f"got a {type(value).__name__}, not a dict, from the step that returns {name!r}",
+            f"return {{{identity}: item, ...}} from that step, or {{}} when it has no items.",
+        )
+    keys = [normalize_value(key) for key in value]
+    texts: set[str] = set()
+    for key in keys:
+        if key is None or key == "" or key != key:
+            raise refusal(f"got the key {key!r}, which names no row,", f"give every item a {identity}.")
+        if str(key) in texts:
+            raise DuplicateChildIdentityError(table=child_spec.name, identity=identity, value=str(key), parent=str(parent))
+        texts.add(str(key))
+    items: list[dict[str, object]] = []
+    for key, item in zip(keys, value.values(), strict=True):
+        if type(key) is not child_spec.key_type:
+            held, returned = child_spec.key_type.__name__, type(key).__name__
+            raise refusal(
+                f"got the {returned} key {key!r} for {identity}, a column of {held},",
+                f"return {held} keys, or annotate the step's return type with the type its keys have: dict[int, Item] or dict[str, Item].",
+            )
+        try:
+            fields = normalize_to_dict(item)
+        except (TypeError, ValueError):
+            raise refusal(
+                f"got a {type(item).__name__} as the item of {identity}={key!r}",
+                "make each item a dict, a dataclass or a Pydantic model whose fields are the child graph's inputs.",
+            ) from None
+        own = normalize_value(fields.get(identity, key))
+        if type(own) is not type(key) or own != key:
+            raise refusal(
+                f"got an item whose {identity} is {own!r} under the key {key!r}",
+                f"make the two the same, or leave {identity} out of the item: the key already names the row.",
+            )
+        items.append({**fields, identity: key})
+    return tuple(items)
+
+
 def iter_child_specs(spec: TableSpec) -> Iterator[TableSpec]:
     """Every child TableSpec below ``spec``, at any depth."""
     for child in spec.children:
@@ -131,10 +183,10 @@ class RebuildChildren:
 
 @dataclass(frozen=True, slots=True)
 class DerivedChildren:
-    """Use the item list returned by a newly executed fan-out boundary."""
+    """Use the items returned by a newly executed fan-out boundary."""
 
     spec: TableSpec
-    items: tuple[Any, ...]
+    items: tuple[dict[str, object], ...]
 
 
 ChildSelection = RebuildChildren | DerivedChildren
@@ -412,7 +464,7 @@ class Provenance:
         return compute_column_provenance(node, recorded, _component_config_hashes(components))
 
     def fan_out_lists(self, spec: TableSpec | None = None) -> Mapping[str, Any]:
-        """The ``map_over`` lists, which no row stores, each with the step whose provenance stands for it.
+        """The dicts ``map_over`` maps over, which no row stores, each with the step whose provenance stands for it.
         ``None``: no step returns it, or several can."""
         return self._root_fan_out_lists if spec is None or spec is self.spec else {}
 
@@ -425,7 +477,7 @@ class Provenance:
         return producers
 
     def lacks_fan_out_list(self, names: Collection[str], values: Mapping[str, Any], spec: TableSpec | None = None) -> bool:
-        """Whether a run that takes ``names`` needs a ``map_over`` list that ``values``, read from a row, cannot give it."""
+        """Whether a run that takes ``names`` needs a dict ``map_over`` maps over that ``values``, read from a row, cannot give it."""
         return any(name in self.fan_out_lists(spec) and name not in values for name in names)
 
     def run_input_names(self, graph: Any, spec: TableSpec | None = None) -> set[str]:
@@ -793,9 +845,9 @@ class Provenance:
     def boundary_node(self, child_spec: TableSpec) -> Any:
         return find_boundary_node(self.graph, child_spec)
 
-    def boundary_provenance_value(self, provenance: str, items: Any, identity: str) -> str:
-        """Record what the freshness check will count: child rows, not items."""
-        count = distinct_child_identities(items, identity) if isinstance(items, list) else 0
+    @staticmethod
+    def boundary_provenance_value(provenance: str, count: int) -> str:
+        """A fan-out boundary's stamp: its provenance and how many child rows it has, which every freshness check counts."""
         return f"{provenance}#{count}"
 
     def child_source_inputs(self, row: Mapping[str, Any], child_spec: TableSpec) -> dict[str, Any]:
@@ -1015,7 +1067,7 @@ class Provenance:
         return stale
 
     def _boundaries(self, state: ReconcileState) -> list[tuple[HyperNode, TableSpec]]:
-        """The steps that return the ``map_over`` lists of the child tables, each with its table."""
+        """The steps that return the items of the child tables, each with its table."""
         found = [(self.boundary_node(child_spec), child_spec) for child_spec in state.spec.children]
         return [(boundary, child_spec) for boundary, child_spec in found if boundary is not None and boundary.name in state.graph.nodes]
 
@@ -1107,16 +1159,15 @@ class Provenance:
         child_spec = request.child_spec
         if child_spec is None:
             raise RuntimeError("boundary reconcile request is missing its child table spec")
-        raw_items = node_outputs.get(child_spec.map_input)
-        items = raw_items if isinstance(raw_items, list) else []
+        items = normalize_child_items(node_outputs, child_spec, parent=_thaw(state.values)[state.spec.identity])
         return replace(
             state,
             provenances=(
                 *state.provenances,
-                (child_spec.map_input, self.boundary_provenance_value(request.provenance, items, child_spec.identity)),
+                (child_spec.map_input, self.boundary_provenance_value(request.provenance, len(items))),
             ),
             boundary_index=state.boundary_index + 1,
-            children=(*state.children, DerivedChildren(child_spec, tuple(items))),
+            children=(*state.children, DerivedChildren(child_spec, items)),
         )
 
     def _advance_column(

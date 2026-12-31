@@ -99,7 +99,7 @@ def test_invalid_lancedb_batch_leaves_no_committed_prefix(tmp_path) -> None:
     for row in rows:
         del row["content"]
 
-    with pytest.raises((pa.ArrowInvalid, pa.ArrowTypeError)):
+    with pytest.raises(TypeError, match="in column 'n' of table 't'"):
         store.write_rows("t", rows)
 
     fresh = LanceDBStore(path)

@@ -291,15 +291,13 @@ class RowBuilder:
     # -- provenance stamps ---------------------------------------------------
 
     def fan_out_stamps(self, values: Mapping[str, Any], outputs: Mapping[str, Any]) -> dict[str, str]:
-        """The stamp of every fan-out whose list ``outputs`` holds, or holds none of because no step returned it."""
+        """The stamp of every fan-out whose items ``outputs`` holds, or holds none of because no step returned them."""
         stamps: dict[str, str] = {}
         for child_spec in self._spec.children:
             boundary = self._provenance.boundary_node(child_spec)
             provenance = None if boundary is None else self._provenance.node_provenance(boundary, values)
             if child_spec.map_input is not None and provenance is not None:
-                stamps[child_spec.map_input] = self._provenance.boundary_provenance_value(
-                    provenance, outputs.get(child_spec.map_input), child_spec.identity
-                )
+                stamps[child_spec.map_input] = self._provenance.boundary_provenance_value(provenance, len(outputs.get(child_spec.map_input, ())))
         return stamps
 
     def recorded_fan_out_stamps(self, row: Mapping[str, Any]) -> dict[str, str]:
