@@ -441,6 +441,182 @@ async def test_a_list_that_a_question_kept_from_running_is_made_by_the_next_writ
     assert _loud(table) == {"i0": "ALPHA", "i1": "BETA"}
 
 
+@node(output_name="decision")
+def decide_counted(answer: str, items: list = ()) -> str:
+    CALLS["decide"] += 1
+    return f"{answer}:{len(items)}"
+
+
+@node(output_name="draft")
+def write_draft(text: str) -> str:
+    CALLS["draft"] += 1
+    return f"draft v{CALLS['draft']}"
+
+
+@interrupt(answer_name="approval")
+def approve_draft(draft: str) -> Approval:
+    CALLS["approve"] += 1
+    return Approval(prompt=draft)
+
+
+@node(output_name="published")
+def publish_counted(draft: str, approval: str, items: list = ()) -> str:
+    return f"{draft}: {approval}: {len(items)}"
+
+
+def _gate(when_true, when_false):
+    @ifelse(when_true=when_true, when_false=when_false)
+    def is_enabled(enabled: bool) -> bool:
+        return enabled
+
+    return is_enabled
+
+
+@pytest.mark.parametrize("write", ["update", "insert"])
+@pytest.mark.parametrize("otherwise", [None, END, "label"], ids=["list made", "list off", "another step instead"])
+async def test_an_unrelated_write_keeps_the_answer_a_row_waited_for(store, write, otherwise):
+    gates = [] if otherwise is None else [_gate("produce_items", otherwise)]
+    row = {"doc_id": "d1", "text": "alpha|beta", "metadata": "ok?", "station": "north"} | ({"enabled": False} if gates else {})
+    table = _table(store, *gates, produce_items, SHOUTS, ask, decide_counted, label, runner=AsyncRunner())
+    await table.insert(**row)
+    await table.update("d1", answer="yes")
+
+    decision, loud = ("yes:0", {}) if gates else ("yes:2", {"i0": "ALPHA", "i1": "BETA"})
+    for station in ("south", "east"):
+        CALLS.clear()
+        receipt = await (table.update("d1", station=station) if write == "update" else table.insert(**{**row, "station": station}))
+
+        stored = table.get("d1")
+        assert (receipt.status, stored["answer"], stored["decision"], stored["label"]) == (RowStatus.COMPLETE, "yes", decision, station.upper())
+        assert (_loud(table), CALLS["ask"]) == (loud, 0)
+    assert {"label": 1} | ({"decide": 1} if otherwise == "label" else {}) == CALLS
+
+    await table.rederive_row("d1")
+    assert (table.get("d1")["answer"], table.get("d1")["decision"], CALLS["ask"]) == ("yes", decision, 0)
+
+
+@pytest.mark.parametrize("together", [True, False], ids=["with the answer", "after the answer"])
+@pytest.mark.parametrize("otherwise", [None, END, "label"], ids=["no gate", "draft or end", "draft or another step"])
+async def test_an_approval_never_moves_to_a_draft_it_was_not_given_for(store, together, otherwise):
+    gates = [] if otherwise is None else [_gate("write_draft", otherwise)]
+    table = _table(store, *gates, write_draft, produce_items, SHOUTS, approve_draft, publish_counted, label, runner=AsyncRunner())
+    await table.insert(doc_id="d1", text="alpha|beta", station="north", **({"enabled": True} if gates else {}))
+
+    if together:
+        await table.update("d1", approval="yes", station="south")
+    else:
+        await table.update("d1", approval="yes")
+        await table.update("d1", station="south")
+
+    row = table.get("d1")
+    if otherwise == "label":
+        assert (row["draft"], row["approval"], table.waiting()[0].pause.value.prompt) == ("draft v2", None, "draft v2")
+    else:
+        assert (row["draft"], row["approval"], row["published"], row["label"]) == ("draft v1", "yes", "draft v1: yes: 2", "SOUTH")
+        assert (CALLS["draft"], CALLS["approve"], _loud(table)) == (1, 1, {"i0": "ALPHA", "i1": "BETA"})
+        await table.update("d1", text="gamma")
+        assert (table.get("d1")["approval"], table.waiting()[0].pause.value.prompt) == (None, "draft v2")
+
+
+async def test_an_approval_with_another_source_asks_again_when_the_list_step_also_makes_what_it_was_about(store):
+    @node(output_name=("items", "draft"))
+    def analyse(text: str) -> tuple[list[dict], str]:
+        CALLS["draft"] += 1
+        return [{"item_id": "i0", "body": text}], f"draft v{CALLS['draft']}"
+
+    @node(output_name="published")
+    def publish(draft: str, approval: str) -> str:
+        return f"{draft}: {approval}"
+
+    table = _table(store, analyse, SHOUTS, approve_draft, publish, label, runner=AsyncRunner())
+    await table.insert(doc_id="d1", text="alpha", station="north")
+
+    receipt = await table.update("d1", approval="yes", station="south")
+
+    assert (receipt.status, receipt.pause.value.prompt, table.get("d1")["approval"]) == (RowStatus.WAITING, "draft v2", None)
+
+
+@pytest.mark.parametrize("answered", [{}, {"answer": "no"}], ids=["asks again", "answered in the same write"])
+async def test_a_question_whose_source_changed_does_not_keep_its_answer(store, answered):
+    table = _table(store, produce_items, SHOUTS, ask, decide_counted, label, runner=AsyncRunner())
+    await table.insert(doc_id="d1", text="alpha|beta", metadata="ok?", station="north")
+    await table.update("d1", answer="yes")
+
+    receipt = await table.update("d1", metadata="really?", **answered)
+
+    row = table.get("d1")
+    assert (row["answer"], row["decision"]) == (("no", "no:2") if answered else (None, None))
+    assert (receipt.pause.value.prompt if receipt.paused else None) == (None if answered else "really?")
+
+
+async def test_an_unrelated_write_keeps_the_answers_of_a_chain_of_questions(store):
+    @interrupt(answer_name="second")
+    def ask_second(answer: str) -> Approval:
+        return Approval(prompt=f"after {answer}")
+
+    @node(output_name="decision")
+    def decide_both(answer: str, second: str, items: list = ()) -> str:
+        return f"{answer}/{second}:{len(items)}"
+
+    table = _table(store, produce_items, SHOUTS, ask, ask_second, decide_both, label, runner=AsyncRunner())
+    await table.insert(doc_id="d1", text="alpha|beta", metadata="ok?", station="north")
+    await table.update("d1", answer="yes")
+
+    receipt = await table.update("d1", station="south")
+    assert (receipt.pause.value.prompt, table.get("d1")["answer"]) == ("after yes", "yes")
+
+    await table.update("d1", second="sure")
+    await table.update("d1", station="east")
+    row = table.get("d1")
+    assert (row["answer"], row["second"], row["decision"], CALLS["ask"]) == ("yes", "sure", "yes/sure:2", 1)
+
+    assert (await table.update("d1", metadata="really?")).pause.value.prompt == "really?"
+    assert (table.get("d1")["answer"], table.get("d1")["second"]) == (None, None)
+
+
+@pytest.mark.parametrize("reader", [decide_counted, decide])
+@pytest.mark.parametrize("otherwise", [END, "label"], ids=["end", "another step"])
+async def test_an_answer_behind_a_gate_counts_while_the_gate_still_chooses_its_question(store, otherwise, reader):
+    table = _table(store, _gate("ask", otherwise), produce_items, SHOUTS, ask, reader, label, runner=AsyncRunner())
+    await table.insert(doc_id="d1", text="alpha|beta", metadata="ok?", station="north", enabled=True)
+    await table.update("d1", answer="yes")
+    decision = "yes:2" if reader is decide_counted else "yes"
+
+    await table.update("d1", station="south")
+    assert (table.get("d1")["answer"], table.get("d1")["decision"], CALLS["ask"]) == ("yes", decision, 1)
+
+    await table.update("d1", enabled=False)
+    await table.update("d1", station="east")
+    assert (table.get("d1")["decision"], table.waiting()) == (None, ())
+
+    assert (await table.update("d1", enabled=True)).status is RowStatus.WAITING
+
+
+@pytest.mark.parametrize("on_error", ["store", "raise"])
+async def test_a_step_that_fails_after_the_answer_does_not_lose_it(store, on_error):
+    @node(output_name="decision")
+    def decide_once_it_works(answer: str, items: list = ()) -> str:
+        if items and not CALLS["repaired"]:
+            raise ValueError("not yet")
+        return f"{answer}:{len(items)}"
+
+    graph = Graph([produce_items, SHOUTS, ask, decide_once_it_works, label])
+    table = graph.as_table(identity="doc_id", store=store, runner=AsyncRunner(), on_error=on_error)
+    await table.insert(doc_id="d1", text="alpha|beta", metadata="ok?", station="north")
+    await table.update("d1", answer="yes")
+
+    if on_error == "store":
+        assert (await table.update("d1", station="south")).status is RowStatus.PARTIAL
+    else:
+        with pytest.raises(ValueError, match="not yet"):
+            await table.update("d1", station="south")
+    assert (table.get("d1")["answer"], CALLS["ask"]) == ("yes", 1)
+
+    CALLS["repaired"] = 1
+    await table.update("d1", station="east")
+    assert (table.get("d1")["answer"], table.get("d1")["decision"], CALLS["ask"]) == ("yes", "yes:2", 1)
+
+
 @pytest.mark.parametrize("chosen", ["count", "loud_title"])
 def test_a_step_whose_gate_may_choose_a_reader_of_the_list_runs_everything_once(store, chosen):
     @node(output_name="loud_title")

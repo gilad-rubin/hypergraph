@@ -464,6 +464,13 @@ was recreated, so they are not links.
   the answer. When the new answer completes the row again, the child rows now stay, unless the list itself comes after the
   answer, and an unrelated update runs only the steps that read the changed source.
 
+- **HyperTable: an unrelated update keeps the answer a row waited for.** Once a waiting row was answered, the next update of
+  any other source could ask the question again and drop the answer. It happened when a step after the answer reads a
+  `map_over` list that has a default, and when a gate chooses between the question and another step. The answer now stays
+  while its question reads the same values and its gate still chooses it, and the list is made for the steps that read it.
+  Steps before the question are not run again, so an approval stays with the draft it was given for, also when the answer
+  and another source arrive in one `update()`. When such a step has to run again, the question is asked again.
+
 - **`Graph.describe()` leaves out what each mapped item supplies.** For a `map_over(..., identity=...)` graph it listed the
   item's own fields as inputs that somebody has to pass. It now lists only what the caller passes, which includes an input
   of the mapped graph that the item type does not declare. When the item type is not declared, by `schema=` or by the
