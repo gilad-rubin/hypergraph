@@ -61,7 +61,6 @@ from hypergraph.materialization._schema import (
     PROVENANCE_PREFIX,
     RECIPE_COLUMN,
     TableSpec,
-    input_names,
     is_internal_column,
     refuse_computed_columns,
     require_public_changes,
@@ -316,11 +315,10 @@ class WritePlanner:
     # -- inputs --------------------------------------------------------------
 
     def _graph_inputs(self, item: Mapping[str, Any], provided: set[str] | None = None) -> dict[str, Any]:
-        required = input_names(self._graph.inputs.required)
         answers = {column.name for column in self._spec.columns if column.role == "answer"}
         accepted_answers = answers if provided is None else answers & provided
-        accepted = required | accepted_answers
-        return {key: value for key, value in item.items() if key != self._identity and key in accepted}
+        accepted = self._provenance.run_input_names(self._graph) | accepted_answers
+        return {key: value for key, value in item.items() if key in accepted}
 
     def _answer_inputs(
         self,
@@ -331,7 +329,7 @@ class WritePlanner:
     ) -> dict[str, Any]:
         values = self._provenance.stored_values(existing)
         values.update(item)
-        accepted = input_names(graph.inputs.required) | answer_names
+        accepted = self._provenance.run_input_names(graph) | answer_names
         return {name: values[name] for name in accepted if name in values}
 
     def _source_inputs(self, item: Mapping[str, Any]) -> dict[str, Any]:
@@ -433,8 +431,7 @@ class WritePlanner:
                 (("_parent_id", "eq", item[target.identity]),),
             )
             boundary_counts[child_spec.name] = len(dedup_child_rows(rows, child_spec.identity))
-        provided_names = provided if provided is not None else set(item) - {target.identity}
-        incoming = {key: value for key, value in item.items() if key in provided_names and key != target.identity}
+        incoming = {key: value for key, value in item.items() if provided is None or key in provided}
         state = self._provenance.start_reconcile(target, existing, incoming, boundary_counts, graph=target_graph)
         derived = False
         while True:
@@ -552,8 +549,8 @@ class WritePlanner:
     ) -> Generator[RunGraph, Any, bool]:
         """Write one mapped item's row; ``False`` when a stop left it unfinished."""
         write_gen = child_gens.for_table(child_spec.name)
-        child_item = normalize_to_dict(raw_item)
-        child_identity = child_item.get(child_spec.identity, "")
+        child_item = {child_spec.identity: "", **normalize_to_dict(raw_item)}
+        child_identity = child_item[child_spec.identity]
         child_inputs = {
             column.name: child_item[column.name]
             for column in child_spec.columns
@@ -636,7 +633,8 @@ class WritePlanner:
 
         if row is None:
             try:
-                result = yield RunGraph(bound_graph, child_inputs)
+                accepted = child_inputs.keys() | self._provenance.run_input_names(bound_graph, child_spec)
+                result = yield RunGraph(bound_graph, {name: value for name, value in child_item.items() if name in accepted})
             except Exception as error:
                 if self._on_error == "raise":
                     raise
@@ -1571,7 +1569,7 @@ class WritePlanner:
                 raise RuntimeError(
                     "HyperTable could not converge a re-derived column.\n\n"
                     f"Column: {column!r}\n\n"
-                    "How to fix: run insert() or sync() with the row's source columns so the full graph can derive it."
+                    "How to fix: call rederive_row() for the row, which runs its whole graph, or run insert() or sync() with changed sources."
                 )
             try:
                 finished = yield from self._apply_reconciled(

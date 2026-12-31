@@ -446,6 +446,20 @@ was recreated, so they are not links.
 
 ### Fixed
 
+- **HyperTable: a step can read the identity of the row it derives.** A step that took the table's identity, or a child step
+  that took the `map_over(identity=...)` field, failed with `MissingInputError`, and one that gave it a default got the
+  default instead. Every write now passes it: `insert`, `update`, `sync`, `rederive`, a step behind a gate or an answer, and
+  child rows. It counts as an input of the step, so an unrelated update leaves the step alone, and a child row that
+  continues another one (`lineage=`) computes the value from its own identity. A step that gave the identity a default is
+  corrected the next time it runs; `rederive_row()` runs it at once.
+
+- **HyperTable: an update no longer runs the whole graph because one step reads a `map_over` list.** The list is not stored on
+  the row, so a root step that read it could never be shown to be up to date, and updating any source ran every step
+  again. The step is now judged by what the list was made from, so an unrelated update runs only the steps that read
+  the changed source. When a step does need the list, the whole graph still runs, each step once, and it also does so when
+  several steps can return the list. A step behind an answer can read the list too; it used to fail with
+  `MissingInputError`. The first change to a row stored by an earlier version runs its whole graph once more.
+
 - **HyperTable: a stopped run no longer saves unfinished rows as complete.** Stopping a run while rows were being derived
   stored each one `COMPLETE` with its later columns empty, so no later run filled them in. If the stop came before a
   fan-out, the stored child rows were deleted as well. Now `on_error` decides. With the default `"raise"`, a stop saves

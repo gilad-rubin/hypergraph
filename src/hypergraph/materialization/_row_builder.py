@@ -191,7 +191,7 @@ class RowBuilder:
                 raise RuntimeError("partial row requires the provenances of the columns that survived")
             stamps: Mapping[str, str | None]
             if provenances is None:
-                values = {**{key: value for key, value in item.items() if key != self._identity}, **outputs}
+                values = {**item, **outputs}
                 computed: dict[str, str | None] = {
                     column.name: self._provenance.node_provenance(self._provenance.column_producers(column)[0], values) for column in derived_columns
                 }
