@@ -34,6 +34,7 @@ from hypergraph.exceptions import DuplicateChildIdentityError
 from hypergraph.materialization._commit import (
     ChildGenerations,
     ChildWrites,
+    DeclaredColumns,
     TableCommitter,
     dedup_child_rows,
     dedup_rows,
@@ -294,6 +295,7 @@ class WritePlanner:
         components: Mapping[str, Any],
         on_error: str,
         provenance: Provenance,
+        columns: DeclaredColumns,
         *,
         page_max_concurrency: int = 16,
     ):
@@ -304,7 +306,7 @@ class WritePlanner:
         self._on_error = on_error
         self._provenance = provenance
         self._page_max_concurrency = page_max_concurrency
-        self._commit = TableCommitter(store, spec, identity)
+        self._commit = TableCommitter(store, spec, identity, columns)
         self._rows = RowBuilder(self._commit, spec, identity, provenance)
 
     @property

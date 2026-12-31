@@ -536,6 +536,8 @@ class MaterializationBranch:
     def _ensure_storage(self) -> None:
         physical = {grain.key: self._physical_spec(grain, grain.key) for grain in self._layout.grains}
         children = [spec for key, spec in physical.items() if key != "root"]
+        self._root._declared_columns.invalidate(self._root.table_name)
+        self._root._declared_columns.ensure(self._root.table_name)
         self._root._store.open(self._root._spec, children)
         for spec in physical.values():
             current = set(self._root._store.column_names(spec.name))
@@ -813,7 +815,7 @@ class MaterializationBranch:
         output = self._record.outputs["vector"]
         root_spec = self._root._spec
         assert root_spec is not None
-        indexes = IndexPolicy(self._root._store, root_spec, self._root._provenance_policy)
+        indexes = IndexPolicy(self._root._store, root_spec, self._root._provenance_policy, self._root._declared_columns)
         return indexes.create(
             name,
             on=vector.table,

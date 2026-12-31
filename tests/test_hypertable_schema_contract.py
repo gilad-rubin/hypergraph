@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import multiprocessing
+import os
+import threading
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, TypedDict
 
+import lancedb
 import pyarrow as pa
 import pytest
 from pydantic import BaseModel
@@ -315,3 +320,246 @@ def test_a_store_that_cannot_list_its_columns_still_gains_the_added_step(tmp_pat
 
     assert table.insert(example_id="new", question="two").completed
     assert table.get("new")["verdict"] == "pass: Answer to two"
+
+
+# ---------------------------------------------------------------------------
+# Reading through a newer graph leaves the store as it is
+# ---------------------------------------------------------------------------
+
+
+def _read_everything(table) -> None:
+    """Every public read of a ``_cases`` table whose one row is older than ``judge``."""
+    old = {"example_id": "old", "question": "one", "answer": "Answer to one", "verdict": None}
+    assert table.get("old") == old
+    assert table.rows() == table.rows(limit=1) == [old]
+    assert table.rows(columns=["verdict"]) == table.rows(columns=["verdict"], limit=1) == [{"verdict": None}]
+    assert table.rows(columns=["example_id", "answer"]) == [{"example_id": "old", "answer": "Answer to one"}]
+    assert table.rows({"verdict": "pass"}) == []
+    assert table.count() == 1
+    assert (table.waiting(), table.errors(), table.partial()) == ((), (), ())
+    assert table.status().stale == 1
+    assert table.recipe_drift().total == 1
+    table.as_node(name="save")
+
+
+def test_reading_a_table_its_graph_has_outgrown_changes_nothing_in_the_store(reopen) -> None:
+    _cases(reopen(), write_answer).insert(example_id="old", question="one")
+    columns = reopen().column_names("cases")
+
+    _read_everything(_cases(reopen(), write_answer, judge))
+
+    assert reopen().column_names("cases") == columns
+
+
+def test_reading_a_table_whose_graph_gained_a_fan_out_creates_no_child_table(reopen) -> None:
+    _documents(reopen()).insert(doc_id="old", text="one two")
+    table = _documents(reopen(), shout)
+
+    pages = table.child("page")
+    assert (pages.count(), pages.rows(), pages.rows(columns=["loud"]), pages.get("old", "p0")) == (0, [], [], None)
+    assert table.status().children[0].total == 0
+    assert reopen().column_names("page") == []
+
+
+def test_a_filter_on_a_step_a_child_graph_gained_matches_no_row_yet(reopen) -> None:
+    @node(output_name="title")
+    def title_page(page_text: str) -> str:
+        return page_text
+
+    _documents(reopen(), shout).insert(doc_id="old", text="one two")
+    pages = _documents(reopen(), shout, title_page).child("page")
+
+    assert [row["title"] for row in pages.rows()] == [None, None]
+    assert pages.rows({"title": "one"}) == [], "the parent has a title of its own"
+
+
+def test_a_reader_sees_a_column_as_soon_as_another_writer_has_added_it(reopen) -> None:
+    reader = _judged_later(reopen)
+    assert reader.get("old")["verdict"] is None
+
+    _cases(reopen(), write_answer, judge).insert(example_id="new", question="two")
+
+    assert reader.rows({"example_id": "new"}, columns=["verdict"]) == [{"verdict": "pass: Answer to two"}]
+    assert reader.get("new")["verdict"] == "pass: Answer to two"
+
+
+def test_a_write_adds_the_step_again_when_the_table_was_built_anew_by_an_older_graph(tmp_path) -> None:
+    table = _judged_later(lambda: SqliteTableStore(tmp_path / "t.db"))
+    table.insert(example_id="new", question="two")
+    older = SqliteTableStore(tmp_path / "t.db")
+    older._connection(create=False).execute("DROP TABLE cases")
+    _cases(older, write_answer).insert(example_id="old", question="one")
+
+    table.insert(example_id="again", question="three")
+
+    assert table.get("again")["verdict"] == "pass: Answer to three"
+
+
+def _lance_version(path: Path, table: str = "cases") -> int:
+    return lancedb.connect(path).open_table(table).version
+
+
+def _in_processes(count: int, task: Callable[..., None], paths: list[Path]) -> None:
+    """``task(path, index)`` in ``count`` processes that all start on each path together."""
+    context = multiprocessing.get_context("spawn")
+    barrier = context.Barrier(count)
+    processes = [context.Process(target=_run_together, args=(task, barrier, index, paths)) for index in range(count)]
+    for process in processes:
+        process.start()
+    for process in processes:
+        process.join(timeout=120)
+    assert [process.exitcode for process in processes] == [0] * count
+
+
+def _run_together(task: Callable[..., None], barrier: Any, index: int, paths: list[Path]) -> None:
+    """Exits 0 when every task returned. LanceDB 0.33 can crash an interpreter that is shutting down, so none does."""
+    for path in paths:
+        barrier.wait(timeout=60)
+        task(path, index)
+    os._exit(0)
+
+
+def _read_cases(path: Path, index: int) -> None:
+    _read_everything(_cases(LanceDBStore(path), write_answer, judge))
+
+
+def _write_case(path: Path, index: int) -> None:
+    table = _cases(LanceDBStore(path), write_answer, judge, embed_answer)
+    assert table.insert(example_id=f"w{index}", question="two").completed
+
+
+def _write_document(path: Path, index: int) -> None:
+    assert _documents(LanceDBStore(path), shout).insert(doc_id=f"w{index}", text="one two").completed
+
+
+def test_a_reader_that_cannot_write_reads_a_lancedb_table_its_graph_has_outgrown(tmp_path) -> None:
+    path = tmp_path / "t"
+    _cases(LanceDBStore(path), write_answer).insert(example_id="old", question="one")
+    version = _lance_version(path)
+    folders = [path, *(entry for entry in path.rglob("*") if entry.is_dir())]
+    for folder in folders:
+        folder.chmod(0o555)
+    try:
+        _read_everything(_cases(LanceDBStore(path), write_answer, judge))
+    finally:
+        for folder in folders:
+            folder.chmod(0o755)
+
+    assert _lance_version(path) == version
+
+
+def test_processes_reading_a_lancedb_table_at_once_neither_fail_nor_commit(tmp_path) -> None:
+    paths = [tmp_path / f"t{round_}" for round_ in range(4)]
+    for path in paths:
+        _cases(LanceDBStore(path), write_answer).insert(example_id="old", question="one")
+    versions = [_lance_version(path) for path in paths]
+
+    _in_processes(6, _read_cases, paths)
+
+    assert [_lance_version(path) for path in paths] == versions
+
+
+def test_processes_writing_through_a_newer_graph_at_once_all_save_the_added_steps(tmp_path) -> None:
+    paths = [tmp_path / f"t{round_}" for round_ in range(4)]
+    for path in paths:
+        _cases(LanceDBStore(path), write_answer).insert(example_id="old", question="one")
+
+    _in_processes(6, _write_case, paths)
+
+    for path in paths:
+        table = _cases(LanceDBStore(path), write_answer, judge, embed_answer)
+        assert {row["example_id"]: row["verdict"] for row in table.rows()} == {"old": None, **{f"w{i}": "pass: Answer to two" for i in range(6)}}
+        table.create_index("near", vector="embedding")
+        assert len(table.search([1.0, 13.0], index="near", limit=10)) == 6
+
+
+def test_processes_writing_through_a_graph_that_gained_a_fan_out_all_save_their_pages(tmp_path) -> None:
+    paths = [tmp_path / f"t{round_}" for round_ in range(4)]
+    for path in paths:
+        _documents(LanceDBStore(path)).insert(doc_id="old", text="one two")
+
+    _in_processes(6, _write_document, paths)
+
+    for path in paths:
+        assert _documents(LanceDBStore(path), shout).child("page").count() == 12
+
+
+def test_a_table_another_process_is_still_creating_is_waited_for(tmp_path) -> None:
+    _cases(LanceDBStore(tmp_path / "t"), write_answer).insert(example_id="old", question="one")
+    versions = tmp_path / "t" / "cases.lance" / "_versions"
+    held = versions.rename(tmp_path / "not yet committed")
+    commit = threading.Timer(0.3, held.rename, args=(versions,))
+    commit.start()
+    try:
+        assert LanceDBStore(tmp_path / "t").read_rows("cases")[0]["example_id"] == "old"
+    finally:
+        commit.join()
+
+
+@pytest.mark.parametrize("change", ["add_columns", "alter_columns"])
+def test_a_schema_change_that_loses_to_another_commit_is_made_again(tmp_path, monkeypatch, change) -> None:
+    path = str(tmp_path / "t")
+    _cases(LanceDBStore(path), write_answer).insert(example_id="old", question="one")
+    table = _cases(LanceDBStore(path), write_answer, embed_answer)
+    table_type = type(lancedb.connect(path).open_table("cases"))
+    commit = getattr(table_type, change)
+    lost: list[str] = []
+
+    def lose_twice(stored, *args, **kwargs):
+        if len(lost) < 2:
+            lost.append(change)
+            LanceDBStore(path).delete_rows("cases", [("example_id", "eq", "old")])
+            _cases(LanceDBStore(path), write_answer).insert(example_id="old", question="one")
+            raise RuntimeError("another connection committed first")
+        return commit(stored, *args, **kwargs)
+
+    monkeypatch.setattr(table_type, change, lose_twice)
+    table.insert(example_id="new", question="two")
+
+    assert lost == [change, change]
+    assert table.get("new")["embedding"] == [1.0, 13.0]
+
+
+def test_a_schema_change_refused_for_another_reason_is_raised_at_once(tmp_path, monkeypatch) -> None:
+    path = str(tmp_path / "t")
+    _cases(LanceDBStore(path), write_answer).insert(example_id="old", question="one")
+    table = _cases(LanceDBStore(path), write_answer, judge)
+    tries: list[Any] = []
+
+    def refuse(stored, *args, **kwargs):
+        tries.append(args)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(type(lancedb.connect(path).open_table("cases")), "add_columns", refuse)
+
+    with pytest.raises(OSError, match="disk full"):
+        table.insert(example_id="new", question="two")
+    assert len(tries) == 1
+
+
+def test_a_vector_column_another_writer_added_is_searchable_after_a_row_without_one(tmp_path) -> None:
+    path = str(tmp_path / "t")
+    _cases(LanceDBStore(path), write_answer).insert(example_id="old", question="one")
+    table = _cases(LanceDBStore(path), write_answer, embed_answer)
+    assert table.count() == 1
+    _cases(LanceDBStore(path), write_answer, embed_answer).set({"example_id": "old"}, reviewer="Maya")
+
+    table.set({"example_id": "old"}, reviewer="Noa")
+    table.insert(example_id="new", question="two")
+    table.create_index("near", vector="embedding")
+
+    assert [hit["example_id"] for hit in table.search([1.0, 13.0], index="near", limit=5)] == ["new"]
+
+
+def test_writes_to_a_grown_table_change_its_schema_once(reopen, monkeypatch) -> None:
+    _documents(reopen(), shout).insert(doc_id="old", text="one two")
+    store = reopen()
+    evolved: list[tuple[str, set[str]]] = []
+    evolve = store.evolve_schema
+    monkeypatch.setattr(store, "evolve_schema", lambda name, columns: (evolved.append((name, set(columns))), evolve(name, columns))[1])
+    table = _documents(store, shout, mark)
+
+    for index in range(3):
+        table.insert(doc_id=f"new{index}", text="three four")
+
+    assert evolved == [("page", {"mark", "_provenance_mark"})]

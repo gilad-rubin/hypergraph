@@ -48,6 +48,17 @@ analyzed `TableStore` boundary for application-owned catalog or maintenance
 operations. Accessing `store` opens the table schema first; callers do not need
 to invoke private analysis methods.
 
+### When the graph gains a step
+
+Open a stored table with a graph that has one more step, and the first write to
+the table adds the step's column, with `None` in the rows already there. A
+fan-out the graph gained gets its child table from its first write too. Fill in
+the older rows with `rederive(column, missing_only=True)`.
+
+Reading never changes a stored table. Before that first write, `get()` and
+`rows()` show the new column as `None`, also when you name it in `columns`, so a
+reader that is not allowed to write to a `LanceDBStore` can use the newer graph.
+
 ## Declared models and dataclasses
 
 A source, a node output, an answer or a mapped-item field declared as a

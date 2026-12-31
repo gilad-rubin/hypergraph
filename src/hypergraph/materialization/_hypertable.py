@@ -13,13 +13,13 @@ from typing import TYPE_CHECKING, Any, Literal
 from hypergraph import Graph
 from hypergraph._thread_settle import to_thread_settled
 from hypergraph.graph import GraphConfigError
+from hypergraph.materialization._commit import DeclaredColumns, fill_nulls
 from hypergraph.materialization._commit import (
     dedup_child_rows as _dedup_child_rows,
 )
 from hypergraph.materialization._commit import (
     dedup_rows as _dedup_rows,
 )
-from hypergraph.materialization._commit import read_newest_rows
 from hypergraph.materialization._fingerprint import compute_node_definition_hash, warn_on_unreported_settings
 from hypergraph.materialization._hypertable_viz import render_hypertable
 from hypergraph.materialization._indexes import IndexPolicy
@@ -163,7 +163,7 @@ class ChildTable:
         columns: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         predicates = _where_predicate(where)
-        child_columns = set(self._parent._store.column_names(self._spec.name))
+        child_columns = {*self._parent._store.column_names(self._spec.name), *self._parent._declared_columns.missing_names(self._spec.name)}
         parent_columns = set(self._parent._store.column_names(self._parent._spec.name))
         child_predicates: list[tuple[str, str, Any]] = []
         parent_predicates: list[tuple[str, str, Any]] = []
@@ -184,7 +184,7 @@ class ChildTable:
                 return []
             child_predicates.append((PARENT_LINK_COLUMN, "in", parent_ids))
         key = (PARENT_LINK_COLUMN, self._spec.identity)
-        return read_newest_rows(self._parent._store, self._spec.name, key, child_predicates, limit=limit, columns=columns)
+        return self._parent._declared_columns.newest_rows(self._spec.name, key, child_predicates, limit=limit, columns=columns)
 
     def get(self, parent_id: str, child_id: str) -> dict[str, Any] | None:
         rows = self._matching_rows([(PARENT_LINK_COLUMN, "eq", parent_id), (self._spec.identity, "eq", child_id)])
@@ -245,6 +245,8 @@ class ChildTable:
         rows = self._matching_rows(where)
         if not rows:
             return 0
+        self._parent._declared_columns.invalidate(self._spec.name)
+        self._parent._declared_columns.ensure(self._spec.name)
         self._parent._store.evolve_schema(
             self._spec.name,
             {name: python_type_to_arrow(type(value) if value is not None else str) for name, value in fields.items()},
@@ -351,6 +353,7 @@ class HyperTable:
         self._analyzed = False
         self._column_graphs: dict[int, Any] = {}
         self._provenance_obj: Provenance | None = None
+        self._declared_columns_obj: DeclaredColumns | None = None
         self._indexes_obj: IndexPolicy | None = None
         self._write_planner_obj: WritePlanner | None = None
         self._branches_obj: Any | None = None
@@ -377,7 +380,8 @@ class HyperTable:
             self._components,
             self._column_graphs,
         )
-        self._indexes_obj = IndexPolicy(self._store, self._spec, self._provenance_obj)
+        self._declared_columns_obj = DeclaredColumns(self._store, self._spec)
+        self._indexes_obj = IndexPolicy(self._store, self._spec, self._provenance_obj, self._declared_columns_obj)
         self._write_planner_obj = WritePlanner(
             self._graph,
             self._store,
@@ -386,6 +390,7 @@ class HyperTable:
             self._components,
             self._on_error,
             self._provenance_obj,
+            self._declared_columns_obj,
             page_max_concurrency=self._page_max_concurrency,
         )
 
@@ -394,6 +399,12 @@ class HyperTable:
         if self._provenance_obj is None:
             raise RuntimeError("HyperTable provenance requested before graph analysis")
         return self._provenance_obj
+
+    @property
+    def _declared_columns(self) -> DeclaredColumns:
+        if self._declared_columns_obj is None:
+            raise RuntimeError("HyperTable columns requested before graph analysis")
+        return self._declared_columns_obj
 
     @property
     def _indexes(self) -> IndexPolicy:
@@ -408,7 +419,7 @@ class HyperTable:
         return self._write_planner_obj
 
     def _resolve_store(self):
-        from hypergraph.materialization._table_store import TableStore, _physical_columns
+        from hypergraph.materialization._table_store import TableStore
 
         if not isinstance(self._store, TableStore):
             raise TypeError(
@@ -417,12 +428,7 @@ class HyperTable:
                 "How to fix: pass LanceDBStore(...), SqliteTableStore(...), or a validated TableStore subclass."
             )
 
-        opened = self._store.open(self._spec, self._spec.children)
-        for spec in (self._spec, *self._spec.children):
-            stored = self._store.column_names(spec.name) or opened.get(spec.name, ())
-            added = {name: arrow_type for name, arrow_type in _physical_columns(spec) if name not in stored}
-            if added:
-                self._store.evolve_schema(spec.name, added)
+        self._declared_columns.open()
 
     def _is_async_runner(self) -> bool:
         from hypergraph.runners import AsyncRunner
@@ -788,10 +794,11 @@ class HyperTable:
 
     def get(self, identity_value: str) -> dict[str, Any] | None:
         self._ensure_analyzed()
+        missing = self._declared_columns.missing_names(self._spec.name)
         row = self._store.read_one(self._spec.name, self._identity, identity_value)
         if row is None:
             return None
-        return _public_row(row, self._spec)
+        return _public_row(fill_nulls([row], missing)[0], self._spec)
 
     def explain(self, identity_value: str) -> dict[str, dict[str, Any]]:
         """Resolve a row's per-column recipe to the readable source of THIS table's nodes.
@@ -866,7 +873,7 @@ class HyperTable:
 
     def _newest_rows(self, where: list[tuple[str, str, Any]], *, limit: int | None = None, columns: list[str] | None = None) -> list[dict[str, Any]]:
         """The stored root rows whose newest generation matches ``where``."""
-        return read_newest_rows(self._store, self._spec.name, (self._identity,), where, limit=limit, columns=columns)
+        return self._declared_columns.newest_rows(self._spec.name, (self._identity,), where, limit=limit, columns=columns)
 
     def waiting(self) -> tuple[WaitingRow, ...]:
         """Return the typed inbox of rows blocked on a human answer."""

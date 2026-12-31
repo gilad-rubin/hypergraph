@@ -20,7 +20,7 @@ must report.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import islice
 from typing import Any, cast
@@ -28,7 +28,7 @@ from typing import Any, cast
 from hypergraph.exceptions import DuplicateChildIdentityError
 from hypergraph.materialization._fingerprint import recorded_values
 from hypergraph.materialization._schema import PARENT_LINK_COLUMN, RECIPE_COLUMN, TableSpec, record_columns
-from hypergraph.materialization._table_store import RowPredicate, TableStore
+from hypergraph.materialization._table_store import RowPredicate, TableStore, _physical_columns
 
 Predicate = tuple[tuple[str, str, Any], ...]
 RowKey = tuple[str, ...]
@@ -216,6 +216,79 @@ def refuse_colliding_identities(items: Sequence[Any], identity: str, *, table: s
         seen.add(value)
 
 
+def fill_nulls(rows: list[dict[str, Any]], names: Collection[str]) -> list[dict[str, Any]]:
+    """``rows`` with ``None`` under each of ``names`` a row does not hold."""
+    return [{**row, **{name: None for name in names if name not in row}} for row in rows] if names else rows
+
+
+class DeclaredColumns:
+    """The columns and child tables a graph declares, over stored tables that may be older than the graph.
+
+    A read leaves the store as it is and shows ``None`` for them; a write calls ``ensure`` first, which adds them."""
+
+    def __init__(self, store: TableStore, spec: TableSpec) -> None:
+        self._store = store
+        self._root = spec
+        self._declared = {table.name: dict(_physical_columns(table)) for table in (spec, *spec.children)}
+        self._missing: dict[str, set[str]] = {}
+        self._absent: dict[str, TableSpec] = {}
+        self._ensured: set[str] = set()
+
+    def open(self) -> None:
+        """Open the stored tables. A child table that a stored root lacks is left for its first write to create."""
+        children = self._root.children
+        if children and self._store.column_names(self._root.name):
+            self._absent = {child.name: child for child in children if not self._store.column_names(child.name)}
+        opened = self._store.open(self._root, [child for child in children if child.name not in self._absent])
+        for table, declared in self._declared.items():
+            stored = self._store.column_names(table) or opened.get(table, [])
+            self._missing[table] = set(declared).difference(stored)
+
+    def missing_names(self, table: str) -> list[str]:
+        """The declared columns the stored table still lacks. Ask before the read that ``fill_nulls`` completes."""
+        missing = self._missing.get(table)
+        if not missing:
+            return []
+        stored = self._store.column_names(table)
+        return [name for name in self._declared[table] if name in missing and name not in stored]
+
+    def newest_rows(
+        self,
+        table: str,
+        key: tuple[str, ...],
+        where: Sequence[tuple[str, str, Any]] = (),
+        *,
+        limit: int | None = None,
+        columns: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """``read_newest_rows``, with ``None`` in each column the stored table still lacks."""
+        missing = self.missing_names(table)
+        stored = None if columns is None else [name for name in columns if name not in missing]
+        return fill_nulls(read_newest_rows(self._store, table, key, where, limit=limit, columns=stored), missing)
+
+    def invalidate(self, table: str) -> None:
+        """Make the next ``ensure`` look at the stored table again. Each mutation does this once per table."""
+        self._ensured.discard(table)
+
+    def ensure(self, table: str) -> None:
+        """Create the child table, or add the columns, that the stored table lacks."""
+        if table in self._ensured or table not in self._declared:
+            return
+        if table in self._absent:
+            self._store.open(self._root, [self._absent[table]])
+        stored = self._store.column_names(table)
+        additions = {
+            name: arrow_type
+            for name, arrow_type in self._declared[table].items()
+            if name in self._missing.get(table, ()) or (stored and name not in stored)
+        }
+        if additions:
+            self._store.evolve_schema(table, additions)
+        self._absent.pop(table, None)
+        self._missing[table] = set()
+        self._ensured.add(table)
+
+
 @dataclass(frozen=True, slots=True)
 class ChildWrites:
     """How many child rows a plan DERIVED, and how many of those errored.
@@ -276,8 +349,9 @@ class ChildGenerations:
 class TableCommitter:
     """Physical reads, writes, generations and tombstones for one HyperTable."""
 
-    def __init__(self, store: TableStore, spec: TableSpec, identity: str) -> None:
+    def __init__(self, store: TableStore, spec: TableSpec, identity: str, columns: DeclaredColumns) -> None:
         self._store = store
+        self._columns = columns
         self._spec = spec
         self._identity = identity
         self._records = {table.name: record_columns(table) for table in (spec, *spec.children)}
@@ -292,7 +366,9 @@ class TableCommitter:
     # -- reads ---------------------------------------------------------------
 
     def read_one(self, table: str, identity_column: str, identity_value: Any) -> dict[str, Any] | None:
-        return self._store.read_one(table, identity_column, identity_value)
+        missing = self._columns.missing_names(table)
+        row = self._store.read_one(table, identity_column, identity_value)
+        return None if row is None else fill_nulls([row], missing)[0]
 
     def read_rows(
         self,
@@ -302,8 +378,10 @@ class TableCommitter:
         limit: int | None = None,
         columns: tuple[str, ...] | None = None,
     ) -> list[dict[str, Any]]:
-        projection = list(columns) if columns is not None else None
-        return self._store._read_projected(table, _as_predicate(where), limit=limit, columns=projection)
+        if columns is not None:
+            return self._store._read_projected(table, _as_predicate(where), limit=limit, columns=list(columns))
+        missing = self._columns.missing_names(table)
+        return fill_nulls(self._store.read_rows(table, _as_predicate(where), limit=limit), missing)
 
     def read_newest_roots(self, where: Predicate) -> list[dict[str, Any]]:
         """The root rows whose newest generation matches ``where``."""
@@ -317,11 +395,13 @@ class TableCommitter:
         return self._records.get(table, {})
 
     def max_write_gen(self, table: str) -> int:
+        """The newest stored generation. A mutation reads it once per table, so its first write checks the columns again."""
+        self._columns.invalidate(table)
         return self._store.max_write_gen(table)
 
     def next_write_gen(self, table: str | None = None) -> int:
         """The generation a mutation of ``table`` must write at."""
-        return self._store.max_write_gen(table or self._spec.name) + 1
+        return self.max_write_gen(table or self._spec.name) + 1
 
     def child_generations(self, root_gen: int) -> ChildGenerations:
         return ChildGenerations(self, root_gen)
@@ -329,9 +409,11 @@ class TableCommitter:
     # -- writes --------------------------------------------------------------
 
     def evolve_schema(self, table: str, columns: Mapping[str, Any]) -> None:
+        self._columns.ensure(table)
         self._store.evolve_schema(table, dict(columns))
 
     def write_rows(self, table: str, rows: list[dict[str, Any]]) -> None:
+        self._columns.ensure(table)
         records = self.record_columns(table)
         self._store.write_rows(table, [recorded_values(row, records) for row in rows] if records else rows)
 
