@@ -454,6 +454,12 @@ was recreated, so they are not links.
   Materialization Branches, and a workflow that is resumed after a stop, whichever `on_error` the table uses. Rows an
   earlier version saved this way still read as complete: fill one in with `rederive(column, missing_only=True)`.
 
+- **HyperTable: a step added to a stored table keeps its results.** Reopening a table with one more step and inserting a row
+  reported `COMPLETE`, but the new column was dropped until `rederive(column, missing_only=True)` created it. Opening a
+  table now adds every column its graph gained, in the root table and in child tables, with `None` in the rows that
+  were already there. Nothing is changed when the graph gained none. On `LanceDBStore` an added vector column is
+  searchable even when a row without a vector is written before its first one.
+
 - **HyperTable: `Table` stores vectors, and lists of whole numbers or bools, on `LanceDBStore`.** Any of them in a new column
   failed, because the column was created for text. `append`, `update` and `compare_and_set` now type it by its items:
   - Lists with a float among them make a float32 vector column, which `search()` can use. Lists of another length than the

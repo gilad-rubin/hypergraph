@@ -249,7 +249,7 @@ You only need a dataclass if YOU want one (e.g., for type checking the return of
 When you change the graph and reopen an existing table, HyperTable detects the difference between the new graph schema and the stored table schema. Safe changes apply automatically. Destructive changes require an explicit call.
 
 **Safe (automatic):**
-- **Add a column** — a new node in the graph. The column is added to the table with NULL for existing rows. Backfill happens on next sync/recompute if desired.
+- **Add a column** — a new node in the graph. The column is added when the table is opened, with NULL for existing rows. Backfill happens on next sync/recompute if desired.
 - **Change node logic** — the content key includes a definition hash of the node function. If the function body changes, existing rows' content keys mismatch → re-derivation on next sync.
 - **Change a component config** — swap `Embedder("v1")` for `Embedder("v2")`. The content key includes the component config hash → affected columns recompute on next sync.
 

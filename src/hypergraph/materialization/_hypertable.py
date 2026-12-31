@@ -408,7 +408,7 @@ class HyperTable:
         return self._write_planner_obj
 
     def _resolve_store(self):
-        from hypergraph.materialization._table_store import TableStore
+        from hypergraph.materialization._table_store import TableStore, _physical_columns
 
         if not isinstance(self._store, TableStore):
             raise TypeError(
@@ -417,7 +417,12 @@ class HyperTable:
                 "How to fix: pass LanceDBStore(...), SqliteTableStore(...), or a validated TableStore subclass."
             )
 
-        self._store.open(self._spec, self._spec.children)
+        opened = self._store.open(self._spec, self._spec.children)
+        for spec in (self._spec, *self._spec.children):
+            stored = self._store.column_names(spec.name) or opened.get(spec.name, ())
+            added = {name: arrow_type for name, arrow_type in _physical_columns(spec) if name not in stored}
+            if added:
+                self._store.evolve_schema(spec.name, added)
 
     def _is_async_runner(self) -> bool:
         from hypergraph.runners import AsyncRunner

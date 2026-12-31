@@ -185,6 +185,7 @@ class LanceDBStore(TableStore):
         self._tables: dict[str, Any] = {}
         self._schemas: dict[str, pa.Schema] = {}
         self._vector_dims: dict[str, dict[str, int]] = {}
+        self._added_vectors: dict[str, set[str]] = {}
 
     @property
     def _db(self) -> Any:
@@ -298,10 +299,17 @@ class LanceDBStore(TableStore):
         tbl = self._tables[table_name]
         schema = tbl.schema
 
+        added = self._added_vectors.get(table_name)
+        arrived = {name: vector for name, vector in _first_vectors(rows).items() if name in added} if added else {}
         if table_name not in self._vector_dims:
             self._detect_and_fix_vectors(table_name, self._vector_sample(table_name, rows))
             tbl = self._tables[table_name]
             schema = tbl.schema
+        elif arrived:
+            self._detect_and_fix_vectors(table_name, self._vector_sample(table_name, [{}, arrived]))
+            schema = tbl.schema
+        if added:
+            added.difference_update(arrived)
 
         record_batches: list[pa.RecordBatch] = []
         for row in rows:
@@ -521,6 +529,7 @@ class LanceDBStore(TableStore):
         # table's first write. Re-run vector specialization on the next row so
         # the new list<float> column becomes queryable as a fixed-size vector.
         self._vector_dims.pop(table_name, None)
+        self._added_vectors.setdefault(table_name, set()).update(name for name, arrow_type in new_columns.items() if _can_become_vector(arrow_type))
         return [f.name for f in tbl.schema]
 
     # --- Internal ---
