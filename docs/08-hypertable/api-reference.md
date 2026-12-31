@@ -17,7 +17,8 @@ table = graph.as_table(
 
 Parameters:
 
-- `identity: str` — public entity-key column.
+- `identity: str` — public entity-key column. A step may take it as an input,
+  and a child graph's step may take the `map_over(identity=...)` field.
 - `store: TableStore` — opened lazily on first use.
 - `runner` — execution policy. Defaults to `SyncRunner()`. A runner with no
   `checkpointer` records nothing when you drive the table yourself, but
@@ -458,7 +459,9 @@ rejected too, because the next derivation would overwrite the value.
 
 ### `rederive(column, *, missing_only=False) -> TableReceipt`
 
-Derive one column across every row, or only rows whose value is missing.
+Derive one column across every row, or only rows whose value is missing. A step
+that reads a `map_over` list cannot run on its own, because no row stores the
+list: that raises `RuntimeError`, and `rederive_row()` runs it.
 
 ### `rederive_row(identity_value, **sources) -> RowReceipt`
 

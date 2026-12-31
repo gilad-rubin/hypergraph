@@ -447,8 +447,11 @@ class TableCommitter:
             [(self._identity, "eq", identity_value), ("_write_gen", "lt", write_gen)],
         )
 
-    def cleanup_children(self, identity_value: Any, child_gens: ChildGenerations) -> None:
+    def cleanup_children(self, identity_value: Any, child_gens: ChildGenerations, retained: Collection[str] = ()) -> None:
+        """Delete the child rows this mutation replaced; ``retained`` names the ``map_over`` lists whose child rows it left as they are."""
         for child_spec in self._spec.children:
+            if child_spec.map_input in retained:
+                continue
             older = [("_parent_id", "eq", identity_value), ("_write_gen", "lt", child_gens.for_table(child_spec.name))]
             kept = child_gens.kept(child_spec.name)
             if not kept:

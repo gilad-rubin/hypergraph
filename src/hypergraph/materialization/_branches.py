@@ -463,14 +463,8 @@ class MaterializationBranch:
         records = self._layout.provenance.record_columns(grain.spec)
         for node in self._layout.provenance.nodes_in_dependency_order(grain.spec):
             provenance = self._layout.provenance.node_provenance(node, values, grain.spec)
-            if provenance is None:
-                raise RuntimeError(
-                    "Materialization Branch cannot derive a column from the stored lineage.\n\n"
-                    f"Node: {node.name!r}\n\n"
-                    "How to fix: keep every required recipe input as a source or derived column in the branch graph."
-                )
             columns = self._layout.provenance.node_columns(node, grain.spec)
-            fresh = all(
+            fresh = provenance is not None and all(
                 (physical := self._physical_name(grain_key, column.name)) in existing
                 and existing.get(physical) is not None
                 and existing.get(f"{PROVENANCE_PREFIX}{physical}") == provenance
@@ -480,6 +474,12 @@ class MaterializationBranch:
                 for column in columns:
                     values[column.name] = normalize_value(existing[self._physical_name(grain_key, column.name)])
                 continue
+            if provenance is None or self._layout.provenance.lacks_fan_out_list(self._layout.provenance.node_params(node), values, grain.spec):
+                raise RuntimeError(
+                    "Materialization Branch cannot derive a column from the stored lineage.\n\n"
+                    f"Node: {node.name!r}\n\n"
+                    "How to fix: keep every required recipe input as a source or derived column in the branch graph."
+                )
             graph = self._layout.provenance.column_graph(node)
             result = yield RunGraph(graph, self._layout.provenance.node_inputs(node, values))
             if read_stop(graph, result) is not None:
@@ -660,6 +660,8 @@ class MaterializationBranch:
                 stored_provenance, stored_count = split_boundary_provenance(stored)
                 if stored_provenance == provenance and stored_count == len(child_rows):
                     items = [self._source_item(grain, grain.key, self._record, row) for row in child_rows]
+                elif self._layout.provenance.lacks_fan_out_list(self._layout.provenance.node_params(grain.boundary_node), values):
+                    raise RuntimeError(f"Materialization Branch boundary {grain.spec.map_input!r} is missing stored inputs")
                 else:
                     boundary_input = grain.spec.map_input
                     assert boundary_input is not None

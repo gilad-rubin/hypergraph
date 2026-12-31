@@ -283,6 +283,8 @@ Use `describe()` when you want one scan-friendly answer to:
 
 Unlike `graph.outputs`, the summary respects scope-defining configuration such as `with_entrypoint()` and `select()`.
 
+For a graph mapped with `map_over(..., identity=...)`, the inputs that each item supplies are left out, because nobody passes them.
+
 By default, type hints are included for both inputs and outputs when available.
 
 ```python

@@ -446,6 +446,29 @@ was recreated, so they are not links.
 
 ### Fixed
 
+- **HyperTable: a step can read the identity of the row it derives.** A step that took the table's identity, or a child step
+  that took the `map_over(identity=...)` field, failed with `MissingInputError`, and one that gave it a default got the
+  default instead. Every write now passes it: `insert`, `update`, `sync`, `rederive`, a step behind a gate or an answer, and
+  child rows. It counts as an input of the step, so an unrelated update leaves the step alone, and a child row that
+  continues another one (`lineage=`) computes the value from its own identity. A step that gave the identity a default is
+  corrected the next time it runs; `rederive_row()` runs it at once.
+
+- **HyperTable: an update no longer runs the whole graph because one step reads a `map_over` list.** The list is not stored on
+  the row, so a root step that read it could never be shown to be up to date, and updating any source ran every step
+  again. The step is now judged by what the list was made from, so an unrelated update runs only the steps that read
+  the changed source. When a step does need the list, the whole graph still runs, each step once, and it also does so when
+  several steps can return the list. The first change to a row stored by an earlier version runs its whole graph once more.
+
+- **HyperTable: a new answer on a complete row keeps the child rows beside it.** Changing an answer deleted the row's
+  `map_over` child rows, although no step that makes them ran, and the next update then ran the whole graph and dropped
+  the answer. When the new answer completes the row again, the child rows now stay, unless the list itself comes after the
+  answer, and an unrelated update runs only the steps that read the changed source.
+
+- **`Graph.describe()` leaves out what each mapped item supplies.** For a `map_over(..., identity=...)` graph it listed the
+  item's own fields as inputs that somebody has to pass. It now lists only what the caller passes, which includes an input
+  of the mapped graph that the item type does not declare. When the item type is not declared, by `schema=` or by the
+  annotation of the step that returns the list, every open input of the mapped graph counts as an item field.
+
 - **HyperTable: a stopped run no longer saves unfinished rows as complete.** Stopping a run while rows were being derived
   stored each one `COMPLETE` with its later columns empty, so no later run filled them in. If the stop came before a
   fan-out, the stored child rows were deleted as well. Now `on_error` decides. With the default `"raise"`, a stop saves

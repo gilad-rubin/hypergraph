@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import inspect
 import sys
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass, replace
+from functools import cached_property
 from typing import Any, Literal
 
 import networkx as nx
@@ -388,12 +389,40 @@ class Provenance:
             # it in — so it is neither an input nor a missing required one.
             if name in bound:
                 continue
-            if name in values:
+            producer = self.fan_out_lists(spec).get(name)
+            if producer is not None:
+                upstream = self.node_provenance(producer, values)
+                if upstream is None:
+                    return None
+                inputs[name] = upstream
+            elif name in values:
                 inputs[name] = values[name]
-            elif not has_default:
+            elif name in self.fan_out_lists(spec) or not has_default:
                 return None
         recorded = recorded_values(inputs, self.record_columns(spec))
         return compute_column_provenance(node, recorded, _component_config_hashes(components))
+
+    def fan_out_lists(self, spec: TableSpec | None = None) -> Mapping[str, Any]:
+        """The ``map_over`` lists, which no row stores, each with the step whose provenance stands for it.
+        ``None``: no step returns it, or several can."""
+        return self._root_fan_out_lists if spec is None or spec is self.spec else {}
+
+    @cached_property
+    def _root_fan_out_lists(self) -> dict[str, Any]:
+        producers: dict[str, Any] = {}
+        for name in {child.map_input for child in self.spec.children if child.map_input}:
+            returning = [node for node in self.graph.nodes.values() if name in node.data_outputs]
+            producers[name] = returning[0] if len(returning) == 1 else None
+        return producers
+
+    def lacks_fan_out_list(self, names: Collection[str], values: Mapping[str, Any], spec: TableSpec | None = None) -> bool:
+        """Whether a run that takes ``names`` needs a ``map_over`` list that ``values``, read from a row, cannot give it."""
+        return any(name in self.fan_out_lists(spec) and name not in values for name in names)
+
+    def run_input_names(self, graph: Any, spec: TableSpec | None = None) -> set[str]:
+        """What a run of ``graph`` takes from a row: its required inputs, and the row's identity even where it has a default."""
+        open_names = set(graph.inputs.all) - set(graph.inputs.bound)
+        return input_names(graph.inputs.required) | ({(spec or self.spec).identity} & open_names)
 
     def node_recipe(self, node: Any) -> str:
         params = self.node_params(node)
@@ -729,6 +758,8 @@ class Provenance:
                 current.recorded_under_today and self.unrecorded_but_fresh(node, provenance, existing, current.spec)
             )
             if not fresh:
+                if self._needs_whole_graph(current, node, values, existing):
+                    return current, ReconcileUnavailable()
                 return self._run_or_route(
                     current,
                     RunNode(
@@ -753,9 +784,7 @@ class Provenance:
                 return current, ReconcileUnavailable()
             existing = _thaw(current.existing)
             stored = existing.get(f"_provenance_{child_spec.map_input}")
-            stored_provenance, stored_count = split_boundary_provenance(stored)
-            counts = dict(current.boundary_counts)
-            if stored_provenance == provenance and stored_count == counts.get(child_spec.name, 0):
+            if self._boundary_is_fresh(current, child_spec, provenance, existing):
                 current = replace(
                     current,
                     provenances=(*current.provenances, (child_spec.map_input, stored)),
@@ -763,6 +792,8 @@ class Provenance:
                     children=(*current.children, RebuildChildren(child_spec)),
                 )
                 continue
+            if self._needs_whole_graph(current, boundary, values, existing):
+                return current, ReconcileUnavailable()
             return self._run_or_route(
                 current,
                 RunNode(
@@ -783,6 +814,35 @@ class Provenance:
             )
         )
 
+    @staticmethod
+    def _boundary_is_fresh(state: ReconcileState, child_spec: TableSpec, provenance: str, existing: Mapping[str, Any]) -> bool:
+        stored_provenance, stored_count = split_boundary_provenance(existing.get(f"{PROVENANCE_PREFIX}{child_spec.map_input}"))
+        return stored_provenance == provenance and stored_count == dict(state.boundary_counts).get(child_spec.name, 0)
+
+    def _needs_whole_graph(self, state: ReconcileState, stale: Any, values: Mapping[str, Any], existing: Mapping[str, Any]) -> bool:
+        """Whether a step that reads a ``map_over`` list, which only the whole graph makes, must run or runs after ``stale``.
+        Asked before ``stale`` runs, so no step runs here and then again with the whole graph."""
+        running: set[str] = set()
+        starts = {stale.name}
+        while not starts <= running:
+            running |= self.node_names_downstream(starts, state.graph)
+            starts = {gate.name for name in running if (gate := self.routing_gate(state.graph.nodes[name], state.graph)) is not None}
+        steps = [(node, None) for node in state.nodes] + [(self.boundary_node(child_spec), child_spec) for child_spec in state.spec.children]
+        for node, child_spec in steps:
+            if node is None or not self.lacks_fan_out_list(self.node_params(node), values, state.spec):
+                continue
+            provenance = self.node_provenance(node, values, state.spec)
+            if provenance is None or node.name in running:
+                return True
+            fresh = (
+                self.node_is_fresh(node, provenance, existing, state.spec)
+                if child_spec is None
+                else self._boundary_is_fresh(state, child_spec, provenance, existing)
+            )
+            if not fresh:
+                return True
+        return False
+
     def _run_or_route(
         self,
         state: ReconcileState,
@@ -794,13 +854,13 @@ class Provenance:
         if gate is None:
             return state, request
         graph = self.routed_graph(gate, state.graph, state.spec.name)
-        if graph is None:
+        if graph is None or self.lacks_fan_out_list(graph.inputs.all, values, state.spec):
             return state, ReconcileUnavailable()
         remaining = {node.name for node in state.nodes[state.node_index :]}
         return state, RunRoutedGraph(
             request=request,
             graph=graph,
-            inputs=_freeze({name: values[name] for name in input_names(graph.inputs.required) if name in values}),
+            inputs=_freeze({name: values[name] for name in self.run_input_names(graph, state.spec) if name in values}),
             scope=frozenset(self.node_names_downstream({gate.name}, state.graph) & remaining),
         )
 
