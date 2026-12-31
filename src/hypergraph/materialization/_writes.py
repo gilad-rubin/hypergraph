@@ -321,8 +321,8 @@ class WritePlanner:
         return {key: value for key, value in item.items() if key in accepted}
 
     def _whole_run(
-        self, item: Mapping[str, Any], provided: set[str], existing: Mapping[str, Any] | None
-    ) -> tuple[Graph, dict[str, Any], dict[str, Any]]:
+        self, item: Mapping[str, object], provided: set[str], existing: Mapping[str, object] | None
+    ) -> tuple[Graph, dict[str, object], dict[str, object]]:
         """The graph that derives a whole row, its inputs, and what the row keeps beside its outputs:
         the answers it takes and the steps it leaves out."""
         if existing is None:
