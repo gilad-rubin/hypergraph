@@ -384,8 +384,7 @@ Derive a list without deleting identities not present in that list.
 ### `update(id, **changes) -> RowReceipt`
 
 - source changes re-derive affected downstream columns;
-- answer changes answer an interrupt, continue downstream, and run the steps the
-  question kept waiting; a step that one of the row's gates turned off stays off;
+- answer changes answer an interrupt and continue downstream;
 - metadata-only changes persist without derivation and report `UPDATED`
   (the row is rewritten, so the receipt does not claim a skip);
 - a column a node computes is refused with `ValueError`, and nothing is
@@ -604,8 +603,7 @@ not. The heal that completes the parent converges them.
 
 Two failures under `on_error="store"` still write the whole-row `ERROR` shape
 rather than a partial row: one raised by a routed (gate-selected) branch, and
-one raised while deriving the columns that follow an answered interrupt. A step
-the question only kept waiting leaves a partial row that keeps the answer.
+one raised while deriving the columns that follow an answered interrupt.
 
 ### `count() -> int`
 

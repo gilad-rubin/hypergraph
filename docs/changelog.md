@@ -459,14 +459,10 @@ was recreated, so they are not links.
   the changed source. When a step does need the list, the whole graph still runs, each step once, and it also does so when
   several steps can return the list. The first change to a row stored by an earlier version runs its whole graph once more.
 
-- **HyperTable: an answer completes its row, and an unrelated update no longer takes the answer back.** An answer ran only
-  the steps after its question and stored the row `COMPLETE`, although the steps the question had kept waiting never ran,
-  and it deleted the child rows the row already had. The next update then found those steps missing, ran the whole graph,
-  and dropped the answer. An answer now runs the waiting steps and fan-outs too, asks any other question still open, and
-  leaves current columns and child rows as they are. It follows the row's gates: a step or a `map_over` list that a gate
-  turned off stays off. A step behind an answer can read a `map_over` list; it used to fail with `MissingInputError`. When
-  the whole graph has to run, an answer whose question reads only unchanged sources is reused. A question about another
-  step's output is still asked again then, because that step runs again.
+- **HyperTable: a new answer on a complete row keeps the child rows beside it.** Changing an answer deleted the row's
+  `map_over` child rows, although no step that makes them ran, and the next update then ran the whole graph and dropped
+  the answer. When the new answer completes the row again, the child rows now stay, unless the list itself comes after the
+  answer, and an unrelated update runs only the steps that read the changed source.
 
 - **`Graph.describe()` leaves out what each mapped item supplies.** For a `map_over(..., identity=...)` graph it listed the
   item's own fields as inputs that somebody has to pass. It now lists only what the caller passes, which includes an input

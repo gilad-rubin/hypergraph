@@ -340,317 +340,105 @@ def ask(metadata: str) -> Approval:
 
 
 @node(output_name="decision")
-def decide(answer: str, items: list) -> str:
-    CALLS["decide"] += 1
-    return f"{answer}:{len(items)}"
-
-
-@node(output_name="decision")
-def decide_defaulted(answer: str, items: list = ()) -> str:
-    CALLS["decide"] += 1
-    return f"{answer}:{len(items)}"
-
-
-@node(output_name="decision")
-def decide_alone(answer: str) -> str:
+def decide(answer: str) -> str:
     CALLS["decide"] += 1
     return answer
 
 
-@interrupt(answer_name="answer")
-def ask_about_title(title: str) -> Approval:
-    CALLS["ask"] += 1
-    return Approval(prompt=title)
-
-
-@interrupt(answer_name="answer")
-def ask_about_opening(opening: str) -> Approval:
-    CALLS["ask"] += 1
-    return Approval(prompt=opening)
-
-
-@interrupt(answer_name="confirmation")
-def confirm(answer: str) -> Approval:
-    CALLS["confirm"] += 1
-    return Approval(prompt=f"Sure about {answer}?")
-
-
-@node(output_name="filed")
-def file_answer(answer: str, confirmation: str) -> str:
-    CALLS["filed"] += 1
-    return f"{answer}, {confirmation}"
-
-
-@interrupt(answer_name="layout")
-def ask_layout(text: str) -> Approval:
-    CALLS["ask_layout"] += 1
-    return Approval(prompt=text)
-
-
-SOURCES = {"doc_id": "d1", "text": "alpha|beta", "metadata": "ok?", "station": "north"}
-
-
-@pytest.mark.parametrize("decide", [decide, decide_defaulted])
-async def test_a_step_behind_an_answer_reads_the_list(store, decide):
-    table = _table(store, produce_items, SHOUTS, ask, decide, make_title, runner=AsyncRunner())
-    assert (await table.insert(doc_id="d1", text="alpha|beta", metadata="ok?")).status is RowStatus.WAITING
-
-    await table.update("d1", answer="yes")
-
-    assert (table.get("d1")["decision"], table.get("d1")["title"]) == ("yes:2", "Alpha|Beta")
-    assert _loud(table) == {"i0": "ALPHA", "i1": "BETA"}
-    assert CALLS == {"ask": 1, "title": 1, "produce": 1, "decide": 1, "shout": 2}
-
-
-@pytest.mark.parametrize("asked", [ask, ask_about_title], ids=["before the gate decided", "after"])
 @pytest.mark.parametrize("otherwise", [END, "label"], ids=["end", "another step"])
-@pytest.mark.parametrize(("decide", "expected"), [(decide, None), (decide_defaulted, "yes:0")])
-async def test_an_answer_leaves_a_list_that_its_gate_turned_off_alone(store, decide, expected, otherwise, asked):
+async def test_an_answer_leaves_a_list_that_a_gate_turned_off_alone(store, otherwise):
     @ifelse(when_true="produce_items", when_false=otherwise)
-    def is_on(on: bool) -> bool:
-        return on
+    def is_enabled(enabled: bool) -> bool:
+        return enabled
 
-    steps = [is_on, make_title, produce_items, SHOUTS, asked, decide, label]
-    table = _table(store, *steps, runner=AsyncRunner())
-    assert (await table.insert(**SOURCES, on=False)).status is RowStatus.WAITING
+    @node(output_name="decision")
+    def decide_on_items(answer: str, items: list = ()) -> str:
+        return f"{answer}:{len(items)}"
 
-    assert (await table.update("d1", answer="yes")).status is RowStatus.COMPLETE
-
-    assert (CALLS["produce"], CALLS["shout"], _loud(table)) == (0, 0, {})
-    assert (table.get("d1")["decision"], table.get("d1")["label"]) == (expected, "NORTH")
-
-    at_once = _table(SqliteTableStore(), *steps, runner=AsyncRunner())
-    await at_once.insert(**SOURCES, on=False, answer="yes")
-    assert at_once.get("d1") == table.get("d1"), "an answer given later makes the row an answer given at once makes"
-
-
-@pytest.mark.parametrize("asked", [ask, ask_about_title], ids=["before the gate decided", "after"])
-@pytest.mark.parametrize("otherwise", [END, "label"], ids=["end", "another step"])
-@pytest.mark.parametrize("decide", [decide, decide_defaulted, decide_alone])
-async def test_an_answer_runs_a_list_step_that_its_gate_left_on(store, decide, otherwise, asked):
-    @ifelse(when_true="produce_items", when_false=otherwise)
-    def is_on(on: bool) -> bool:
-        return on
-
-    table = _table(store, is_on, make_title, produce_items, SHOUTS, asked, decide, label, runner=AsyncRunner())
-    await table.insert(**SOURCES, on=True)
-
-    assert (await table.update("d1", answer="yes")).status is RowStatus.COMPLETE
-
-    assert (CALLS["produce"], CALLS["shout"], CALLS["decide"]) == (1, 2, 1)
-    assert _loud(table) == {"i0": "ALPHA", "i1": "BETA"}
-    assert table.get("d1")["decision"] == ("yes" if decide is decide_alone else "yes:2")
-
-
-@pytest.mark.parametrize("asked", [ask, ask_about_title], ids=["before the gate decided", "after"])
-@pytest.mark.parametrize(("noted", "count", "loud"), [(True, 1, {"i0": "GAMMA"}), (False, 2, {"i0": "ALPHA", "i1": "BETA"})])
-@pytest.mark.parametrize("decide", [decide, decide_defaulted])
-async def test_an_answer_reads_the_list_of_the_step_its_gate_chose(store, decide, noted, count, loud, asked):
-    @ifelse(when_true="produce_noted", when_false="produce_items")
-    def is_noted(noted: bool) -> bool:
-        return noted
-
-    @node(output_name="items")
-    def produce_noted(note: str) -> list[dict]:
-        CALLS["produce"] += 1
-        return [{"item_id": "i0", "body": note}]
-
-    table = _table(store, is_noted, make_title, produce_items, produce_noted, SHOUTS, asked, decide, label, runner=AsyncRunner())
-    await table.insert(**SOURCES, note="gamma", noted=noted)
+    table = _table(store, is_enabled, produce_items, SHOUTS, ask, decide_on_items, label, runner=AsyncRunner())
+    receipt = await table.insert(doc_id="d1", text="alpha|beta", metadata="ok?", station="north", enabled=False)
+    assert receipt.status is RowStatus.WAITING
 
     await table.update("d1", answer="yes")
 
-    assert (table.get("d1")["decision"], _loud(table), CALLS["produce"]) == (f"yes:{count}", loud, 1)
+    assert (table.get("d1")["decision"], CALLS["produce"], _loud(table)) == ("yes:0", 0, {})
 
 
-async def test_an_answer_leaves_a_step_alone_that_waits_for_a_list_no_step_can_make(store):
-    @ifelse(when_true="write_draft", when_false=END)
-    def is_on(on: bool) -> bool:
-        return on
+@pytest.mark.parametrize("gated", [True, False])
+async def test_an_answer_keeps_what_its_question_showed_when_that_step_also_returns_the_list(store, gated):
+    @ifelse(when_true="analyse", when_false=END)
+    def is_enabled(enabled: bool) -> bool:
+        return enabled
 
-    @node(output_name="draft")
-    def write_draft(title: str) -> str:
-        return title
+    @node(output_name=("items", "summary"))
+    def analyse(text: str) -> tuple[list[dict], str]:
+        CALLS["analyse"] += 1
+        version = f"v{CALLS['analyse']}"
+        return [{"item_id": "i0", "body": f"{text} {version}"}], f"summary {version}"
 
-    @node(output_name="items")
-    def produce_from_draft(draft: str) -> list[dict]:
-        CALLS["produce"] += 1
-        return [{"item_id": "i0", "body": draft}]
+    @interrupt(answer_name="approval")
+    def approve(summary: str) -> Approval:
+        return Approval(prompt=summary)
 
-    steps = [is_on, make_title, write_draft, produce_from_draft, SHOUTS, ask_about_title, decide_alone, take_opening_defaulted]
-    table = _table(store, *steps, runner=AsyncRunner())
-    await table.insert(doc_id="d1", text="alpha", on=False)
-    await table.update("d1", answer="yes")
+    @node(output_name="published")
+    def publish(summary: str, approval: str) -> str:
+        return f"{summary}: {approval}"
 
-    at_once = _table(SqliteTableStore(), *steps, runner=AsyncRunner())
-    await at_once.insert(doc_id="d1", text="alpha", on=False, answer="yes")
-    assert at_once.get("d1") == table.get("d1")
-    assert (table.get("d1")["decision"], table.get("d1")["opening"], CALLS["produce"]) == ("yes", None, 0)
+    table = _table(store, *[is_enabled] * gated, analyse, SHOUTS, approve, publish, runner=AsyncRunner())
+    receipt = await table.insert(doc_id="d1", text="alpha", **{"enabled": True} if gated else {})
+    assert receipt.pause.value.prompt == "summary v1"
 
+    await table.update("d1", approval="yes")
 
-async def test_a_second_question_reads_a_list_that_is_off_before_the_steps_behind_the_list_have_run(store):
-    @ifelse(when_true="produce_from_draft", when_false=END)
-    def is_on(on: bool) -> bool:
-        return on
-
-    @node(output_name="draft")
-    def write_draft(title: str) -> str:
-        return f"{title}|end"
-
-    @node(output_name="items")
-    def produce_from_draft(draft: str) -> list[dict]:
-        CALLS["produce"] += 1
-        return [{"item_id": "i0", "body": draft}]
-
-    @interrupt(answer_name="layout")
-    def ask_layout_of(items: list = ()) -> Approval:
-        return Approval(prompt=f"{len(items)} items")
-
-    table = _table(store, is_on, make_title, write_draft, produce_from_draft, SHOUTS, ask_about_title, ask_layout_of, runner=AsyncRunner())
-    await table.insert(doc_id="d1", text="alpha", on=False)
-
-    assert (await table.update("d1", answer="yes")).pause.value.prompt == "0 items"
-    assert (await table.update("d1", layout="wide")).status is RowStatus.COMPLETE
-
-    row = table.get("d1")
-    assert (row["answer"], row["layout"], row["draft"], CALLS["produce"], _loud(table)) == ("yes", "wide", "Alpha|end", 0, {})
+    assert (table.get("d1")["summary"], table.get("d1")["published"], CALLS["analyse"]) == ("summary v1", "summary v1: yes", 1)
 
 
-@pytest.mark.parametrize("asked", [ask, ask_about_title], ids=["before the gate decided", "after"])
-async def test_an_answer_takes_a_branch_beside_a_reader_of_a_list_that_is_off(store, asked):
-    @ifelse(when_true="produce_items", when_false=END)
-    def is_on(on: bool) -> bool:
-        return on
-
-    @ifelse(when_true="take_opening", when_false="decide_alone")
-    def wants_opening(answer: str) -> bool:
-        return answer == "open"
-
-    table = _table(store, is_on, make_title, produce_items, SHOUTS, asked, wants_opening, take_opening, decide_alone, runner=AsyncRunner())
-    await table.insert(doc_id="d1", text="alpha|beta", metadata="ok?", on=False)
-
-    assert (await table.update("d1", answer="yes")).status is RowStatus.COMPLETE
-
-    assert (table.get("d1")["decision"], table.get("d1")["opening"], _loud(table)) == ("yes", None, {})
-
-
-async def test_an_answer_leaves_a_step_after_it_that_an_earlier_gate_turned_off_alone(store):
-    @ifelse(when_true="decide_alone", when_false="label")
-    def is_on(on: bool) -> bool:
-        return on
-
-    for on, decision in ((False, None), (True, "yes")):
-        table = _table(store, is_on, make_title, ask_about_title, decide_alone, label, runner=AsyncRunner())
-        await table.insert(**{**SOURCES, "doc_id": str(on)}, on=on)
-        await table.update(str(on), answer="yes")
-        assert table.get(str(on))["decision"] == decision
-
-
-@pytest.mark.parametrize("asked", [ask, ask_about_title, ask_about_opening])
-@pytest.mark.parametrize("decide", [decide_alone, decide, decide_defaulted])
-async def test_an_unrelated_update_of_an_answered_row_runs_only_its_own_step(store, decide, asked):
-    opening = take_opening_defaulted if decide is decide_defaulted else take_opening
-    table = _table(store, make_title, produce_items, SHOUTS, asked, decide, opening, label, runner=AsyncRunner())
-    await table.insert(**SOURCES)
-    await table.update("d1", answer="yes")
-    answered = table.get("d1")
-    assert (CALLS["ask"], CALLS["opening"], CALLS["label"]) == (1, 1, 1)
-
-    for station in ("south", "east"):
-        CALLS.clear()
-        assert (await table.update("d1", station=station)).status is RowStatus.COMPLETE
-        assert CALLS == {"label": 1}
-        assert table.get("d1") == {**answered, "station": station, "label": station.upper()}
-        assert _loud(table) == {"i0": "ALPHA", "i1": "BETA"}
-    assert table.status().is_fresh
-
-
-async def test_an_unrelated_update_after_a_second_question_runs_only_its_own_step(store):
-    table = _table(store, produce_items, SHOUTS, ask, confirm, file_answer, take_opening, label, runner=AsyncRunner())
-    await table.insert(**SOURCES)
-    assert (await table.update("d1", answer="yes")).status is RowStatus.WAITING
-    assert (await table.update("d1", confirmation="sure")).status is RowStatus.COMPLETE
+async def test_a_new_answer_of_a_complete_row_keeps_the_child_rows_beside_it(store):
+    table = _table(store, produce_items, SHOUTS, ask, decide, take_opening, label, runner=AsyncRunner())
+    await table.insert(doc_id="d1", text="alpha|beta", metadata="ok?", station="north", answer="yes")
     CALLS.clear()
 
-    await table.update("d1", station="south")
-
-    row = table.get("d1")
-    assert CALLS == {"label": 1}
-    assert (row["answer"], row["confirmation"], row["filed"], row["opening"]) == ("yes", "sure", "yes, sure", "alpha")
-    assert _loud(table) == {"i0": "ALPHA", "i1": "BETA"}
-
-
-@pytest.mark.parametrize("changed", [{"answer": "no"}, {"metadata": "really?"}], ids=["another answer", "another question"])
-async def test_child_rows_stay_while_a_question_beside_them_is_answered_again(store, changed):
-    table = _table(store, produce_items, SHOUTS, ask, confirm, file_answer, take_opening, label, runner=AsyncRunner())
-    await table.insert(**SOURCES, answer="yes", confirmation="sure")
-    CALLS.clear()
-
-    assert (await table.update("d1", **changed)).status is RowStatus.WAITING
-    assert _loud(table) == {"i0": "ALPHA", "i1": "BETA"}
-    if "metadata" in changed:
-        await table.update("d1", answer="no")
-    assert (await table.update("d1", confirmation="certain")).status is RowStatus.COMPLETE
-
-    assert not CALLS.keys() & {"produce", "shout", "opening", "label"}
-    assert (table.get("d1")["filed"], table.get("d1")["opening"], table.get("d1")["label"]) == ("no, certain", "alpha", "NORTH")
-    assert _loud(table) == {"i0": "ALPHA", "i1": "BETA"}
-    CALLS.clear()
-    await table.update("d1", station="south")
-    assert CALLS == {"label": 1}
-
-
-@pytest.mark.parametrize("opening", [[], [take_opening]], ids=["no reader", "a reader"])
-async def test_the_source_of_the_list_reaches_an_answered_row_and_keeps_its_answer(store, opening):
-    table = _table(store, produce_items, SHOUTS, ask, decide_alone, *opening, label, runner=AsyncRunner())
-    await table.insert(**SOURCES)
-    await table.update("d1", answer="yes")
-    CALLS.clear()
-
-    assert (await table.update("d1", text="gamma")).status is RowStatus.COMPLETE
-
-    assert (CALLS["produce"], CALLS["shout"], CALLS["ask"]) == (1, 1, 0)
-    assert (table.get("d1")["answer"], table.get("d1")["decision"], table.get("d1").get("opening")) == ("yes", "yes", "gamma" if opening else None)
-    assert _loud(table) == {"i0": "GAMMA"}
-
-
-async def test_a_question_about_the_list_is_asked_again_when_its_source_changes(store):
-    table = _table(store, produce_items, SHOUTS, take_opening, ask_about_opening, decide_alone, label, runner=AsyncRunner())
-    await table.insert(**SOURCES)
-    await table.update("d1", answer="yes")
-
-    receipt = await table.update("d1", text="gamma")
-
-    assert (receipt.status, receipt.pause.value.prompt) == (RowStatus.WAITING, "gamma")
-    assert (table.get("d1")["answer"], table.get("d1")["decision"]) == (None, None)
-    await table.update("d1", answer="no")
-    assert (table.get("d1")["decision"], _loud(table)) == ("no", {"i0": "GAMMA"})
-
-
-async def test_repairing_child_rows_keeps_the_answer_of_their_row(store):
-    table = _table(store, produce_items, SHOUTS, ask, decide_alone, take_opening, label, runner=AsyncRunner())
-    await table.insert(**SOURCES)
-    await table.update("d1", answer="yes")
-    table.child("item").delete({"item_id": "i1"})
-
-    await table.insert(**SOURCES)
-
-    assert (table.get("d1")["answer"], table.get("d1")["decision"]) == ("yes", "yes")
-    assert _loud(table) == {"i0": "ALPHA", "i1": "BETA"}
-
-
-async def test_the_source_of_one_question_leaves_the_answer_to_another(store):
-    table = _table(store, ask, ask_layout, decide_alone, produce_items, SHOUTS, take_opening, runner=AsyncRunner())
-    await table.insert(doc_id="d1", text="alpha|beta", metadata="ok?")
-    await table.update("d1", answer="yes")
-    assert (await table.update("d1", layout="wide")).status is RowStatus.COMPLETE
-
-    assert (await table.update("d1", metadata="really?")).status is RowStatus.WAITING
-    assert table.get("d1")["layout"] == "wide"
     assert (await table.update("d1", answer="no")).status is RowStatus.COMPLETE
 
-    assert (table.get("d1")["layout"], table.get("d1")["decision"]) == ("wide", "no")
-    assert CALLS["ask_layout"] == 1
+    assert not CALLS.keys() & {"produce", "opening", "shout", "label"}
+    assert _loud(table) == {"i0": "ALPHA", "i1": "BETA"}
+    CALLS.clear()
+
+    assert (await table.update("d1", station="south")).status is RowStatus.COMPLETE
+
+    assert CALLS == {"label": 1}
+    row = table.get("d1")
+    assert (row["answer"], row["decision"], row["opening"], row["label"]) == ("no", "no", "alpha", "SOUTH")
+    assert _loud(table) == {"i0": "ALPHA", "i1": "BETA"}
+
+
+async def test_a_list_made_from_the_answer_is_replaced_by_a_new_answer_and_then_left_alone(store):
+    @node(output_name="items")
+    def split_answer(answer: str) -> list[dict]:
+        CALLS["produce"] += 1
+        return [{"item_id": f"i{i}", "body": part} for i, part in enumerate(answer.split("|"))]
+
+    table = _table(store, ask, split_answer, SHOUTS, label, runner=AsyncRunner())
+    await table.insert(doc_id="d1", metadata="ok?", station="north", answer="alpha|beta")
+
+    await table.update("d1", answer="gamma")
+    assert _loud(table) == {"i0": "GAMMA"}
+    CALLS.clear()
+
+    await table.update("d1", station="south")
+
+    assert (CALLS, table.get("d1")["answer"], _loud(table)) == ({"label": 1}, "gamma", {"i0": "GAMMA"})
+
+
+async def test_a_list_that_a_question_kept_from_running_is_made_by_the_next_write_after_the_answer(store):
+    table = _table(store, produce_items, SHOUTS, ask, decide, label, runner=AsyncRunner())
+    await table.insert(doc_id="d1", text="alpha|beta", metadata="ok?", station="north")
+    await table.update("d1", answer="yes")
+
+    await table.update("d1", station="south")
+
+    assert (table.get("d1")["answer"], table.get("d1")["decision"], table.get("d1")["label"]) == ("yes", "yes", "SOUTH")
+    assert _loud(table) == {"i0": "ALPHA", "i1": "BETA"}
 
 
 @pytest.mark.parametrize("chosen", ["count", "loud_title"])
