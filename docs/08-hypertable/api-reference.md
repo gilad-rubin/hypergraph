@@ -474,9 +474,11 @@ rejected too, because the next derivation would overwrite the value.
 
 Derive one column across every row, or only rows whose value is missing. A step
 that reads the dict another step returns for a `map_over` cannot run on its own, because no row
-stores the dict: that raises `RuntimeError`, and `rederive_row()` runs it. So does a row
-where two gates that lead to one step both have to run again. A dict that each row brings is read back from
-the child rows instead.
+stores the dict: that raises `RuntimeError`, and `rederive_row()` runs it. A dict that each row brings is read back from
+the child rows instead. A step behind a gate runs with that gate and everything the gate leads to, together with any
+other gate that leads to one of the same steps and has to run; steps outside them keep their values.
+When such a gate leads into a loop, or to a step with `wait_for` on a step the gate does not lead to, only
+`rederive_row()` can run it, and `rederive()` raises the same `RuntimeError`.
 
 ### `rederive_row(identity_value, **sources) -> RowReceipt`
 

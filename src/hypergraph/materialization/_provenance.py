@@ -268,9 +268,10 @@ class ReconcileState:
     supplied by the caller rather than read off ``self`` because a routed
     slice of a child row must be cut from the child's graph.
 
-    The three ``routed_*`` fields carry one routed run forward: after the
-    gate's slice has run, every node it settled is named in ``routed_scope``
-    and is settled from ``routed_outputs`` without asking the runner again.
+    The three ``routed_*`` fields carry this write's runs forward: after a
+    gate's slice, or a step that returns a dict for ``map_over``, has run, every
+    node it settled is named in ``routed_scope`` and is settled from
+    ``routed_outputs`` without asking the runner again.
 
     ``slices`` are the gates' slices this write runs, decided before its first
     step runs; ``None`` until then.
@@ -371,7 +372,7 @@ class Provenance:
         self._records: dict[str, dict[str, Any]] = {}
         self._bound_by_node: dict[int, tuple[Mapping[str, Any], frozenset[str]]] | None = None
         self._answer_graphs: dict[tuple[str, ...], Any] = {}
-        self._routed_graphs: dict[tuple[str, str], Graph | None] = {}
+        self._routed_graphs: dict[tuple[str, frozenset[str]], Graph | None] = {}
         self._remaining_graphs: dict[frozenset[str], Graph] = {}
 
     def derived_columns(self, spec: TableSpec | None = None) -> list[Any]:
@@ -729,20 +730,22 @@ class Provenance:
             frontier = predecessors
         return None
 
-    def routed_graph(self, gate: HyperNode, source: Graph, table_name: str) -> Graph | None:
-        """The slice a gate decides: the gate and everything it can reach. ``None`` when that holds a loop,
-        which stored values cannot start part way: only a run of the whole graph enters it where it begins."""
-        cache_key = (table_name, gate.name)
+    def routed_graph(self, gates: frozenset[str], source: Graph, table_name: str) -> Graph | None:
+        """The slice ``gates`` decide: they and everything they can reach. ``None`` when only a run of the whole graph
+        can start it: it holds a loop, which stored values cannot enter part way, or waits for a step outside it."""
+        cache_key = (table_name, gates)
         if cache_key in self._routed_graphs:
             return self._routed_graphs[cache_key]
-        selected = self.node_names_downstream({gate.name}, source)
-        if not nx.is_directed_acyclic_graph(source.nx_graph.subgraph(selected)):
+        selected = self.node_names_downstream(set(gates), source)
+        nodes = [node for name, node in source.nodes.items() if name in selected]
+        waits_outside = {output for node in nodes for output in node.wait_for} - {output for node in nodes for output in node.outputs}
+        if waits_outside or not nx.is_directed_acyclic_graph(source.nx_graph.subgraph(selected)):
             self._routed_graphs[cache_key] = None
             return None
         graph = self._rebind(
             Graph(
-                [node for name, node in source.nodes.items() if name in selected],
-                name=f"{table_name}__{gate.name}",
+                nodes,
+                name="__".join([table_name, *sorted(gates)]),
             ),
             {**self.components, **source._bound},
         )
@@ -1057,6 +1060,16 @@ class Provenance:
             provenance = self.node_provenance(boundary, values, current.spec)
             if provenance is None:
                 return current, ReconcileUnavailable()
+            request = RunNode(
+                node=boundary,
+                inputs=_freeze(self.node_inputs(boundary, values)),
+                provenance=provenance,
+                kind="boundary",
+                child_spec=child_spec,
+            )
+            if boundary.name in current.routed_scope:
+                current = self.apply_reconcile_result(current, request, _thaw(current.routed_outputs))
+                continue
             existing = _thaw(current.existing)
             stored = existing.get(f"_provenance_{child_spec.map_input}")
             if self._boundary_is_fresh(current, child_spec, provenance, existing):
@@ -1073,17 +1086,7 @@ class Provenance:
                     return current, ReconcileUnavailable()
                 current = planned
                 continue
-            return self._run_or_route(
-                current,
-                RunNode(
-                    node=boundary,
-                    inputs=_freeze(self.node_inputs(boundary, values)),
-                    provenance=provenance,
-                    kind="boundary",
-                    child_spec=child_spec,
-                ),
-                values,
-            )
+            return self._run_or_route(current, request, values)
 
         return current, ReconcileComplete(
             ReconcileResult(
@@ -1130,7 +1133,8 @@ class Provenance:
 
     def _plan_slices(self, state: ReconcileState) -> ReconcileState | None:
         """``state`` with the gates' slices this write runs. ``None`` when only a run of the whole graph makes every step run
-        once, on what the row is going to store. Asked before the first step runs, so none runs here and again with the whole graph."""
+        once, on what the row is going to store. Asked before the first step runs, so none runs here and again with the whole graph.
+        Steps outside the slices run first: a slice holds everything its gates lead to, so none of them reads one."""
         graph, values = state.graph, _thaw(state.values)
         gates = [node for node in graph.nodes.values() if node.is_gate]
         reach = {gate.name: self.node_names_downstream({gate.name}, graph) for gate in gates}
@@ -1153,18 +1157,16 @@ class Provenance:
             selected |= undecided
 
         outer = [name for name in reach if name in selected and not any(name in reach[gate] and gate not in reach[name] for gate in selected)]
-        sliced = [name for gate in outer for name in reach[gate]]
-        if len(sliced) > len(set(sliced)):
+        overlaps = nx.Graph((gate, other) for gate in outer for other in outer if reach[gate] & reach[other])
+        groups = [frozenset(group) for group in nx.connected_components(overlaps)]
+        slices = [routed for group in groups if (routed := self.routed_graph(group, graph, state.spec.name)) is not None]
+        if len(slices) < len(groups):
             return None
-        slices = [routed for gate in outer if (routed := self.routed_graph(graph.nodes[gate], graph, state.spec.name)) is not None]
-        if len(slices) < len(outer):
-            return None
-        running = changing.union(sliced)
-        nodes = (*state.nodes[: state.node_index], *sorted(state.nodes[state.node_index :], key=lambda node: node.name in running))
-        in_order = [node.name for node in nodes if node.name in changing]
-        if any(self._starts_before_what_it_reads(routed, in_order, graph) for routed in slices):
-            return None
-        reads = [self.node_params(node) for node in (*nodes, *(boundary for boundary, _ in self._boundaries(state))) if node.name in running]
+        run_order = dict.fromkeys(changing, 1)
+        for place, routed in enumerate(slices, start=2):
+            run_order.update(dict.fromkeys(routed.nodes, place))
+        nodes = (*state.nodes[: state.node_index], *sorted(state.nodes[state.node_index :], key=lambda node: run_order.get(node.name, 0)))
+        reads = [self.node_params(node) for node in (*nodes, *(boundary for boundary, _ in self._boundaries(state))) if node.name in run_order]
         if any(self.lacks_fan_out_list(names, values, state.spec) for names in (*reads, *(routed.inputs.all for routed in slices))):
             return None
         return replace(state, nodes=nodes, slices=tuple(slices))
@@ -1188,11 +1190,6 @@ class Provenance:
         found = [(self.boundary_node(child_spec), child_spec) for child_spec in state.spec.children]
         return [(boundary, child_spec) for boundary, child_spec in found if boundary is not None and boundary.name in state.graph.nodes]
 
-    def _starts_before_what_it_reads(self, routed: Graph, changing: list[str], graph: Graph) -> bool:
-        """Whether one of the ``changing`` steps, in the order they run, leads into ``routed`` from outside and comes after its first step."""
-        first = next((index for index, name in enumerate(changing) if name in routed.nodes), len(changing))
-        return any(name not in routed.nodes and self.node_names_downstream({name}, graph) & set(routed.nodes) for name in changing[first:])
-
     def _run_or_route(
         self,
         state: ReconcileState,
@@ -1205,6 +1202,7 @@ class Provenance:
             return state, request
         settled, remaining = state.nodes[: state.node_index], state.nodes[state.node_index :]
         inputs = {name: values[name] for name in self.run_input_names(graph, state.spec) if name in values}
+        inputs.update({name: value for name, value in state.outputs if name in graph.inputs.optional})
         if state.spec is self.spec:
             inputs.update(self.reusable_answers(graph, values, _thaw(state.existing), settled={node.name for node in settled}))
         replaced = {column.name for node in settled if node.name in graph.nodes for column in self.node_columns(node, state.spec)}
@@ -1212,7 +1210,7 @@ class Provenance:
             request=request,
             graph=graph,
             inputs=_freeze(inputs),
-            scope=frozenset(node.name for node in remaining if node.name in graph.nodes),
+            scope=frozenset(node.name for node in (*remaining, *(boundary for boundary, _ in self._boundaries(state))) if node.name in graph.nodes),
         )
 
     def apply_routed_result(
@@ -1223,11 +1221,15 @@ class Provenance:
         executed: frozenset[str] | set[str],
     ) -> ReconcileState:
         """Settle the node the routed run was reached for and what the run made of the nodes settled before it, and arm the rest.
+        A column the run returned nothing for is empty now, except an answer. Child tables are settled again: one may have to follow this run.
 
         The node that triggered the gate is settled with its OWN provenance,
         unlike every other node in the scope (see ``_settle_routed``). That
         asymmetry is today's stored behaviour and is preserved deliberately.
         """
+        ran = [node for node in state.nodes if node.name in request.graph.nodes]
+        columns = [column.name for node in ran for column in self.node_columns(node, state.spec) if column.role == "derived"]
+        state = replace(state, values=_freeze({**_thaw(state.values), **{name: None for name in columns if name not in run_outputs}}))
         run_values = {**_thaw(state.values), **run_outputs}
         for node in state.nodes[: state.node_index]:
             if node.name in executed and (provenance := self.node_provenance(node, run_values, state.spec)) is not None:
@@ -1239,9 +1241,11 @@ class Provenance:
         )
         return replace(
             settled,
-            routed_scope=request.scope - {request.node.name},
-            routed_outputs=_freeze(run_outputs),
-            routed_executed=frozenset(executed),
+            boundary_index=0,
+            children=(),
+            routed_scope=state.routed_scope | request.scope,
+            routed_outputs=_freeze({**_thaw(state.routed_outputs), **run_outputs}),
+            routed_executed=state.routed_executed | frozenset(executed),
         )
 
     def _settle_routed(self, state: ReconcileState, node: Any, provenance: str) -> ReconcileState:
@@ -1285,6 +1289,8 @@ class Provenance:
             ),
             boundary_index=state.boundary_index + 1,
             children=(*state.children, DerivedChildren(child_spec, items)),
+            routed_scope=state.routed_scope | {request.node.name},
+            routed_outputs=_freeze({**_thaw(state.routed_outputs), **node_outputs}),
         )
 
     def _advance_column(
