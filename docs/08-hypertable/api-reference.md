@@ -33,6 +33,8 @@ Parameters:
   typed row error. Defaults to `"raise"`.
 - `name: str | None` — physical root table name. The default derives from the
   identity.
+- `keep_history: bool` — keep every version of every row, child rows included.
+  Defaults to `False`. See [History](#history).
 
 A bound component tells the table its settings through `_config()`, or through
 a `cache_key()` that takes no arguments; `_config()` is used when it has both.
@@ -529,11 +531,12 @@ are written before it, so the ones already derived stay when a later step fails.
 
 ## Reads
 
-### `get(id) -> dict | None`
+### `get(id, *, as_of=None) -> dict | None`
 
 Return one newest public row. Public reads never expose internal columns.
+`as_of` reads the row [as an earlier version left it](#history).
 
-### `rows(where=None, *, limit=None, columns=None) -> list[dict]`
+### `rows(where=None, *, limit=None, columns=None, as_of=None) -> list[dict]`
 
 Read public rows. `where` may be a mapping for equality predicates or a list
 of `(column, operator, value)` tuples. Operators are `eq`, `ne`, `lt`, `lte`,
@@ -654,8 +657,9 @@ Return the logical root-row count.
 Address a named mapped grain. The handle supports:
 
 ```python
-child.get(parent_id, child_id)
-child.rows(where=None, parent=None, limit=None, columns=None)
+child.get(parent_id, child_id, as_of=None)
+child.rows(where=None, parent=None, limit=None, columns=None, as_of=None)
+child.versions(parent_id=None, child_id=None, since=0, limit=None, columns=None)
 child.waiting()
 child.errors()
 child.set(where, **fields)
@@ -821,8 +825,106 @@ fan-out whose child table would take the root table's own name (`doc_id` →
 `doc`, or the `name=` you passed) — its child rows would land among the root
 rows. The name `recipe_journal` is reserved for the store's recipe journal, so
 a root or child table that resolves to it (`recipe_journal_id`, or
-`name="recipe_journal"`) is refused the same way. Give each child graph its own
-identity.
+`name="recipe_journal"`) is refused the same way. So are names that start with
+`_history_` or end with `__history` or `__head`, which a store keeps for the
+[history](#history) of its tables. Give each child graph its own identity.
+
+## History
+
+A table normally holds only the newest row. With `keep_history=True` it also
+answers what a row was, and what changed since you last looked:
+
+```python
+from hypergraph import Graph, node
+from hypergraph.materialization import SqliteTableStore
+
+@node(output_name="title")
+def title(text: str) -> str:
+    return text.split(".")[0]
+
+docs = Graph([title]).as_table(identity="doc_id", store=SqliteTableStore("docs.db"), keep_history=True)
+
+docs.insert(doc_id="d1", text="Draft. Ask Dana.")
+docs.update("d1", text="Final. Approved.")
+docs.delete("d1")
+
+docs.get("d1", as_of=1)["title"]                                      # "Draft"
+[(v.version, v.row and v.row["title"]) for v in docs.versions("d1")]  # [(1, "Draft"), (2, "Final"), (3, None)]
+docs.last_version                                                     # 3
+```
+
+A version is one number for the whole table. One root row and its child rows
+make one version, also inside `insert([...])` and `sync()`, and one `set()`
+makes one version for all the rows it matches. A version is made only when a
+reader would see a difference: a value, a `RowStatus`, a new or a deleted row. A
+write that changes none of these, such as a `sync()` of unchanged rows or a new
+recipe that derives the same values, makes none.
+
+### `last_version -> int`
+
+The newest version, `0` before the first write. It is a property.
+
+### Reading the past with `as_of`
+
+`get()` and `rows()`, on the table and on `child(...)`, take `as_of`, a version
+from `0` to `last_version`; anything else raises `ValueError`. Rows come in key
+order. `get()` returns `None` for a row that did not exist at that version. A
+child filter on a parent column reads the parent at the same version. A column
+added later is `None` in an older version.
+
+### `versions(id=None, *, since=0, limit=None, columns=None) -> list[RowVersion]`
+
+Every version of the rows after `since`, oldest first, deletions included.
+`child(...).versions(parent_id=None, child_id=None, ...)` does the same for child
+rows.
+
+```python
+@dataclass(frozen=True)
+class RowVersion:
+    id: str | int
+    parent_id: str | int | None       # None on the root table
+    version: int
+    status: RowStatus | None          # None when this version deleted the row
+    row: dict[str, object] | None     # None when this version deleted the row
+```
+
+To follow a table, keep the last version you read and pass it as `since`:
+
+```python
+cursor = 0
+while changes := docs.versions(since=cursor, limit=100):
+    for change in changes:
+        ...                            # change.row is None: drop change.id
+    cursor = changes[-1].version
+```
+
+`limit` counts versions, not rows, and every matching row of a version comes with
+it, so the cursor never skips one. The table and each child table have a feed of
+their own; keep a cursor for each.
+
+### Two writers at once
+
+A write notes where the table stands before it reads a row, and commits the row
+with its child rows only if nothing else committed to them meanwhile. Otherwise it
+raises [`StaleRowError`](../06-api-reference/errors.md#stalerowerror) and writes
+nothing of that row; make the same call again. Writes of different rows never
+hold each other up. A step that fails, a run that is stopped and a process that
+dies leave the row and its child rows exactly as they were.
+
+### What it needs
+
+- A store that keeps history. `SqliteTableStore` does; `LanceDBStore` does not
+  yet, and is refused.
+- A new table. One that already holds rows without history is refused: open a new
+  file and insert the rows there. An empty table is taken over.
+- `keep_history=True` on every later open. Opening the table without it, or
+  writing it through the store's own methods, is refused.
+- `on_error="raise"`, the default. With `on_error="store"` the rows of failed
+  steps would become versions, so the two are refused together.
+- No `attach()`.
+- The same column types. A column declared with another type than the stored one is
+  refused before any step runs. New columns and new child tables are added by the
+  first write; until then reading changes nothing in the file.
 
 ## Diagnostics and retrieval
 

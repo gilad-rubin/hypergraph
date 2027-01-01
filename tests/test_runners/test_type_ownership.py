@@ -53,6 +53,7 @@ ROOT_EXPORTS = (
     "CompactedRetentionError",
     "ChildItemsError",
     "DuplicateChildIdentityError",
+    "StaleRowError",
     "MissingInputError",
     "InfiniteLoopError",
     "IncompatibleRunnerError",

@@ -37,6 +37,12 @@ The tagline: **a Hypergraph graph where each node's output is a stored column, a
 
 **Write generation (`_write_gen`)** — a monotonic counter per table, incremented on each mutating operation. Stored as an internal column on every row. Used for crash-safe upserts: new rows are written with the current generation, old rows are deleted by `(logical_key) AND _write_gen < current`. On recovery, duplicates (same logical key, different generation) are resolved by keeping the highest generation. Skipped children (fingerprint match) get their `_write_gen` bumped to survive cleanup.
 
+**History (`keep_history=True`)** — every version of every row of a root table and its child tables. The live table holds only the newest rows; `<table>__history` holds each version that ended, with the version that ended it (`_history_end`), and one entry for each removal (`_history_removed`).
+
+**Version (`_history_version`)** — a counter per root table that moves once per commit, and only when a public value or a `RowStatus` changed. It is the number in `as_of=`, `versions()` and `last_version`. One root row with its child rows is one commit; one `set()` is one commit.
+
+**Revision** — the other counter per root table. It moves on every commit, one that only stamps a new recipe included, and is written to `_write_gen`. A write notes the revision before its first read of a row and commits only if nothing touched that row or its child rows since; otherwise `StaleRowError`. It never leaves the store.
+
 **Row status (`_status`)** — an internal column on every row: `"complete"` (derivation succeeded), `"waiting"` (blocked on a human answer), `"error"` (derivation failed under `on_error="store"`), or `"partial"` (some derived columns succeeded, others were nulled by an attributable node failure). Rows with `_status=None` are treated as `"complete"` for migration safety — pre-upgrade rows lack this column and must not be re-processed.
 
 **Error message (`_error`)** — an internal column storing `None` (success) or `"{ExceptionType}: {message}"` (failure). Only populated when `on_error="store"` and derivation fails — on an error row it is the failure that ended the row, on a partial row the first failure the run could attribute to a node.
@@ -49,7 +55,7 @@ The tagline: **a Hypergraph graph where each node's output is a stored column, a
 
 **Column change (`_changes`)** — an internal column on a partial row: one JSON entry per nulled column recording the column, the node, and a reason code. `node_error` means that column's own producer raised (the entry carries its message); `upstream_error` means a failed node reaches that producer through the graph, so its inputs never arrived; `not_run` means nothing on the column's own path failed and the run, by a failure elsewhere or a stop, simply ended before its producer finished. A column whose producer ran and returned `None` gets no entry — that is a value, not a failure. A failed fan-out boundary gets one `node_error` entry per `map_over` input, however many child tables map over it, naming that input instead of a stored column (so the name is not a key of the row), with the boundary as the node. Read as typed `ColumnChange` values through `table.partial()`.
 
-**Reserved names** — column names that collide with internal columns are rejected at graph analysis time: `_status`, `_error`, `_changes`, `_row_fingerprint`, `_write_gen`, `_parent_id`, and any name starting with `_provenance_`. This applies to identity and source columns. Derived column names with a `_` prefix are already rejected by the Graph layer's output name validation.
+**Reserved names** — column names that collide with internal columns are rejected at graph analysis time: `_status`, `_error`, `_changes`, `_row_fingerprint`, `_write_gen`, `_parent_id`, `_history_version`, `_history_end`, `_history_removed`, and any name starting with `_provenance_`. This applies to identity and source columns. A table name that starts with `_history_` or ends with `__history` or `__head` is rejected too. Derived column names with a `_` prefix are already rejected by the Graph layer's output name validation.
 
 **`include_status`** — a parameter on `get()`, `children()`, `filter()`, and `filter_children()` that includes `_status` and `_error` in returned rows. Without it, these fields are stripped for backward compatibility.
 

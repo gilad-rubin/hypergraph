@@ -12,6 +12,9 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 if TYPE_CHECKING:
     import pyarrow as pa
 
+    from hypergraph.materialization._history import TableHistory
+    from hypergraph.materialization._schema import TableSpec
+
 RowOperator = Literal["eq", "ne", "lt", "lte", "gt", "gte", "in"]
 RowPredicate = Sequence[tuple[str, RowOperator, Any]]
 
@@ -257,6 +260,14 @@ class TableStore(ABC):
     def column_type(self, table_name: str, column: str) -> pa.DataType | None:
         """The Arrow type a stored column is declared with, rows or none. ``None``: no such table or column, or, as this
         default says, the store does not know. HyperTable asks it how a child table keeps its identities."""
+        return None
+
+    def history(self, root: TableSpec) -> TableHistory | None:
+        """Where this store keeps every version of ``root``'s rows and its child tables' rows.
+
+        ``None``, as this default says, when the store keeps no history: ``as_table(..., keep_history=True)`` is then
+        refused. A store that returns one must also refuse its own row and schema writes to a table with history.
+        """
         return None
 
     def search(

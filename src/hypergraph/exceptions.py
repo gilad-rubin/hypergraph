@@ -661,3 +661,27 @@ class DuplicateChildIdentityError(ChildItemsError):
             problem=f"got two items with {identity}={value!r}",
             fix=f"give every item a {identity} of its own, and keep all the keys one type.",
         )
+
+
+class StaleRowError(RuntimeError):
+    """Another write changed the row, or one of its child rows, while this write was deriving it.
+
+    Raised by a HyperTable with ``keep_history=True``. A write notes the table's
+    revision before it reads a row and commits the row and its child rows at
+    once, only if nothing committed to them since. Nothing of the refused row
+    was written; rows that the same call committed before it stay.
+
+    Attributes:
+        table: The root table.
+        id: The root row's identity.
+    """
+
+    def __init__(self, *, table: str, id: str | int) -> None:
+        self.table = table
+        self.id = id
+        super().__init__(
+            f"Row {id!r} of table {table!r} changed while this write was deriving it.\n\n"
+            "Another write committed to the row or to one of its child rows after this one read them. "
+            "Nothing of this row was written.\n\n"
+            "How to fix: make the same call again; it starts from the row as it is now."
+        )

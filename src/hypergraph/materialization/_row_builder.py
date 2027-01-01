@@ -52,12 +52,13 @@ class RowBuilder:
         spec: TableSpec,
         identity: str,
         provenance: Provenance,
+        journal: RecipeJournal | None = None,
     ) -> None:
         self._commit = commit
         self._spec = spec
         self._identity = identity
         self._provenance = provenance
-        self._journal = RecipeJournal(commit.store)
+        self._journal = journal if journal is not None else RecipeJournal(commit.store)
         self._recipe_column_ready: set[str] = set()
         self._changes_column_ready: set[str] = set()
 

@@ -23,6 +23,7 @@ Two rules hold everywhere below:
 from __future__ import annotations
 
 import contextlib
+import copy
 import math
 from collections.abc import Collection, Generator, Mapping
 from dataclasses import dataclass, replace
@@ -31,7 +32,7 @@ from typing import Any
 import networkx as nx
 
 from hypergraph import Graph
-from hypergraph.exceptions import ChildItemsError
+from hypergraph.exceptions import ChildItemsError, StaleRowError
 from hypergraph.materialization._commit import (
     ChildGenerations,
     ChildWrites,
@@ -43,6 +44,7 @@ from hypergraph.materialization._commit import (
     write_generation,
 )
 from hypergraph.materialization._fingerprint import record_data
+from hypergraph.materialization._history import HistoryCommitter, TableHistory
 from hypergraph.materialization._provenance import (
     STALE_PROVENANCE,
     DerivedChildren,
@@ -77,6 +79,7 @@ from hypergraph.materialization._types import (
     deserialize_question,
 )
 from hypergraph.materialization._write_actions import RunGraph, RunOperations, WriteOperation, _Predicate
+from hypergraph.nodes.base import HyperNode
 from hypergraph.runners import PauseInfo, RunStatus
 
 __all__ = [
@@ -298,17 +301,40 @@ class WritePlanner:
         columns: DeclaredColumns,
         *,
         page_max_concurrency: int = 16,
+        history: TableHistory | None = None,
     ):
         self._graph = graph
+        self._store = store
         self._spec = spec
         self._identity = identity
         self._components = dict(components)
         self._on_error = on_error
         self._provenance = provenance
         self._page_max_concurrency = page_max_concurrency
-        self._commit = TableCommitter(store, spec, identity, columns)
+        self._columns = columns
+        self._history = history
+        self._commit = self._committer()
         self._rows = RowBuilder(self._commit, spec, identity, provenance)
         self._key_types_checked: set[str] = set()
+
+    def _committer(self) -> TableCommitter:
+        if self._history is None:
+            return TableCommitter(self._store, self._spec, self._identity, self._columns)
+        return HistoryCommitter(self._store, self._spec, self._identity, self._columns, self._history)
+
+    def for_call(self) -> WritePlanner:
+        """The planner of one call: this one, or with history a copy that stages the call's rows apart from every other call's."""
+        if self._history is None:
+            return self
+        planner = copy.copy(self)
+        planner._commit = self._committer()
+        planner._rows = RowBuilder(planner._commit, self._spec, self._identity, self._provenance, self.journal)
+        return planner
+
+    @property
+    def commit(self) -> TableCommitter:
+        """This call's store boundary, for a write that plans no graph run."""
+        return self._commit
 
     @property
     def journal(self) -> RecipeJournal:
@@ -1416,7 +1442,9 @@ class WritePlanner:
         write_gen = self._commit.next_write_gen()
         receipts: list[RowReceipt] = []
         for item in items:
+            self._commit.start()
             receipts.append((yield from self._insert_one(item, write_gen)))
+            self._commit.publish()
         return TableReceipt(tuple(receipts))
 
     def _prepare_update(
@@ -1449,6 +1477,12 @@ class WritePlanner:
         return item, existing, needs_rederive, write_gen
 
     def update(self, identity_value: str, changes: dict[str, Any]) -> WriteOperation:
+        self._commit.start()
+        receipt = yield from self._update_one(identity_value, changes)
+        self._commit.publish()
+        return receipt
+
+    def _update_one(self, identity_value: str, changes: dict[str, object]) -> Generator[RunGraph, object, RowReceipt]:
         item, existing, needs_rederive, write_gen = self._prepare_update(identity_value, changes)
         if not needs_rederive:
             # Metadata-only: no derivation, but a row IS written, so the receipt
@@ -1482,10 +1516,18 @@ class WritePlanner:
                 f"Sources: {', '.join(known) or 'none'}\n\n"
                 "How to fix: change an answer or an annotation with update(), then call rederive_row()."
             )
+        self._commit.start()
         item, _existing, _needs_rederive, write_gen = self._prepare_update(identity_value, sources)
-        return (yield from self._insert_one(item, write_gen, fresh=True))
+        receipt = yield from self._insert_one(item, write_gen, fresh=True)
+        self._commit.publish()
+        return receipt
 
     def delete(self, identity_value: str) -> None:
+        self._commit.start()
+        self._delete_one(identity_value)
+        self._commit.publish()
+
+    def _delete_one(self, identity_value: str) -> None:
         if self._commit.read_one(self._spec.name, self._identity, identity_value) is None:
             return
         self._commit.delete_row_and_children(identity_value)
@@ -1530,6 +1572,7 @@ class WritePlanner:
         return False
 
     def sync(self, items: list[dict[str, Any]]) -> WriteOperation:
+        self._commit.start()
         rows = self._commit.read_rows(self._spec.name)
         existing_by_id = {str(row[self._identity]): row for row in dedup_rows(rows, self._identity) if row.get(self._identity) is not None}
         incoming_ids: set[str] = set()
@@ -1539,36 +1582,39 @@ class WritePlanner:
         for item in items:
             identity_value = str(item[self._identity])
             incoming_ids.add(identity_value)
-            existing = existing_by_id.get(identity_value)
-            if existing is None:
-                receipts.append((yield from self._insert_one(item, write_gen)))
-                continue
-            changed_names = item.keys() - {self._identity}
-            with contextlib.suppress(ChildItemsError):
-                item = {**item, **self._provenance.fan_out_sources(item, existing, parent=item[self._identity])}
-            if self._row_unchanged(item, existing) and RowStatus.of_stored(existing) is RowStatus.COMPLETE:
-                if self._provenance.row_missing_stamp(existing, RECIPE_COLUMN):
-                    self._commit.refresh_missing_stamps(existing, self._rows, self._provenance)
-                if self._children_need_repair(existing):
-                    # The ordinary write plan does the repair, and reports it:
-                    # its receipt is HEALED when the rebuilt children landed
-                    # healthy, never SKIPPED on a path that wrote rows.
-                    receipts.append((yield from self._insert_one(item, write_gen)))
-                else:
-                    receipts.append(RowReceipt(identity_value, WriteOutcome.SKIPPED, RowStatus.COMPLETE))
-            else:
-                if self._row_unchanged(item, existing):
-                    receipts.append((yield from self._insert_one(item, write_gen)))
-                else:
-                    changes = {key: value for key, value in item.items() if key in changed_names}
-                    receipts.append((yield from self.update(identity_value, changes)))
+            receipts.append((yield from self._sync_one(item, existing_by_id.get(identity_value), write_gen)))
+            self._commit.publish()
 
         deleted = 0
         for identity_value in existing_by_id:
             if identity_value not in incoming_ids:
-                self.delete(identity_value)
+                self._delete_one(identity_value)
+                self._commit.publish()
                 deleted += 1
         return TableReceipt(tuple(receipts), deleted=deleted)
+
+    def _sync_one(self, item: dict[str, object], existing: dict[str, object] | None, write_gen: int) -> Generator[RunGraph, object, RowReceipt]:
+        """Converge one incoming row, given the row stored when ``sync`` began."""
+        if existing is None:
+            return (yield from self._insert_one(item, write_gen))
+        identity_value = str(item[self._identity])
+        changed_names = item.keys() - {self._identity}
+        with contextlib.suppress(ChildItemsError):
+            item = {**item, **self._provenance.fan_out_sources(item, existing, parent=item[self._identity])}
+        if self._row_unchanged(item, existing) and RowStatus.of_stored(existing) is RowStatus.COMPLETE:
+            if self._provenance.row_missing_stamp(existing, RECIPE_COLUMN):
+                self._commit.refresh_missing_stamps(existing, self._rows, self._provenance)
+            if self._children_need_repair(existing):
+                # The ordinary write plan does the repair, and reports it:
+                # its receipt is HEALED when the rebuilt children landed
+                # healthy, never SKIPPED on a path that wrote rows.
+                return (yield from self._insert_one(item, write_gen))
+            return RowReceipt(identity_value, WriteOutcome.SKIPPED, RowStatus.COMPLETE)
+        if self._row_unchanged(item, existing):
+            return (yield from self._insert_one(item, write_gen))
+        if self._history is not None and self._commit.read_one(self._spec.name, self._identity, identity_value) is None:
+            raise StaleRowError(table=self._spec.name, id=identity_value)
+        return (yield from self._update_one(identity_value, {key: value for key, value in item.items() if key in changed_names}))
 
     def set_rows(self, where: _Predicate, fields: dict[str, Any]) -> int:
         content_keys = {column.name for column in self._spec.columns if column.content_key}.union(self._spec.source_fan_outs)
@@ -1581,6 +1627,7 @@ class WritePlanner:
             )
         require_public_changes("HyperTable.set()", self._identity, fields)
         refuse_computed_columns("HyperTable.set()", self._spec, fields)
+        self._commit.start()
         rows = self._commit.read_newest_roots(where)
         if not rows:
             return 0
@@ -1595,128 +1642,98 @@ class WritePlanner:
         self._commit.write_rows(self._spec.name, updated)
         for row in rows:
             self._commit.cleanup_parent(row[self._identity], write_gen)
+        self._commit.publish()
         return len(updated)
 
     def derive_column(self, column: str, *, backfill: bool) -> WriteOperation:
+        self._commit.start()
         if backfill:
             self._rows.evolve_for_backfill_column(column)
         node = self._provenance.producing_node(column)
         write_gen = self._commit.next_write_gen()
         rows = dedup_rows(self._commit.read_rows(self._spec.name), self._identity)
         receipts: list[RowReceipt] = []
-        derived_columns = self._provenance.derived_columns()
-        derived_names = {derived.name for derived in derived_columns}
         for existing in rows:
-            child_gens = self._commit.child_generations(write_gen)
             if backfill and not self._provenance.column_is_null(existing.get(column)):
-                receipts.append(
-                    self._receipt_for_row(
-                        existing[self._identity],
-                        WriteOutcome.SKIPPED,
-                        existing,
-                    )
-                )
+                receipts.append(self._receipt_for_row(existing[self._identity], WriteOutcome.SKIPPED, existing))
                 continue
-            values = self._provenance.stored_values(existing)
-            item = {name: value for name, value in values.items() if name == self._identity or name not in derived_names}
-            try:
-                self._provenance.fan_out_sources(item, existing, parent=existing[self._identity])
-            except ChildItemsError as error:
-                if self._on_error == "raise":
-                    raise
-                error_text = f"{type(error).__name__}: {error}"
-                receipts.append(RowReceipt(str(existing[self._identity]), WriteOutcome.SKIPPED, RowStatus.ERROR, error=error_text))
-                continue
-            source_inputs = self._source_inputs(item)
-            stale_target_row = {key: normalize_value(value) for key, value in existing.items()}
-            for target_column in self._provenance.node_columns(node):
-                stale_target_row[f"_provenance_{target_column.name}"] = STALE_PROVENANCE
-            try:
-                reconciled = yield from self._reconcile(item, stale_target_row, is_final=True)
-            except Exception as error:
-                if self._on_error == "raise":
-                    raise
-                self._error_parent(item, source_inputs, write_gen, error, existing)
-                receipts.append(
-                    RowReceipt(
-                        str(existing[self._identity]),
-                        WriteOutcome.UPDATED,
-                        RowStatus.ERROR,
-                        error=f"{type(error).__name__}: {error}",
-                    )
-                )
-                continue
-            if isinstance(reconciled, _DegradedConvergence):
-                if reconciled.degradation.stopped and not reconciled.derived:
-                    receipts.append(self._receipt_for_row(existing[self._identity], WriteOutcome.SKIPPED, existing))
-                    continue
-                if reconciled.degradation.stopped and not self._degrade():
-                    receipts.append(stopped_receipt(existing[self._identity], WriteOutcome.SKIPPED))
-                    continue
-                receipts.append(
-                    (
-                        yield from self._degraded_parent(
-                            item,
-                            source_inputs,
-                            write_gen,
-                            child_gens,
-                            existing,
-                            WriteOutcome.UPDATED,
-                            reconciled.degradation,
-                            provenances=reconciled.provenances,
-                            kept=existing,
-                        )
-                    )
-                )
-                continue
-            if isinstance(reconciled, _PausedConvergence):
-                receipts.append(
-                    (
-                        yield from self._write_waiting_parent(
-                            item,
-                            source_inputs,
-                            reconciled.outputs,
-                            reconciled.provenances,
-                            reconciled.pause,
-                            reconciled.provenance,
-                            write_gen,
-                            child_gens,
-                            existing,
-                            WriteOutcome.UPDATED,
-                        )
-                    )
-                )
-                continue
-            if isinstance(reconciled, ReconcileUnavailable):
-                raise RuntimeError(
-                    "HyperTable could not converge a re-derived column.\n\n"
-                    f"Column: {column!r}\n\n"
-                    "How to fix: call rederive_row() for the row, which runs its whole graph, or run insert() or sync() with changed sources."
-                )
-            try:
-                finished = yield from self._apply_reconciled(
+            receipts.append((yield from self._derive_column_of(existing, column, node, write_gen)))
+            self._commit.publish()
+        return TableReceipt(tuple(receipts))
+
+    def _derive_column_of(self, existing: dict[str, object], column: str, node: HyperNode, write_gen: int) -> Generator[RunGraph, object, RowReceipt]:
+        """Run ``node`` again for one stored row, and what depends on it."""
+        identity_value = existing[self._identity]
+        child_gens = self._commit.child_generations(write_gen)
+        derived_names = {derived.name for derived in self._provenance.derived_columns()}
+        values = self._provenance.stored_values(existing)
+        item = {name: value for name, value in values.items() if name == self._identity or name not in derived_names}
+        try:
+            self._provenance.fan_out_sources(item, existing, parent=identity_value)
+        except ChildItemsError as error:
+            if self._on_error == "raise":
+                raise
+            return RowReceipt(str(identity_value), WriteOutcome.SKIPPED, RowStatus.ERROR, error=f"{type(error).__name__}: {error}")
+        source_inputs = self._source_inputs(item)
+        stale_target_row = {key: normalize_value(value) for key, value in existing.items()}
+        for target_column in self._provenance.node_columns(node):
+            stale_target_row[f"_provenance_{target_column.name}"] = STALE_PROVENANCE
+        try:
+            reconciled = yield from self._reconcile(item, stale_target_row, is_final=True)
+        except Exception as error:
+            if self._on_error == "raise":
+                raise
+            self._error_parent(item, source_inputs, write_gen, error, existing)
+            return RowReceipt(str(identity_value), WriteOutcome.UPDATED, RowStatus.ERROR, error=f"{type(error).__name__}: {error}")
+        if isinstance(reconciled, _DegradedConvergence):
+            if reconciled.degradation.stopped and not reconciled.derived:
+                return self._receipt_for_row(identity_value, WriteOutcome.SKIPPED, existing)
+            if reconciled.degradation.stopped and not self._degrade():
+                return stopped_receipt(identity_value, WriteOutcome.SKIPPED)
+            return (
+                yield from self._degraded_parent(
                     item,
                     source_inputs,
-                    existing,
-                    reconciled,
-                    False,
                     write_gen,
                     child_gens,
+                    existing,
+                    WriteOutcome.UPDATED,
+                    reconciled.degradation,
+                    provenances=reconciled.provenances,
+                    kept=existing,
                 )
-            except RunStopped:
-                self._commit.discard_children(existing[self._identity], child_gens)
-                receipts.append(stopped_receipt(existing[self._identity], WriteOutcome.SKIPPED))
-                continue
-            except ChildItemsError as error:
-                if self._on_error == "raise":
-                    raise
-                self._error_parent(item, source_inputs, write_gen, error, existing)
-                receipts.append(
-                    RowReceipt(str(existing[self._identity]), WriteOutcome.UPDATED, RowStatus.ERROR, error=f"{type(error).__name__}: {error}")
+            )
+        if isinstance(reconciled, _PausedConvergence):
+            return (
+                yield from self._write_waiting_parent(
+                    item,
+                    source_inputs,
+                    reconciled.outputs,
+                    reconciled.provenances,
+                    reconciled.pause,
+                    reconciled.provenance,
+                    write_gen,
+                    child_gens,
+                    existing,
+                    WriteOutcome.UPDATED,
                 )
-                continue
-            if not finished:
-                receipts.append(stopped_receipt(existing[self._identity], WriteOutcome.UPDATED))
-                continue
-            receipts.append(RowReceipt(str(existing[self._identity]), WriteOutcome.UPDATED, RowStatus.COMPLETE))
-        return TableReceipt(tuple(receipts))
+            )
+        if isinstance(reconciled, ReconcileUnavailable):
+            raise RuntimeError(
+                "HyperTable could not converge a re-derived column.\n\n"
+                f"Column: {column!r}\n\n"
+                "How to fix: call rederive_row() for the row, which runs its whole graph, or run insert() or sync() with changed sources."
+            )
+        try:
+            finished = yield from self._apply_reconciled(item, source_inputs, existing, reconciled, False, write_gen, child_gens)
+        except RunStopped:
+            self._commit.discard_children(identity_value, child_gens)
+            return stopped_receipt(identity_value, WriteOutcome.SKIPPED)
+        except ChildItemsError as error:
+            if self._on_error == "raise":
+                raise
+            self._error_parent(item, source_inputs, write_gen, error, existing)
+            return RowReceipt(str(identity_value), WriteOutcome.UPDATED, RowStatus.ERROR, error=f"{type(error).__name__}: {error}")
+        if not finished:
+            return stopped_receipt(identity_value, WriteOutcome.UPDATED)
+        return RowReceipt(str(identity_value), WriteOutcome.UPDATED, RowStatus.COMPLETE)

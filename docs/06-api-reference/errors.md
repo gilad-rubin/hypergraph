@@ -244,6 +244,26 @@ class DuplicateChildIdentityError(ChildItemsError):
     value: str      # the identity, as text, that two keys share
 ```
 
+### StaleRowError
+
+```python
+from hypergraph import StaleRowError
+```
+
+Raised by a write to a HyperTable with `keep_history=True` when another write
+committed to the row, or to one of its child rows, after this one read them.
+Nothing of that row was written. Rows that the same `insert([...])` or `sync()`
+committed before it stay.
+
+```python
+class StaleRowError(RuntimeError):
+    table: str       # the root table, e.g. "doc"
+    id: str | int    # the root row's identity
+```
+
+Make the same call again: it starts from the row as it is now. See
+[Two writers at once](../08-hypertable/api-reference.md#two-writers-at-once).
+
 ## Diagnostic code registry
 
 Every terminal execution failure carries a typed, privacy-safe `Diagnostic`

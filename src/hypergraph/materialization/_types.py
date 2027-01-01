@@ -286,6 +286,21 @@ class PartialRow:
 
 
 @dataclass(frozen=True)
+class RowVersion:
+    """One version of one row of a table that keeps history, returned by ``versions()``.
+
+    ``status`` and ``row`` are ``None`` on the version that deleted the row.
+    ``parent_id`` is the parent row's identity on a child table and ``None`` on the root table.
+    """
+
+    id: str | int
+    parent_id: str | int | None
+    version: int
+    status: RowStatus | None
+    row: dict[str, object] | None
+
+
+@dataclass(frozen=True)
 class _StoredQuestion:
     """Frozen structural ask view rebuilt from a persisted question envelope."""
 

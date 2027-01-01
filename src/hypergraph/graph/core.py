@@ -1723,11 +1723,16 @@ class Graph:
         page_max_concurrency: int = 16,
         on_error: Literal["raise", "store"] = "raise",
         name: str | None = None,
+        keep_history: bool = False,
     ) -> HyperTable:
         """Persist this graph as an incremental table.
 
         When ``runner`` is None, materialization supplies the default
         (a ``SyncRunner``) — the graph facade does not import runners.
+
+        ``keep_history=True`` keeps every version of every row, child rows
+        included: read them with ``as_of=`` and ``versions()``. It needs a
+        store that keeps history (``SqliteTableStore``) and a table that is new.
         """
         from hypergraph.materialization import HyperTable
 
@@ -1739,6 +1744,7 @@ class Graph:
             page_max_concurrency=page_max_concurrency,
             on_error=on_error,
             name=name,
+            keep_history=keep_history,
         )
 
     def _item_supplied_inputs(self) -> frozenset[str]:
