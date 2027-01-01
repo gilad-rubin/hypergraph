@@ -274,7 +274,9 @@ class ReconcileState:
     ``routed_outputs`` without asking the runner again.
 
     ``slices`` are the gates' slices this write runs, decided before its first
-    step runs; ``None`` until then.
+    step runs; ``None`` until then. ``blocked`` are the steps only a run of the
+    whole graph can run: when ``is_final``, no such run follows, so they stop
+    the reconcile once one has to run, not already when one may have to.
     """
 
     spec: TableSpec
@@ -293,6 +295,8 @@ class ReconcileState:
     routed_outputs: _Items = ()
     routed_executed: frozenset[str] = frozenset()
     slices: tuple[Graph, ...] | None = None
+    blocked: frozenset[str] = frozenset()
+    is_final: bool = False
     #: The row was derived under today's child recipe: a node it recorded no provenance for is judged by its inputs.
     recorded_under_today: bool = False
 
@@ -374,6 +378,7 @@ class Provenance:
         self._answer_graphs: dict[tuple[str, ...], Any] = {}
         self._routed_graphs: dict[tuple[str, frozenset[str]], Graph | None] = {}
         self._remaining_graphs: dict[frozenset[str], Graph] = {}
+        self._split_columns: dict[str, dict[str, list[HyperNode]]] = {}
 
     def derived_columns(self, spec: TableSpec | None = None) -> list[Any]:
         target = spec or self.spec
@@ -512,12 +517,40 @@ class Provenance:
                 if upstream is None:
                     return None
                 inputs[name] = upstream
-            elif name in values:
+            elif name in values and not (has_default and self._is_turned_off_output(name, values, spec)):
                 inputs[name] = values[name]
             elif name in self.fan_out_lists(spec) or not has_default:
                 return None
         recorded = recorded_values(inputs, self.record_columns(spec))
         return compute_column_provenance(node, recorded, _component_config_hashes(components))
+
+    def split_columns(self, spec: TableSpec | None = None) -> Mapping[str, list[HyperNode]]:
+        """The columns that a step with no gate makes and a later step can replace, each with all its producers: no gate's slice holds them all."""
+        target = spec or self.spec
+        if target.name not in self._split_columns:
+            graph = self.graph if target.child_graph is None else target.child_graph
+            names = {column.name for column in self.derived_columns(target)}
+            makers = {name: [node for node in graph.nodes.values() if name in node.data_outputs] for name in names}
+            self._split_columns[target.name] = {
+                name: nodes for name, nodes in makers.items() if len(nodes) > 1 and any(self.routing_gate(node, graph) is None for node in nodes)
+            }
+        return self._split_columns[target.name]
+
+    def split_provenance(self, column: str, values: Mapping[str, object], spec: TableSpec | None = None) -> str | None:
+        """The stamp of a split column, ``None`` for any other. It covers every producer: a change in any can change the one value the row keeps."""
+        producers = self.split_columns(spec).get(column)
+        if producers is None:
+            return None
+        known = {**dict.fromkeys(derived.name for derived in self.derived_columns(spec)), **values}
+        return combine_recipe_fingerprints(self.node_provenance(node, known, spec) or "" for node in producers)
+
+    def is_settled(self, column: str, values: Mapping[str, object], ran: Collection[str], spec: TableSpec | None = None) -> bool:
+        """Whether a run that ended early, after ``ran``, is done with ``column``: no producer of a split one still had to run."""
+        producers = self.split_columns(spec).get(column)
+        if producers is None:
+            return True
+        graph = self.graph if spec is None or spec.child_graph is None else spec.child_graph
+        return {node.name for node in producers} <= {*ran, *self._turned_off_steps(graph, values)}
 
     def fan_out_lists(self, spec: TableSpec | None = None) -> Mapping[str, Any]:
         """The dicts ``map_over`` maps over, which no row stores, each with the step whose provenance stands for it.
@@ -639,13 +672,34 @@ class Provenance:
         graph = self._column_graphs.get(id(node))
         if graph is None:
             label = getattr(node_func(node), "__name__", None) or getattr(node, "name", "column")
-            graph = self._rebind(Graph([node], name=f"{self.spec.name}__{label}"), self.visible_bound(node))
+            step = node
+            if getattr(node, "wait_for", ()):
+                step = node._copy()
+                step._wait_for = ()
+            graph = self._rebind(Graph([step], name=f"{self.spec.name}__{label}"), self.visible_bound(node))
             self._column_graphs[id(node)] = graph
         return graph
 
-    def node_inputs(self, node: Any, values: Mapping[str, Any]) -> dict[str, Any]:
+    def node_inputs(self, node: Any, values: Mapping[str, object], spec: TableSpec | None = None) -> dict[str, object]:
         bound = self.bound_names(node)
-        return {name: values[name] for name in self.node_params(node) if name not in bound and name in values}
+        return {
+            name: values[name]
+            for name, has_default in self.node_params(node).items()
+            if name not in bound and name in values and not (has_default and self._is_turned_off_output(name, values, spec))
+        }
+
+    def _is_turned_off_output(self, name: str, values: Mapping[str, object], spec: TableSpec | None = None) -> bool:
+        """Whether gates turned off every step that returns ``name``, so a run leaves it to the reader's default.
+        A ``None`` that a step returned is a value: a step in a loop can have run before its gate ended it."""
+        if not self.column_is_null(values[name]):
+            return False
+        graph = self.graph if spec is None or spec.child_graph is None else spec.child_graph
+        makers = {step for step, node in graph.nodes.items() if name in node.data_outputs}
+        return (
+            bool(makers)
+            and makers <= self._turned_off_steps(graph, values)
+            and not any(step in self.node_names_downstream(set(graph.nx_graph.successors(step)), graph) for step in makers)
+        )
 
     # -- graph slicing -------------------------------------------------------
     #
@@ -849,7 +903,7 @@ class Provenance:
     def _is_recorded_for(self, node: HyperNode, values: Mapping[str, object], existing: Mapping[str, object]) -> bool:
         """Whether every column ``node`` has on the row was derived from ``values``."""
         provenance = self.node_provenance(node, values)
-        return provenance is not None and self.node_is_fresh(node, provenance, existing)
+        return provenance is not None and self.node_is_fresh(node, provenance, values, existing)
 
     def _node_is_unchanged(self, node: HyperNode, values: Mapping[str, object], existing: Mapping[str, object]) -> bool:
         """Whether the row stores everything ``node`` returns for ``values``, and ``node`` ran for it."""
@@ -866,6 +920,42 @@ class Provenance:
         if isinstance(gate, IfElseNode):
             return isinstance(decision, bool) and name == (gate.when_true if decision else gate.when_false)
         return name in decision if isinstance(decision, list) else name == decision
+
+    def _turned_off_steps(self, graph: Graph, decisions: Mapping[str, object]) -> set[str]:
+        """The steps that the gates' ``decisions`` keep from running: no gate chose them, or nothing is left to make what they need or wait for."""
+
+        def is_unchosen(gate: str, name: str) -> bool:
+            decision = normalize_value(decisions.get(graph.nodes[gate].data_outputs[0]))
+            return gate in turned_off or (decision is not None and not self._gate_chose(graph.nodes[gate], name, decision))
+
+        def is_turned_off(name: str) -> bool:
+            node, gates = graph.nodes[name], graph.controlled_by.get(name, ())
+            needed = {*node.wait_for, *(address for address in node.inputs if not node.has_default_for(address))}
+            makers = [{step for step in graph.nx_graph.predecessors(name) if needs in graph.nodes[step].outputs} for needs in needed]
+            return bool(gates and all(is_unchosen(gate, name) for gate in gates)) or any(steps and steps <= turned_off for steps in makers)
+
+        turned_off: set[str] = set()
+        while found := {name for name in graph.nodes if name not in turned_off and is_turned_off(name)}:
+            turned_off |= found
+        return turned_off
+
+    def _is_left_out(self, state: ReconcileState, node: HyperNode, provenance: str) -> bool:
+        """Whether a turned-off step makes nothing in this write, so what it left empty is no work to do. A step after one that is
+        turned off may still run: it counts only when a finished run left it empty for the same inputs."""
+        existing, columns = _thaw(state.existing), self.node_columns(node, state.spec)
+        off = self._turned_off_steps(state.graph, existing)
+        if not columns or node.name not in self.node_names_downstream(off, state.graph):
+            return False
+        if getattr(node, "graph", None) is not None and node.name not in off:
+            return False
+        split = {column.name: self.split_provenance(column.name, _thaw(state.values), state.spec) for column in columns}
+        stamps = {column.name: existing.get(f"{PROVENANCE_PREFIX}{column.name}") for column in columns}
+        return all(
+            stamps[name] == stamp
+            if stamp is not None
+            else self.column_is_null(existing.get(name)) and (node.name in off or stamps[name] == provenance)
+            for name, stamp in split.items()
+        )
 
     def stored_values(self, row: Mapping[str, object], spec: TableSpec | None = None) -> dict[str, object]:
         """A stored row's public values, and the dicts a root row was stored with."""
@@ -910,9 +1000,12 @@ class Provenance:
         stamp = self.boundary_provenance_value(compute_fan_out_fingerprint(contents, stored), len(contents))
         return FanOutSource(stamp, dict(zip(contents, item[name].values(), strict=True)), items)
 
-    def node_is_fresh(self, node: Any, provenance: str, existing: Mapping[str, Any], spec: TableSpec | None = None) -> bool:
+    def node_is_fresh(
+        self, node: HyperNode, provenance: str, values: Mapping[str, object], existing: Mapping[str, object], spec: TableSpec | None = None
+    ) -> bool:
         return all(
-            existing.get(f"_provenance_{column.name}") == provenance and not self.column_is_null(existing.get(column.name))
+            existing.get(f"_provenance_{column.name}") == (self.split_provenance(column.name, values, spec) or provenance)
+            and not self.column_is_null(existing.get(column.name))
             for column in self.node_columns(node, spec)
         )
 
@@ -971,9 +1064,8 @@ class Provenance:
         values = self.stored_values(row)
         for node in self.nodes_in_dependency_order():
             provenance = self.node_provenance(node, values)
-            for column in self.node_columns(node):
-                if provenance is None or self.column_is_null(row.get(column.name)) or row.get(f"_provenance_{column.name}") != provenance:
-                    return False
+            if provenance is None or not self.node_is_fresh(node, provenance, values, row):
+                return False
         return True
 
     def start_reconcile(
@@ -984,10 +1076,13 @@ class Provenance:
         boundary_counts: Mapping[str, int] | None = None,
         *,
         graph: Any,
+        is_final: bool = False,
     ) -> ReconcileState:
         """The start of a row's reconcile, from its stored values and the incoming ones. A child item is whole, so a source
         field it leaves out is absent and takes the step's default, not the stored row's value."""
         values = self.stored_values(existing, spec)
+        if self.split_columns(spec):
+            values = {**dict.fromkeys(column.name for column in self.derived_columns(spec)), **values}
         if spec.parent_link is not None:
             for column in spec.columns:
                 if column.role == "source":
@@ -1006,6 +1101,7 @@ class Provenance:
             boundary_index=0,
             children=(),
             graph=graph,
+            is_final=is_final,
             recorded_under_today=self.recorded_under_today(spec, existing),
         )
 
@@ -1040,13 +1136,13 @@ class Provenance:
                     current,
                     RunNode(
                         node=node,
-                        inputs=_freeze(self.node_inputs(node, values)),
+                        inputs=_freeze(self.node_inputs(node, values, current.spec)),
                         provenance=provenance,
                         kind="column",
                     ),
                     values,
                 )
-            node_outputs = {column.name: normalize_value(existing[column.name]) for column in self.node_columns(node, current.spec)}
+            node_outputs = {column.name: normalize_value(existing.get(column.name)) for column in self.node_columns(node, current.spec)}
             current = self._advance_column(current, node, provenance, node_outputs)
 
         while current.boundary_index < len(current.spec.children):
@@ -1063,7 +1159,7 @@ class Provenance:
                 return current, ReconcileUnavailable()
             request = RunNode(
                 node=boundary,
-                inputs=_freeze(self.node_inputs(boundary, values)),
+                inputs=_freeze(self.node_inputs(boundary, values, current.spec)),
                 provenance=provenance,
                 kind="boundary",
                 child_spec=child_spec,
@@ -1122,10 +1218,12 @@ class Provenance:
         )
 
     def _is_up_to_date(self, state: ReconcileState, node: HyperNode, provenance: str) -> bool:
-        existing = _thaw(state.existing)
-        return self.node_is_fresh(node, provenance, existing, state.spec) or (
-            state.recorded_under_today and self.unrecorded_but_fresh(node, provenance, existing, state.spec)
-        )
+        existing, values = _thaw(state.existing), _thaw(state.values)
+        if self.node_is_fresh(node, provenance, values, existing, state.spec):
+            return True
+        if state.recorded_under_today and self.unrecorded_but_fresh(node, provenance, existing, state.spec):
+            return True
+        return bool(self.split_columns(state.spec)) and self._is_left_out(state, node, provenance)
 
     @staticmethod
     def _boundary_is_fresh(state: ReconcileState, child_spec: TableSpec, provenance: str, existing: Mapping[str, Any]) -> bool:
@@ -1136,15 +1234,21 @@ class Provenance:
         """``state`` with the gates' slices this write runs. ``None`` when only a run of the whole graph makes every step run
         once, on what the row is going to store. Asked before the first step runs, so none runs here and again with the whole graph.
         Steps outside the slices run first: a slice holds everything its gates lead to, so none of them reads one. A slice also
-        holds every gate that leads to a step another of its gates chooses, or to another producer of a column it makes."""
+        holds every gate that leads to a step another of its gates chooses, or to another producer of a column it makes. Where a
+        split column or a step that waits needs no run of the whole graph, a question runs last: its pause ends the write."""
         graph, values = state.graph, _thaw(state.values)
         gates = [node for node in graph.nodes.values() if node.is_gate]
         reach = {gate.name: self.node_names_downstream({gate.name}, graph) for gate in gates}
         stale = self._stale_steps(state)
         changing = self.node_names_downstream(stale, graph)
+        made = {output for node in graph.nodes.values() for output in node.data_outputs}
+        makers = [{name for name, node in graph.nodes.items() if output in node.data_outputs} for output in made]
+        rival_producers = [names for names in makers if len(names) > 1]
+        idle, decided = self._steps_apart_from_gates(state, reach, changing) if self.split_columns(state.spec) else (set(), set())
+        changing -= idle
         selected: set[str] = set()
         for name in sorted(graph.nodes, key=lambda name: sum(name in steps for steps in reach.values())):
-            if name in changing and not any(name in reach[gate] for gate in selected):
+            if name in changing - decided and not any(name in reach[gate] for gate in selected):
                 gate = self.routing_gate(graph.nodes[name], graph)
                 selected |= {gate.name} if gate is not None else set()
 
@@ -1153,9 +1257,6 @@ class Provenance:
             decision = normalize_value(values.get(gate.data_outputs[0]))
             targets = {target for target in gate.targets if target in graph.nodes and not self._gate_chose(gate, target, decision)}
             turned_off[gate.name] = self.node_names_downstream(targets, graph)
-        made = {output for node in graph.nodes.values() for output in node.data_outputs}
-        makers = [{name for name, node in graph.nodes.items() if output in node.data_outputs} for output in made]
-        rival_producers = [names for names in makers if len(names) > 1]
         undecided = selected
         while undecided:
             uncovered = {name: steps for name, steps in turned_off.items() if name not in selected}
@@ -1177,17 +1278,55 @@ class Provenance:
         running = {name for name in changing if name in stale or remade.intersection(graph.nodes[name].inputs)}
         alone = running.difference(*(routed.nodes for routed in slices))
         running.update(*(routed.nodes for routed in slices))
-        is_split = any(names & running and not any(names <= set(routed.nodes) for routed in slices) for names in rival_producers)
-        if is_split or any(graph.nodes[name].wait_for for name in alone):
+        waiting = {name for name in alone if graph.nodes[name].wait_for}
+        listed = {output for boundary, _ in self._boundaries(state) if boundary.name in changing for output in boundary.outputs}
+        ungated = waiting.difference(*reach.values())
+        blocked = {name for name in waiting if name in stale & ungated or listed.intersection(graph.nodes[name].wait_for)}
+        blocked.update(*(names for names in rival_producers if names & running and not any(names <= set(routed.nodes) for routed in slices)))
+        blocked.update(*(routed.nodes for routed in slices if blocked & set(routed.nodes)))
+        certain = stale.union(*(routed.nodes for routed in slices if stale & set(routed.nodes)))
+        avoids_whole_run = bool(waiting or self.split_columns(state.spec))
+        if blocked & (certain if state.is_final else running) or (avoids_whole_run and self._answers_a_remade_question(state, running)):
             return None
+        depth = {name: len(nx.ancestors(graph.nx_graph, name)) for name in alone} if waiting else {}
         run_order = dict.fromkeys(changing, 1)
         for place, routed in enumerate(slices, start=2):
             run_order.update(dict.fromkeys(routed.nodes, place))
-        nodes = (*state.nodes[: state.node_index], *sorted(state.nodes[state.node_index :], key=lambda node: run_order.get(node.name, 0)))
+        if avoids_whole_run:
+            asking = self.node_names_downstream({name for name in running if graph.nodes[name].is_interrupt}, graph)
+            asking.update(*(routed.nodes for routed in slices if asking & set(routed.nodes)))
+            run_order.update({name: run_order[name] + len(slices) + 2 for name in asking & run_order.keys()})
+        unsettled = sorted(state.nodes[state.node_index :], key=lambda node: (run_order.get(node.name, 0), depth.get(node.name, 0)))
+        nodes = (*state.nodes[: state.node_index], *unsettled)
         reads = [self.node_params(node) for node in (*nodes, *(boundary for boundary, _ in self._boundaries(state))) if node.name in run_order]
         if any(self.lacks_fan_out_list(names, values, state.spec) for names in (*reads, *(routed.inputs.all for routed in slices))):
             return None
-        return replace(state, nodes=nodes, slices=tuple(slices))
+        return replace(state, nodes=nodes, slices=tuple(slices), blocked=frozenset(blocked))
+
+    def _answers_a_remade_question(self, state: ReconcileState, running: Collection[str]) -> bool:
+        """Whether this write answers a question the row has already, and runs a step before it again: the answer is not for what
+        that step returns now, and a run of the whole graph asks again."""
+        existing = _thaw(state.existing)
+        for question in (node for node in state.nodes if node.is_interrupt):
+            names = [column.name for column in self.node_columns(question, state.spec)]
+            is_answered = all(name in state.incoming_names and existing.get(f"{PROVENANCE_PREFIX}{name}") is not None for name in names)
+            if names and is_answered and any(step.name in running and not step.is_gate for step in self._upstream_nodes(question, state.graph)):
+                return True
+        return False
+
+    def _steps_apart_from_gates(self, state: ReconcileState, reach: Mapping[str, set[str]], changing: set[str]) -> tuple[set[str], set[str]]:
+        """The steps that need no run of the gates above them, because this write changes none of those gates: the ones that stay
+        turned off, and the ones that run alone. A step after one that is turned off has to hold a value, which shows that it runs."""
+        graph, existing = state.graph, _thaw(state.existing)
+        columns = {node.name: self.node_columns(node, state.spec) for node in state.nodes}
+        boundaries = {boundary.name for boundary, _ in self._boundaries(state)}
+        empty = {name for name, held in columns.items() if all(self.column_is_null(existing.get(column.name)) for column in held)}
+        off = self._turned_off_steps(graph, existing)
+        answered = self.node_names_downstream({name for name, node in graph.nodes.items() if node.is_interrupt}, graph)
+        unproven = self.node_names_downstream(off, graph) & (empty | boundaries | answered)
+        redecided = {step for gate in changing & reach.keys() for step in reach[gate]}
+        shared = {node.name for node in graph.nodes.values() for output in node.data_outputs if len(graph.self_producers.get(output, ())) > 1}
+        return (off & empty) - redecided - shared, (columns.keys() | boundaries) - unproven - redecided - shared
 
     def _stale_steps(self, state: ReconcileState) -> set[str]:
         """The steps not settled yet whose stored result this write cannot keep."""
@@ -1215,6 +1354,8 @@ class Provenance:
         values: Mapping[str, Any],
     ) -> tuple[ReconcileState, ReconcileStep]:
         """Ask for one node, or — when a gate decides it — for the gate's slice, whose results replace all that its steps had."""
+        if request.node.name in state.blocked:
+            return state, ReconcileUnavailable()
         graph = next((routed for routed in state.slices or () if request.node.name in routed.nodes), None)
         if graph is None:
             return state, request
@@ -1294,7 +1435,11 @@ class Provenance:
         node_outputs: Mapping[str, Any],
     ) -> ReconcileState:
         if request.kind == "column":
-            return self._advance_column(state, request.node, request.provenance, node_outputs)
+            advanced = self._advance_column(state, request.node, request.provenance, node_outputs)
+            if any(request.node.name in routed.nodes for routed in state.slices or ()):
+                return advanced
+            unreturned = {column.name for column in self.node_columns(request.node, state.spec)} - node_outputs.keys()
+            return replace(advanced, values=tuple(item for item in advanced.values if item[0] not in unreturned))
         child_spec = request.child_spec
         if child_spec is None:
             raise RuntimeError("boundary reconcile request is missing its child table spec")
@@ -1326,7 +1471,7 @@ class Provenance:
                 outputs[column.name] = node_outputs[column.name]
                 values[column.name] = node_outputs[column.name]
             values.setdefault(column.name, None)
-            provenances[column.name] = provenance
+            provenances[column.name] = self.split_provenance(column.name, values, state.spec) or provenance
         return replace(
             state,
             values=_freeze(values),

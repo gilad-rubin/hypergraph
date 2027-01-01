@@ -491,7 +491,8 @@ class MaterializationBranch:
             fresh = provenance is not None and all(
                 (physical := self._physical_name(grain_key, column.name)) in existing
                 and existing.get(physical) is not None
-                and existing.get(f"{PROVENANCE_PREFIX}{physical}") == provenance
+                and existing.get(f"{PROVENANCE_PREFIX}{physical}")
+                == (self._layout.provenance.split_provenance(column.name, values, grain.spec) or provenance)
                 for column in columns
             )
             if fresh:
@@ -505,7 +506,8 @@ class MaterializationBranch:
                     "How to fix: keep every required recipe input as a source or derived column in the branch graph."
                 )
             graph = self._layout.provenance.column_graph(node)
-            inputs = self._root._write_planner.run_inputs(graph, self._layout.provenance.node_inputs(node, values), values.get(self._root._identity))
+            node_inputs = self._layout.provenance.node_inputs(node, values, grain.spec)
+            inputs = self._root._write_planner.run_inputs(graph, node_inputs, values.get(self._root._identity))
             result = yield RunGraph(graph, inputs)
             if read_stop(graph, result) is not None:
                 return changes, True
@@ -517,7 +519,10 @@ class MaterializationBranch:
                 value = normalize_value(outputs[column.name])
                 values[column.name] = value
                 changes[physical] = value
-                changes[f"{PROVENANCE_PREFIX}{physical}"] = provenance
+            for column in columns:
+                if column.name in outputs:
+                    stamp = self._layout.provenance.split_provenance(column.name, values, grain.spec) or provenance
+                    changes[f"{PROVENANCE_PREFIX}{self._physical_name(grain_key, column.name)}"] = stamp
             self._record_recipe(node)
         return changes, False
 
@@ -758,7 +763,8 @@ class MaterializationBranch:
             provenance = self._layout.provenance.node_provenance(node, values, grain.spec)
             for column in self._layout.provenance.node_columns(node, grain.spec):
                 physical = self._physical_name(grain_key, column.name)
-                if provenance is None or row.get(physical) is None or row.get(f"{PROVENANCE_PREFIX}{physical}") != provenance:
+                stamp = self._layout.provenance.split_provenance(column.name, values, grain.spec) or provenance
+                if provenance is None or row.get(physical) is None or row.get(f"{PROVENANCE_PREFIX}{physical}") != stamp:
                     stale.append(column.name)
                 elif physical in row:
                     values[column.name] = normalize_value(row[physical])
