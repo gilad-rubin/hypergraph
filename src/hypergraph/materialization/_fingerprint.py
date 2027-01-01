@@ -470,13 +470,14 @@ def as_stored(value: object, arrow_type: pa.DataType | None) -> object:
         return value
 
 
-DigestKind = Literal["value", "none", "opaque", "skipped", "omitted", "unknown"]
+DigestKind = Literal["value", "none", "null", "opaque", "skipped", "omitted", "unknown"]
 
 
 @dataclass(frozen=True, slots=True)
 class ValueDigest:
-    """What a row keeps of a value it does not store. ``none``: it was ``None``. ``skipped``: a gate turned its step off.
-    ``omitted``: the mapped item left the field out. ``opaque``: no two can be compared. ``unknown``: never stored."""
+    """What a row keeps of a value it does not store. ``none``: it was ``None``. ``null``: its steps read a NULL of the store,
+    which can stand for ``None``, NaN or a field left out. ``skipped``: a gate turned its step off. ``omitted``: the mapped
+    item left the field out. ``opaque``: no two can be compared. ``unknown``: never stored."""
 
     kind: DigestKind
     fingerprint: str
@@ -486,11 +487,12 @@ class ValueDigest:
 
 
 NONE_DIGEST = ValueDigest("none", compute_payload_hash("none"))
+NULL_DIGEST = ValueDigest("null", compute_payload_hash("null"))
 SKIPPED_DIGEST = ValueDigest("skipped", "0" * 64)
 OMITTED_DIGEST = ValueDigest("omitted", compute_payload_hash("omitted"))
 UNKNOWN_DIGEST = ValueDigest("unknown", "0" * 64)
-_FIXED_DIGESTS = {digest.kind: digest for digest in (NONE_DIGEST, SKIPPED_DIGEST, OMITTED_DIGEST)}
-_DIGEST_STAMP = re.compile(r"u1\.([0-9a-f]{64})\.(value|none|opaque|skipped|omitted)\.([0-9a-f]{64})")
+_FIXED_DIGESTS = {digest.kind: digest for digest in (NONE_DIGEST, NULL_DIGEST, SKIPPED_DIGEST, OMITTED_DIGEST)}
+_DIGEST_STAMP = re.compile(r"u1\.([0-9a-f]{64})\.(value|none|null|opaque|skipped|omitted)\.([0-9a-f]{64})")
 
 
 @dataclass(frozen=True, slots=True)
@@ -536,6 +538,8 @@ def digest_again(value: object, recorded: ValueDigest, arrow_type: pa.DataType |
     """The digest of a value made again: ``recorded`` when it is the same value, or what a store gives back of it.
     A row that stored the column before keeps the digest of that form: a model as a dict, a vector in fewer digits."""
     digest = digest_value(value)
+    if digest == NONE_DIGEST and recorded == NULL_DIGEST:
+        return recorded
     if digest == recorded or digest.kind != "value" or recorded.kind != "value":
         return digest
     forms: list[object] = []

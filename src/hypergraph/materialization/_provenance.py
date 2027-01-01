@@ -24,7 +24,7 @@ from hypergraph.exceptions import ChildItemsError, DuplicateChildIdentityError, 
 from hypergraph.materialization._commit import normalize_to_dict
 from hypergraph.materialization._exclude import DigestedValue, contains_gate, contains_interrupt
 from hypergraph.materialization._fingerprint import (
-    NONE_DIGEST,
+    NULL_DIGEST,
     OMITTED_DIGEST,
     SKIPPED_DIGEST,
     UNKNOWN_DIGEST,
@@ -1224,14 +1224,15 @@ class Provenance:
 
     def _restate_item_field(self, column: ColumnSpec, row: dict[str, object], spec: TableSpec) -> dict[str, object]:
         """A child row that recorded no digest of an excluded field, with the digest of the value it still holds, and the stamps
-        and fingerprint for it. A NULL may be a field the item left out: the row stays as it is when no stamp tells which."""
+        and fingerprint for it. A NULL is a field the item left out when a stamp tells so, ``NULL_DIGEST`` when its steps read it
+        as ``None``, and the row stays as it is when no stamp tells."""
         name, held = column.name, normalize_value(row.get(column.name))
         given = self._undigested_values(row, spec)
         empty = {field.name for field in self.item_columns(spec) if given.get(field.name) is None}
         filled = {key: value for key, value in given.items() if key not in empty}
         if held is None:
             others = [{key: value for key, value in values.items() if key != name} for values in (given, filled)]
-            choices = [choice for values in others for choice in ((OMITTED_DIGEST, values), (NONE_DIGEST, {**values, name: None}))]
+            choices = [choice for values in others for choice in ((OMITTED_DIGEST, values), (NULL_DIGEST, {**values, name: None}))]
         else:
             choices = [(digest_value(held), given), (digest_value(held), filled)]
         found = next((choice for choice in choices if self._was_made_from(choice[1], name, row, spec)), None if held is None else choices[0])
@@ -1976,16 +1977,16 @@ class Provenance:
 
     @staticmethod
     def _is_same_field(column: ColumnSpec, stored: Mapping[str, object], made: Mapping[str, object]) -> bool:
-        """Whether an item made again has the value of a field that ``stored`` fields of a child row tell of. A plain NULL does not
-        tell ``None`` from a field left out."""
+        """Whether an item made again has the value of a field that ``stored`` fields of a child row tell of. A NULL, also one
+        that a row recorded as ``NULL_DIGEST``, does not tell ``None`` from NaN or a field left out."""
         if column.name not in stored:
             return column.name not in made
         value = stored[column.name]
+        if value is None or (isinstance(value, DigestedValue) and value.digest == NULL_DIGEST):
+            return Provenance.column_is_null(made.get(column.name))
         if isinstance(value, DigestedValue):
             is_known = value.digest != UNKNOWN_DIGEST
             return not is_known or (column.name in made and is_same_value(made[column.name], value.digest, column.arrow_type))
-        if value is None:
-            return Provenance.column_is_null(made.get(column.name))
         return column.name in made and is_same_value(made[column.name], digest_value(value), column.arrow_type)
 
     def fill_item(self, item: Mapping[str, object], children: RebuildChildren, parent: object) -> dict[str, object]:

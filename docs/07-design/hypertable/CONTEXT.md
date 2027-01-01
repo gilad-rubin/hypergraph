@@ -71,9 +71,9 @@ The tagline: **a Hypergraph graph where each node's output is a stored column, a
 
 **Query graph** — a normal Hypergraph graph that reads from a populated store at query time (e.g., hybrid search with BM25 + vector + reranking). It is agnostic to HyperTable: HyperTable may have produced the stored rows, but query-time retrieval does not bind or call the HyperTable object.
 
-**Excluded column** — a step's output that no row holds, named by `as_table(exclude=...)` or made by an `@node(ephemeral=True)` step (an *ephemeral output*). Later steps read it. The row keeps only its `_provenance_<column>` stamp, which holds a digest of the value.
+**Excluded column** — a column that no row stores: a step's output, or a field of the mapped items that a step returns. `as_table(exclude=...)` names it, or an `@node(ephemeral=True)` step makes it (an *ephemeral output*). Its value is a **Left-out value**. Later steps read it, and the row keeps only its `_provenance_<column>` stamp, which holds a digest of the value. A mapped-item field that the item did not give is *omitted*, which is not the same as `None`: an omitted field takes the child step's default.
 
-**Replay** — one more run of the step that makes an excluded column, for a step that reads it and has to run. The value is handed on and not stored. It has to match the digest, unless everything made from it runs in the same write.
+**Replay** — one more run of a step, only to get back a value that no row stores: a Left-out value, or the dict behind a `map_over`, for a child step that reads an excluded field of it or a root step that reads the dict. The value is handed on and not stored. It has to match what the rows that stay were made from: a step's output matches its digest, unless everything made from it runs in the same write, and a dict matches the child rows.
 
 **Schema mismatch** — what HyperTable detects when the graph's derived columns don't match the stored table's columns. Each mismatch type has a specific resolution: auto for safe changes, error-with-guidance for destructive changes.
 
@@ -308,7 +308,7 @@ results = SyncRunner().run(
 - Query graphs work over any LanceDB table with the expected columns, including tables not produced by HyperTable.
 - The query graph is a normal Hypergraph graph — testable, visualizable, composable. Not a special HyperTable concept.
 
-### 12. Excluded columns — intermediate values that aren't stored
+### 12. Excluded columns — values that aren't stored
 
 By default, every node output becomes a stored column. A value that only the next node needs is left out with `@node(ephemeral=True)`, or from outside the graph with `as_table(exclude=["raw_response"])`:
 
@@ -324,13 +324,17 @@ def extract_answer(raw_response: dict) -> str:
 
 If nothing else in the graph needs the value, the simpler answer is to keep it inside the node.
 
-**What a row keeps.** The stamp of an excluded column is `u1.<provenance>.<kind>.<fingerprint>`. The kinds are `value` (a fingerprint of type and content), `none` (the step returned `None`), `opaque` (a type nothing can compare, with a random fingerprint) and `skipped` (a gate turned the step off). A column that reads it hashes the digest instead of the value, so freshness is decided without the value.
+A field of the mapped items that a step returns is left out the same way, with `as_table(exclude=["page_picture"])` or `exclude=["page.page_picture"]`. Fields of a dict that each row brings are refused, since no step can make them again.
+
+**What a row keeps.** The stamp of an excluded column is `u1.<provenance>.<kind>.<fingerprint>`. The kinds are `value` (a fingerprint of type and content), `none` (it was `None`), `omitted` (the mapped item did not give the field), `null` (the row was made from a stored NULL, see "Older rows"), `opaque` (a type nothing can compare, with a random fingerprint) and `skipped` (a gate turned the step off). A column that reads it hashes the digest instead of the value, so freshness is decided without the value.
 
 **When it is needed again.** The step is replayed alone when its stamp is current, no other step makes the name, it is not in a loop and it has no `wait_for`. Otherwise the whole graph runs. Either way the plan is made before any step runs, so no step runs twice in one write.
 
-**Why a mismatch is an error.** A row whose columns were made from two different model answers looks right and is not. So a replay that comes out differently is taken only when everything made from it runs again, and refused otherwise.
+The step behind a `map_over` dict is replayed once per document, for the child rows whose steps read an excluded field and for a root step that reads the dict (`pages`), also when nothing is excluded.
 
-**Older rows.** Each stamp says which form its readers hashed: a plain stamp, the value; a `u1` stamp, the digest. A row stored before the column was excluded is read as if it had been derived without it, one column at a time, so its fresh columns stay fresh. A column that is stored again keeps its `u1` stamp until the row is derived whole.
+**Why a mismatch is an error.** A row whose columns were made from two different model answers looks right and is not. So a replay that comes out differently is taken only when everything made from it runs again, and refused otherwise. A replayed dict is compared with the child rows before any step that reads it runs: a root step gets it only when every child row still matches, and under `on_error="store"` only the child rows that differ become error rows.
+
+**Older rows.** Each stamp says which form its readers hashed: a plain stamp, the value; a `u1` stamp, the digest. A row stored before the column was excluded is read as if it had been derived without it, one column at a time, so its fresh columns stay fresh. A NULL in such a row can stand for `None`, a NaN (SQLite stores it as NULL) or an omitted field. When the row's fingerprints show that the field was omitted, it is stamped `omitted`. When they show that its steps read `None`, it is stamped `null`, and a replay may bring any of the three. A column that is stored again keeps its `u1` stamp until the row is derived whole.
 
 ### 13. Schema mismatch — every edge case has a specific resolution
 

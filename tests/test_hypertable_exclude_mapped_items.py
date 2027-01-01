@@ -529,6 +529,98 @@ async def test_a_field_left_out_and_none_stay_two_things_across_a_change_of_excl
     assert by_id(table) == {key: f"{text}!" for key, text in DEFAULT_CAPTIONS.items()}
 
 
+POLICIES = [("sqlite", "raise"), ("sqlite", "store"), ("history", "raise"), ("lancedb", "raise"), ("lancedb", "store")]
+
+
+@pytest.fixture(params=[f"{kind}-{on_error}-{runner}" for kind, on_error in POLICIES for runner in RUNNERS])
+def open_table(request, tmp_path):
+    """Opens a table on every store with each ``on_error`` that it takes."""
+    kind, on_error, runner = request.param.split("-")
+    return partial(TableFactory(kind, RUNNERS[runner], tmp_path).open, on_error=on_error)
+
+
+@node(output_name="size_label")
+def label_size(page_size: int) -> str:
+    record_run("label_size")
+    return f"{page_size} bytes"
+
+
+@node(output_name="grade")
+def grade_page(page_score: float | None = 1.0) -> str:
+    record_run("grade_page")
+    return f"grade {page_score}"
+
+
+NULL_FIELDS = {"left out": {}, "None": {"page_picture": None, "page_score": None}, "NaN": {"page_picture": None, "page_score": float("nan")}}
+SCORED = {"page_picture": b"a", "page_score": 0.5}
+
+
+async def _store_nulls(open_table, fields: dict[str, object]) -> None:
+    """Page ``1`` has ``fields``, and a changed step that reads none of them rewrote its row from the NULLs in it."""
+    pages = {"0": {"page_text": "a", "page_size": 1, **SCORED}, "1": {"page_text": "b", "page_size": 2, **fields}}
+    draws["dict"] = pages
+    for version in (1, 2):
+        table = open_table([digest_pages, draw, map_pages(changed(read_page, version), describe_or_default, grade_page)])
+        await resolve(table.insert(doc_id="d", body="a", style="plain"))
+
+
+@pytest.mark.parametrize("fields", NULL_FIELDS)
+async def test_a_root_step_gets_the_dict_whose_field_a_rewritten_row_holds_as_null(open_table, fields):
+    await _store_nulls(open_table, NULL_FIELDS[fields])
+
+    for version, style in ((2, "bold"), (3, "thin"), (3, "wide")):
+        steps = [digest_pages, draw, map_pages(changed(read_page, version), describe_or_default, grade_page)]
+        table = open_table(steps, exclude=["page_picture", "page_score"])
+        receipt = await resolve(table.update("d", style=style))
+
+        assert (receipt.outcome, receipt.status) == (WriteOutcome.UPDATED, RowStatus.COMPLETE)
+        assert table.get("d")["digest"] == f"{style}: 0=a/1 1=b/0"
+        assert table.status().is_fresh
+
+
+@pytest.mark.parametrize("fields", NULL_FIELDS)
+async def test_a_child_step_gets_a_new_field_beside_one_a_rewritten_row_holds_as_null(open_table, fields):
+    await _store_nulls(open_table, NULL_FIELDS[fields])
+    captions = by_id(open_table([digest_pages, draw, map_pages(changed(read_page), describe_or_default, grade_page)]))
+
+    steps = [digest_pages, draw, map_pages(changed(read_page), describe_or_default, grade_page, label_size)]
+    table = open_table(steps, exclude=["page_picture", "page_score", "page_size"])
+    assert await count_runs(lambda: table.insert(doc_id="d", body="a", style="plain")) == {"draw": 1, "label_size": 2}
+
+    assert {row["page_id"]: RowStatus.of_stored(row) for row in stored_rows(table)} == dict.fromkeys("01", RowStatus.COMPLETE)
+    assert by_id(table) == captions
+    assert by_id(table, column="size_label") == {"0": "1 bytes", "1": "2 bytes"}
+    assert await count_runs(lambda: table.insert(doc_id="d", body="a", style="plain")) == {}
+
+
+async def test_a_value_where_a_rewritten_row_holds_null_is_another_one(factory):
+    await _store_nulls(factory.open, NULL_FIELDS["None"])
+    table = factory.open([digest_pages, draw, map_pages(changed(read_page), describe_or_default, grade_page)], exclude=["page_picture", "page_score"])
+    pages = draws["dict"]
+    for field, value in (("page_picture", b"x"), ("page_score", 0.0)):
+        draws["dict"] = {**pages, "1": {**pages["1"], field: value}}
+        with pytest.raises(ReplayMismatchError, match=f"the item '1' of 'pages' has another '{field}'"):
+            await resolve(table.update("d", style="bold"))
+
+
+@pytest.mark.parametrize("is_rewritten", [False, True], ids=["first row", "rewritten row"])
+@pytest.mark.parametrize(
+    "before, after",
+    [({}, {"page_picture": None}), ({"page_picture": None}, {}), ({"page_picture": b"a"}, {"page_picture": b"b"})],
+    ids=["omitted to None", "None to omitted", "another value"],
+)
+async def test_a_field_left_out_from_the_start_tells_none_from_omitted(factory, before, after, is_rewritten):
+    draws["dict"] = {"1": {"page_text": "b", **before}}
+    for version in (1, 2) if is_rewritten else (2,):
+        table = factory.open([digest_pages, draw, map_pages(changed(read_page, version), describe_or_default)], exclude=["page_picture"])
+        await resolve(table.insert(doc_id="d", body="a", style="plain"))
+
+    draws["dict"] = {"1": {"page_text": "b", **after}}
+    table = factory.open([digest_pages, draw, map_pages(changed(read_page), describe_or_default)], exclude=["page_picture"])
+    with pytest.raises(ReplayMismatchError, match="the item '1' of 'pages' has another 'page_picture'"):
+        await resolve(table.update("d", style="bold"))
+
+
 async def test_notes_on_child_rows_survive_a_replay(factory):
     table = factory.open(STEPS, exclude=["page_picture"])
     await resolve(table.insert(**DOC))

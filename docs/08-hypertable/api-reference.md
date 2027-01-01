@@ -206,7 +206,9 @@ raises when either graph does.
 Leaving out a column that older rows hold runs nothing. A row keeps its old value,
 hidden, until the next write derives the row, which clears it. With
 `keep_history=True` that is a new version, and `as_of=` still reads the old value
-once the column is stored again. A saved index or branch that uses the column
+once the column is stored again. A NULL in an older child row can stand for `None`,
+a NaN or a field the page left out: unless the row still tells which, the step
+behind the dict may return any of them. A saved index or branch that uses the column
 makes every write raise until you `drop_index()` it or store the column again.
 
 `exclude=` changes no fingerprint. `ephemeral=True` is part of the decorator, so
