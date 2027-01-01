@@ -541,8 +541,9 @@ was recreated, so they are not links.
   given. The row now has one stamp for all the steps that return such a column. An unrelated `update()` or
   `rederive(column)` runs only what it has to, and the approval stays. A change in what any of these steps reads, in its
   code, or in the gate still makes the column again. A later step with `wait_for` runs only when what it reads comes out
-  different, and then alone, after the steps it waits for. A row stored by an earlier version gets the new stamp with its
-  next `update()`.
+  different, and then alone, after the steps it waits for. A step that runs alone takes its default for an input that only
+  turned-off steps return, and gets the `None` that a step returned. A branch records the same stamp, so its second
+  `sync()` runs nothing. A row stored by an earlier version gets the new stamp with its next `update()`.
 
 - **HyperTable: a write that runs several gates, or a gate with several child tables, keeps what each run returned.** The
   second run of one write replaced what the first had returned for steps not stored yet. With two `map_over` child tables

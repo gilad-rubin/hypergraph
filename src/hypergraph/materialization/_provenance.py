@@ -517,7 +517,7 @@ class Provenance:
                 if upstream is None:
                     return None
                 inputs[name] = upstream
-            elif name in values:
+            elif name in values and not (has_default and self._is_turned_off_output(name, values, spec)):
                 inputs[name] = values[name]
             elif name in self.fan_out_lists(spec) or not has_default:
                 return None
@@ -680,9 +680,26 @@ class Provenance:
             self._column_graphs[id(node)] = graph
         return graph
 
-    def node_inputs(self, node: Any, values: Mapping[str, Any]) -> dict[str, Any]:
+    def node_inputs(self, node: Any, values: Mapping[str, object], spec: TableSpec | None = None) -> dict[str, object]:
         bound = self.bound_names(node)
-        return {name: values[name] for name in self.node_params(node) if name not in bound and name in values}
+        return {
+            name: values[name]
+            for name, has_default in self.node_params(node).items()
+            if name not in bound and name in values and not (has_default and self._is_turned_off_output(name, values, spec))
+        }
+
+    def _is_turned_off_output(self, name: str, values: Mapping[str, object], spec: TableSpec | None = None) -> bool:
+        """Whether gates turned off every step that returns ``name``, so a run leaves it to the reader's default.
+        A ``None`` that a step returned is a value: a step in a loop can have run before its gate ended it."""
+        if not self.column_is_null(values[name]):
+            return False
+        graph = self.graph if spec is None or spec.child_graph is None else spec.child_graph
+        makers = {step for step, node in graph.nodes.items() if name in node.data_outputs}
+        return (
+            bool(makers)
+            and makers <= self._turned_off_steps(graph, values)
+            and not any(step in self.node_names_downstream(set(graph.nx_graph.successors(step)), graph) for step in makers)
+        )
 
     # -- graph slicing -------------------------------------------------------
     #
@@ -1117,7 +1134,7 @@ class Provenance:
                     current,
                     RunNode(
                         node=node,
-                        inputs=_freeze(self.node_inputs(node, values)),
+                        inputs=_freeze(self.node_inputs(node, values, current.spec)),
                         provenance=provenance,
                         kind="column",
                     ),
@@ -1140,7 +1157,7 @@ class Provenance:
                 return current, ReconcileUnavailable()
             request = RunNode(
                 node=boundary,
-                inputs=_freeze(self.node_inputs(boundary, values)),
+                inputs=_freeze(self.node_inputs(boundary, values, current.spec)),
                 provenance=provenance,
                 kind="boundary",
                 child_spec=child_spec,
@@ -1416,7 +1433,11 @@ class Provenance:
         node_outputs: Mapping[str, Any],
     ) -> ReconcileState:
         if request.kind == "column":
-            return self._advance_column(state, request.node, request.provenance, node_outputs)
+            advanced = self._advance_column(state, request.node, request.provenance, node_outputs)
+            if any(request.node.name in routed.nodes for routed in state.slices or ()):
+                return advanced
+            unreturned = {column.name for column in self.node_columns(request.node, state.spec)} - node_outputs.keys()
+            return replace(advanced, values=tuple(item for item in advanced.values if item[0] not in unreturned))
         child_spec = request.child_spec
         if child_spec is None:
             raise RuntimeError("boundary reconcile request is missing its child table spec")

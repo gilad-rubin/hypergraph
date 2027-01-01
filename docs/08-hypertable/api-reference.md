@@ -485,7 +485,9 @@ off, or one that leads to another step that returns the same column. Steps outsi
 
 A step with no gate can return `draft`, and a step behind a gate can replace it. The row then records one stamp for
 `draft` that covers both steps. While what they read, their code and the gate stay the same, `draft` is up to date: a
-write to anything else runs neither of them, and a step that only reads `draft` runs alone.
+write to anything else runs neither of them, and a step that only reads `draft` runs alone. A step that runs alone takes
+its default for an input that only turned-off steps return, as in a run of the whole graph. A `None` that a step returned
+is a value, and is passed on.
 
 `rederive()` raises the same `RuntimeError`, and only `rederive_row()` can run the step, when:
 

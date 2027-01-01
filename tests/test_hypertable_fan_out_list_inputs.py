@@ -1284,6 +1284,125 @@ async def test_an_unrelated_write_keeps_the_approval_of_a_replaced_draft(store, 
     assert (receipt.status, receipt.pause.value.prompt, table.get("d1")["approval"]) == (RowStatus.WAITING, "polished notes on beta", None)
 
 
+@node(output_name="extra")
+def make_extra(text: str) -> str | None:
+    CALLS["extra"] += 1
+    return None if text == "nothing" else f"extra {text}"
+
+
+@node(output_name="hint")
+def make_hint(text: str) -> str:
+    return text
+
+
+@node(output_name="extra")
+def make_extra_of_hint(hint: str) -> str:
+    return f"extra {hint}"
+
+
+@route(targets=["make_hint", "make_extra_of_hint"], multi_target=True)
+def choose_hint(enabled: bool) -> list[str]:
+    return ["make_hint", "make_extra_of_hint"] if enabled else []
+
+
+@ifelse(when_true="make_extra", when_false=END)
+def has_text(text: str) -> bool:
+    return bool(text)
+
+
+@node(output_name="note")
+def note_extra(station: str, extra: str | None = "no extra") -> str:
+    CALLS["note"] += 1
+    return f"{station}: {extra}"
+
+
+@node(output_name=("draft", "remark"))
+def polish_with_remark(notes: str) -> tuple[str, str]:
+    return f"polished {notes}", f"remark on {notes}"
+
+
+@node(output_name="note")
+def note_remark(station: str, remark: str | None = "no remark") -> str:
+    CALLS["note"] += 1
+    return f"{station}: {remark}"
+
+
+OPTIONAL_EXTRAS = {
+    "behind a gate": [make_extra, _gate("make_extra", END), note_extra],
+    "behind two gates": [make_extra, has_text, _gate("has_text", END), note_extra],
+    "in two steps": [make_hint, make_extra_of_hint, choose_hint, note_extra],
+}
+
+
+async def _assert_only_note_runs(table, value, *, makers=None):
+    for write in (lambda: table.update("d1", station="south"), lambda: table.rederive("note")):
+        before = CALLS.copy()
+        await _call(write())
+        assert (table.get("d1")["note"], CALLS - before, table.status().is_fresh) == (f"south: {value}", {"note": 1, **(makers or {})}, True)
+    row = table.get("d1")
+    sources = {name: row[name] for name in ("doc_id", "text", "station", "enabled", "polished")}
+    before = CALLS.copy()
+    receipt = await _call(table.sync([sources]))
+    assert ([written.outcome for written in receipt.receipts], CALLS) == ([WriteOutcome.SKIPPED], before)
+
+
+@pytest.mark.parametrize("runner", [SyncRunner, AsyncRunner])
+@pytest.mark.parametrize("extra", OPTIONAL_EXTRAS)
+@some_orders
+async def test_a_step_that_runs_alone_takes_its_default_for_a_turned_off_output(store, order, extra, runner):
+    steps = _replaced_steps("with notes", order, *OPTIONAL_EXTRAS[extra])
+    table = _table(store, *steps, runner=runner())
+    await _call(table.insert(**_approval_row(steps, polished=True, enabled=False)))
+
+    await _assert_only_note_runs(table, "no extra")
+    for enabled in (True, False):
+        await _call(table.update("d1", enabled=enabled))
+        assert table.get("d1")["note"] == ("south: extra alpha" if enabled else "south: no extra")
+
+
+@pytest.mark.parametrize("runner", [SyncRunner, AsyncRunner])
+@some_orders
+async def test_a_step_that_runs_alone_takes_its_default_for_what_only_the_turned_off_replacement_returns(store, order, runner):
+    steps = [draft_with_notes, polish_with_remark, _polish_gate("polish_with_remark"), note_remark]
+    steps = [steps[int(place)] for place in order if int(place) < len(steps)]
+    table = _table(store, *steps, runner=runner())
+    await _call(table.insert(**_approval_row(steps, polished=False)))
+
+    await _assert_only_note_runs(table, "no remark")
+
+
+@pytest.mark.parametrize("runner", [SyncRunner, AsyncRunner])
+@pytest.mark.parametrize("makers", [[make_extra, _gate("make_extra", END)], [make_extra]], ids=["gated", "not gated"])
+@some_orders
+async def test_a_step_that_runs_alone_gets_the_none_that_a_step_returned(store, order, makers, runner):
+    steps = _replaced_steps("with notes", order, *makers, note_extra)
+    table = _table(store, *steps, runner=runner())
+    await _call(table.insert(**_approval_row(steps, polished=True, text="nothing")))
+
+    await _assert_only_note_runs(table, None, makers={"extra": 1})
+
+
+@ifelse(when_true="make_extra", when_false=END)
+def is_wanted(wanted: str) -> bool:
+    return wanted == "yes"
+
+
+@pytest.mark.parametrize("runner", [SyncRunner, AsyncRunner])
+@pytest.mark.parametrize("drafting", [[], REPLACED["with notes"]], ids=["alone", "beside a replaced draft"])
+@pytest.mark.parametrize("order", [1, -1], ids=["in order", "reversed"])
+async def test_a_step_takes_its_default_for_what_a_gate_in_a_nested_graph_turned_off(store, order, drafting, runner):
+    nested = Graph([make_extra, is_wanted], name="nested").select("extra").as_node()
+    steps = [*drafting, nested, note_extra][::order]
+    table = _table(store, *steps, runner=runner())
+    await _call(table.insert(**_approval_row(steps, polished=True, wanted="no")))
+
+    for change in ({"station": "south"}, {"wanted": "yes"}, {"wanted": "no"}, {"wanted": "yes", "text": "nothing"}, {"station": "east"}):
+        await _call(table.update("d1", **change))
+        row = table.get("d1")
+        made = None if row["text"] == "nothing" else f"extra {row['text']}"
+        assert row["note"] == f"{row['station']}: {made if row['wanted'] == 'yes' else 'no extra'}"
+
+
 @node(output_name=("draft", "notes"))
 def draft_cleaned_with_notes(cleaned: str) -> tuple[str, str]:
     CALLS["draft"] += 1
@@ -1782,3 +1901,32 @@ def test_a_branch_reuses_a_step_that_reads_the_list_and_refuses_to_run_one(tmp_p
     changed = table.attach("changed", graph=Graph([produce_items, SHOUTS, take_loud_opening]), outputs={"text": "opening"})
     with pytest.raises(RuntimeError, match="cannot derive a column from the stored lineage"):
         changed.sync()
+
+
+@pytest.mark.parametrize("runner", [SyncRunner, AsyncRunner])
+@some_orders
+@replaced_drafts
+async def test_a_branch_with_a_changed_draft_is_up_to_date_after_one_sync(tmp_path, drafting, order, runner):
+    @node(output_name=("draft", "notes"))
+    def rewrite_with_notes(text: str) -> tuple[str, str]:
+        CALLS["draft"] += 1
+        return f"rewritten {text}", f"rewritten notes on {text}"
+
+    @node(output_name="draft", emit="drafted")
+    def rewrite_plainly(text: str) -> str:
+        CALLS["draft"] += 1
+        return f"rewritten {text}"
+
+    steps = _replaced_steps(drafting, order, label)
+    table = _table(LanceDBStore(str(tmp_path / "store")), *steps, runner=runner())
+    await _call(table.insert(**_approval_row(steps, polished=True)))
+    changed = {"draft_with_notes": rewrite_with_notes, "draft_plainly": rewrite_plainly}
+    steps = [changed[step.name].with_name(step.name) if step.name in changed else step for step in steps]
+    branch = table.attach("rewritten", graph=Graph(steps), outputs={"text": "draft"})
+    assert not branch.status().is_fresh
+
+    await _call(branch.sync())
+    assert branch.status().is_fresh
+    before = CALLS.copy()
+    receipt = await _call(branch.sync())
+    assert ([written.outcome for written in receipt.receipts], CALLS) == ([WriteOutcome.SKIPPED], before)
