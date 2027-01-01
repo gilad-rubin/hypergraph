@@ -922,6 +922,8 @@ dies leave the row and its child rows exactly as they were.
 - `on_error="raise"`, the default. With `on_error="store"` the rows of failed
   steps would become versions, so the two are refused together.
 - No `attach()`.
+- The same identity column name, in the root table and in each child table. A
+  renamed identity is refused before any step runs.
 - The same column types. A column declared with another type than the stored one is
   refused before any step runs. New columns and new child tables are added by the
   first write; until then reading changes nothing in the file.

@@ -92,7 +92,8 @@ class TableHistory(ABC):
         """Create the tables and their history when the root table is new; otherwise only check them.
 
         Refused with ``ValueError``, before anything is written: a table that holds rows without history, one that
-        belongs to another root table, and a stored column whose type differs from the declared one.
+        belongs to another root table, one whose stored ``key_columns`` differ from the declared ones, and a stored
+        column whose type differs from the declared one.
         A child table or a column that an existing store lacks is left for the first commit to add.
         """
 

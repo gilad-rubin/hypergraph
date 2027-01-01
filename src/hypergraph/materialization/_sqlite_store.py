@@ -89,6 +89,14 @@ def _wide_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and not _INT64_MIN <= value <= _INT64_MAX
 
 
+def _require_int64(name: str, value: int | None) -> None:
+    if _wide_int(value):
+        raise ValueError(
+            f"SqliteTableStore cannot take {name}={value!r}.\n\n{_INT64_WHY}\n\n"
+            f"How to fix: pass {name} as a number in that range, or leave it out to read everything."
+        )
+
+
 def _cell(table: str, column: str, kind: str, value: Any) -> Any:
     """The SQLite value stored for one cell; a value of the wrong type is refused."""
     value = _plain(value)
@@ -472,6 +480,7 @@ class SqliteTableStore(TableStore):
         self, table_name: str, where: RowPredicate | None = None, *, limit: int | None = None, columns: list[str] | None = None
     ) -> list[dict[str, Any]]:
         _check_operators(where)
+        _require_int64("limit", limit)
         with self._reading() as db:
             kinds = self._columns(db, table_name)
             if db is None or kinds is None:
@@ -721,7 +730,7 @@ class _SqliteTableHistory(TableHistory):
         """Refuse what the graph declares and this file cannot hold, before any step runs."""
         for spec in self._specs.values():
             kinds = self._store._columns(db, spec.name)
-            if not self._keeps(db, spec.name):
+            if not self._keeps(db, spec):
                 self._refuse_rows_without_history(db, spec.name, kinds)
             if kinds is None:
                 self._store._new_table_kinds(db, spec)
@@ -738,17 +747,35 @@ class _SqliteTableHistory(TableHistory):
                         f"How to fix: declare {name!r} with the stored type, or give the new value another name."
                     )
 
-    def _keeps(self, db: sqlite3.Connection, table: str) -> bool:
-        """Whether ``table`` is already part of this history. Refused when it is part of another root table's."""
+    def _keeps(self, db: sqlite3.Connection, spec: TableSpec) -> bool:
+        """Whether ``spec``'s table is already part of this history.
+
+        Refused when it is part of another root table's, or keeps its rows under another identity."""
+        table = spec.name
         root = self._store._history_root(db, table)
-        if root is not None and root != self._root.name:
+        if root is None:
+            return False
+        if root != self._root.name:
             raise ValueError(
                 f"SqliteTableStore cannot open table {table!r} for root table {self._root.name!r}: "
                 f"it belongs to the history of root table {root!r}.\n\n"
                 "One history covers a root table and its child tables, so a table has one root.\n\n"
                 "How to fix: give this table another name (name= for a root table, the identity for a child table), or use another file."
             )
-        return root is not None
+        stored = self._stored_key(db, table)
+        if stored != key_columns(spec):
+            raise ValueError(
+                f"SqliteTableStore cannot open table {table!r}: the graph declares identity {spec.identity!r}, "
+                f"and the table stores it as {stored[-1]!r}.\n\n"
+                "The identity names each row in every version, so a table with history keeps it. Nothing was written.\n\n"
+                f"How to fix: declare identity={stored[-1]!r} again, or use another table (name= for a root table) or another file."
+            )
+        return True
+
+    @staticmethod
+    def _stored_key(db: sqlite3.Connection, table: str) -> tuple[str, ...]:
+        """The columns that name a row of a table with history, as it was created."""
+        return tuple(str(column[2]) for column in db.execute(f"PRAGMA index_info({_q(f'ix__{table}__key')})"))
 
     def _refuse_rows_without_history(self, db: sqlite3.Connection, table: str, kinds: dict[str, str] | None) -> None:
         if self._store._columns(db, table + ARCHIVE_SUFFIX) is not None:
@@ -768,7 +795,7 @@ class _SqliteTableHistory(TableHistory):
         import pyarrow as pa
 
         name, archive = spec.name, spec.name + ARCHIVE_SUFFIX
-        keeps = self._keeps(db, name)
+        keeps = self._keeps(db, spec)
         kinds = self._store._columns(db, name) or self._store._create(db, spec)
         if keeps:
             return self._add_columns(db, name, kinds, dict(_physical_columns(spec)))
@@ -830,8 +857,7 @@ class _SqliteTableHistory(TableHistory):
         kinds = self._store._columns(db, name)
         if kinds is None or self._store._history_root(db, name) != self._root.name:
             return None
-        key = tuple(str(column[2]) for column in db.execute(f"PRAGMA index_info({_q(f'ix__{name}__key')})"))
-        return _KeptTable(name, key, kinds, self._specs.get(name))
+        return _KeptTable(name, self._stored_key(db, name), kinds, self._specs.get(name))
 
     def _tables(self, db: sqlite3.Connection) -> dict[str, _KeptTable]:
         """Every table of this root, those the graph no longer declares too."""
@@ -931,6 +957,7 @@ class _SqliteTableHistory(TableHistory):
         self, table: TableSpec, as_of: int, where: RowPredicate, *, limit: int | None = None, columns: list[str] | None = None
     ) -> list[dict[str, object]]:
         _check_operators(where)
+        _require_int64("limit", limit)
         with self._store._snapshot() as db:
             kept = None if db is None else self._table(db, table.name)
             if db is None or kept is None:
@@ -956,6 +983,8 @@ class _SqliteTableHistory(TableHistory):
         self, table: TableSpec, where: RowPredicate, *, since: int = 0, limit: int | None = None, columns: list[str] | None = None
     ) -> list[dict[str, object]]:
         _check_operators(where)
+        _require_int64("since", since)
+        _require_int64("limit", limit)
         with self._store._snapshot() as db:
             kept = None if db is None else self._table(db, table.name)
             found = None if kept is None else _where(kept.name, kept.kinds, where)

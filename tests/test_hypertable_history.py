@@ -42,7 +42,16 @@ class Documents:
         self.calls.append(step)
         self.before.pop(step, lambda: None)()
 
-    def table(self, *, keep_history: bool = True, recipe: int = 1, store: SqliteTableStore | None = None) -> HyperTable:
+    def table(
+        self,
+        *,
+        keep_history: bool = True,
+        recipe: int = 1,
+        store: SqliteTableStore | None = None,
+        name: str | None = None,
+        identity: str = "doc_id",
+        page_identity: str = "page_id",
+    ) -> HyperTable:
         """A new handle on its own connection. Another ``recipe`` is other code that derives the same values."""
 
         def title_of(text: str) -> str:
@@ -65,9 +74,10 @@ class Documents:
             return f"#{page_text}"
 
         title = node(output_name="title")(title_of if recipe == 1 else title_of_again)
-        pages = Graph([tag], name="page_steps").as_node(name="page_steps").map_over("pages", identity="page_id")
+        pages = Graph([tag], name="page_steps").as_node(name="page_steps").map_over("pages", identity=page_identity)
         return Graph([title, split, pages], name="document").as_table(
-            identity="doc_id",
+            identity=identity,
+            name=name,
             store=store if store is not None else SqliteTableStore(self.path),
             runner=SyncRunner() if self.kind == "sync" else AsyncRunner(),
             page_max_concurrency=1,
@@ -754,6 +764,38 @@ def test_a_changed_column_type_is_refused_before_any_step(tmp_path: Path) -> Non
         _simple(store, value=int, keep_history=True).insert(doc_id="d2", text="a")
 
 
+@pytest.mark.parametrize(
+    ("name", "renamed", "refusal"),
+    [
+        ("docs", {"identity": "doc"}, "table 'docs': the graph declares identity 'doc', and the table stores it as 'doc_id'"),
+        (None, {"identity": "doc"}, "table 'doc': the graph declares identity 'doc', and the table stores it as 'doc_id'"),
+        (None, {"page_identity": "page"}, "table 'page': the graph declares identity 'page', and the table stores it as 'page_id'"),
+    ],
+    ids=["name kept", "root", "child"],
+)
+def test_a_renamed_identity_is_refused_before_any_step(documents: Documents, name: str | None, renamed: dict[str, str], refusal: str) -> None:
+    done(documents.table(name=name).insert(doc_id="d1", text="ant bee"))
+    before, revision = state(documents.table(name=name)), documents.revision()
+    documents.calls.clear()
+
+    row = {renamed.get("identity", "doc_id"): "d1", "text": "cat"}
+    for use in (
+        lambda table: table.insert(**row),
+        lambda table: table.sync([row]),
+        lambda table: table.delete("d1"),
+        lambda table: table.rows(as_of=1),
+    ):
+        with pytest.raises(ValueError, match=refusal):
+            done(use(documents.table(name=name, **renamed)))
+    assert (documents.calls, state(documents.table(name=name)), documents.revision()) == ([], before, revision)
+
+    same = documents.table(name=name)
+    done(same.update("d1", text="cat"))
+    assert [row["page_text"] for row in same.child("page").rows()] == ["cat"]
+    done(same.delete("d1"))
+    assert (same.rows(), same.child("page").rows(), same.get("d1", as_of=1)["text"]) == ([], [], "ant bee")
+
+
 def test_a_value_of_another_type_than_its_undeclared_column_writes_nothing(documents: Documents) -> None:
     table = documents.table()
     done(table.insert(doc_id="d1", text="ant", note="read"))
@@ -837,7 +879,7 @@ def test_deleting_a_row_takes_the_child_rows_of_a_table_the_graph_no_longer_decl
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("as_of", [-1, 2, True, False, 1.0, "1"])
+@pytest.mark.parametrize("as_of", [-1, 2, 2**70, True, False, 1.0, "1"])
 def test_as_of_takes_only_a_version_the_table_has(tmp_path: Path, as_of: object) -> None:
     table = Documents(tmp_path / "documents.db").table()
     table.insert(doc_id="d1", text="ant")
@@ -852,15 +894,28 @@ def test_versions_takes_a_cursor_and_a_positive_limit(tmp_path: Path) -> None:
     table.insert(doc_id="d1", text="ant")
 
     for feed in (table, table.child("page")):
-        for since in (-1, True, 1.5, None):
+        for since in (-1, True, 1.5, None, 2**63, 2**70):
             with pytest.raises(ValueError, match="cannot take since="):
                 feed.versions(since=since)
-        for limit in (0, -1, True, 1.5):
+        for limit in (0, -1, True, 1.5, 2**63, 2**70):
             with pytest.raises(ValueError, match="cannot take limit="):
                 feed.versions(limit=limit)
         with pytest.raises(ValueError, match="Internal columns: _write_gen"):
             feed.versions(columns=["_write_gen"])
-        assert feed.versions(since=99) == []
+        assert feed.versions(since=99) == feed.versions(since=2**63 - 1) == []
+        assert feed.versions(limit=2**63 - 1) == feed.versions() != []
+
+
+@pytest.mark.parametrize("keep_history", [True, False])
+def test_rows_refuses_a_limit_sqlite_cannot_hold(tmp_path: Path, keep_history: bool) -> None:
+    table = Documents(tmp_path / "documents.db").table(keep_history=keep_history)
+    table.insert(doc_id="d1", text="ant")
+
+    for rows in (table.rows, table.child("page").rows):
+        for as_of in (None, 1) if keep_history else (None,):
+            with pytest.raises(ValueError, match="cannot take limit="):
+                rows(limit=2**63, as_of=as_of)
+            assert rows(limit=2**63 - 1, as_of=as_of) == rows() != []
 
 
 def test_a_table_without_history_says_how_to_keep_one(tmp_path: Path) -> None:

@@ -78,6 +78,7 @@ DIFFERS = {
 """The tests that a table with history does not pass, and why. Each is run, and the summary names one that passes after all."""
 
 kept: set[str] = set()
+_suites: set[str] = set()
 _running: list[str] = []
 
 
@@ -105,8 +106,13 @@ def _listed(nodeid: str) -> str:
     return nodeid.split("[")[0].removeprefix("tests/test_hypertable_")
 
 
+def _suite(listed: str) -> str:
+    return listed.split(".py::")[0]
+
+
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     for item in items:
+        _suites.add(_suite(_listed(item.nodeid)))
         if _listed(item.nodeid) in DIFFERS:
             item.add_marker(pytest.mark.xfail(reason=DIFFERS[_listed(item.nodeid)]))
 
@@ -121,4 +127,4 @@ def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
     passed = {report.nodeid for report in terminalreporter.getreports("passed") if report.when == "call"}
     differed = {_listed(report.nodeid) for report in terminalreporter.getreports("xfailed")}
     terminalreporter.write_line(f"passed with history kept: {len(passed & kept)}")
-    terminalreporter.write_line(f"listed and passing: {sorted(DIFFERS.keys() - differed)}")
+    terminalreporter.write_line(f"listed and passing: {sorted(name for name in DIFFERS if _suite(name) in _suites and name not in differed)}")
