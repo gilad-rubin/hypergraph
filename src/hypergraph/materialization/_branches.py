@@ -6,10 +6,11 @@ import hashlib
 import json
 import re
 from collections.abc import Awaitable, Generator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from hypergraph import Graph
+from hypergraph.exceptions import ReplayMismatchError
 from hypergraph.graph import GraphConfigError
 from hypergraph.materialization._branch_registry import (
     ArtifactRecord,
@@ -20,9 +21,17 @@ from hypergraph.materialization._branch_registry import (
     save_branch_record,
 )
 from hypergraph.materialization._commit import dedup_child_rows, dedup_rows, require_stored_key_type, write_generation
-from hypergraph.materialization._fingerprint import recorded_values
+from hypergraph.materialization._exclude import DigestedValue
+from hypergraph.materialization._fingerprint import NONE_DIGEST, ColumnStamp, recorded_values
 from hypergraph.materialization._indexes import BranchIndexBinding, IndexPolicy
-from hypergraph.materialization._provenance import FanOutSource, Provenance, normalize_child_items, normalize_value, split_boundary_provenance
+from hypergraph.materialization._provenance import (
+    FanOutSource,
+    Provenance,
+    normalize_child_items,
+    normalize_value,
+    split_boundary_provenance,
+    stamped_provenance,
+)
 from hypergraph.materialization._recipe_journal import RecipeJournal
 from hypergraph.materialization._schema import (
     PARENT_LINK_COLUMN,
@@ -464,16 +473,38 @@ class MaterializationBranch:
         return self._record.grains[grain_key].columns[logical].physical
 
     def _logical_values(self, grain: _LogicalGrain, grain_key: str, row: Mapping[str, Any]) -> dict[str, Any]:
+        """A row's values by logical name. One whose readers hashed its digest is a ``DigestedValue``, also where the row has none."""
         values: dict[str, Any] = {}
         for logical in grain.column_lineages:
             physical = self._physical_name(grain_key, logical)
-            if physical in row and row[physical] is not None:
-                values[logical] = normalize_value(row[physical])
+            value = normalize_value(row.get(physical))
+            stamp = ColumnStamp.parse(row.get(f"{PROVENANCE_PREFIX}{physical}"))
+            if stamp is not None and stamp.digest is not None:
+                values[logical] = DigestedValue(stamp.digest) if value is None else DigestedValue(stamp.digest, value)
+            elif value is not None:
+                values[logical] = value
         return {**values, **self._root._provenance_policy.recorded_fan_outs(row)} if grain_key == "root" else values
 
     def _record_recipe(self, node: Any) -> None:
         for entry in self._layout.provenance.recipe_entries(node):
             self._journal.record(entry.hash, entry.kind, entry.payload)
+
+    def _is_current(
+        self, grain: _LogicalGrain, column: ColumnSpec, provenance: str | None, values: Mapping[str, object], row: Mapping[str, object]
+    ) -> bool:
+        """Whether the row's stamp of ``column`` is from a step that ran for ``values``. The row may not hold what it returned."""
+        expected = self._layout.provenance.split_provenance(column.name, values, grain.spec) or provenance
+        recorded = stamped_provenance(row.get(f"{PROVENANCE_PREFIX}{self._physical_name(grain.key, column.name)}"))
+        return provenance is not None and recorded == expected
+
+    def _is_fresh(
+        self, grain: _LogicalGrain, column: ColumnSpec, provenance: str | None, values: Mapping[str, object], row: Mapping[str, object]
+    ) -> bool:
+        """Whether the row holds what the step of ``column`` returned for ``values``, a ``None`` that its stamp tells of included."""
+        physical = self._physical_name(grain.key, column.name)
+        stamp = ColumnStamp.parse(row.get(f"{PROVENANCE_PREFIX}{physical}"))
+        has_value = row.get(physical) is not None or (stamp is not None and stamp.digest == NONE_DIGEST)
+        return has_value and self._is_current(grain, column, provenance, values, row)
 
     def _converge_columns(
         self,
@@ -482,22 +513,19 @@ class MaterializationBranch:
         existing: Mapping[str, Any],
         values: dict[str, Any],
     ) -> Generator[RunGraph, Any, tuple[dict[str, Any], bool]]:
-        """The changes that bring a row's columns up to date, and whether a stop ended them early."""
+        """The changes that bring a row's columns up to date, and whether a stop ended them early.
+
+        ``ReplayMismatchError`` when a value that the row knows only by its digest does not come out the same: the columns
+        that the row keeps can have been made from the earlier one."""
         changes: dict[str, Any] = {}
+        recorded = dict(values)
         records = self._layout.provenance.record_columns(grain.spec)
         for node in self._layout.provenance.nodes_in_dependency_order(grain.spec):
             provenance = self._layout.provenance.node_provenance(node, values, grain.spec)
             columns = self._layout.provenance.node_columns(node, grain.spec)
-            fresh = provenance is not None and all(
-                (physical := self._physical_name(grain_key, column.name)) in existing
-                and existing.get(physical) is not None
-                and existing.get(f"{PROVENANCE_PREFIX}{physical}")
-                == (self._layout.provenance.split_provenance(column.name, values, grain.spec) or provenance)
-                for column in columns
-            )
-            if fresh:
-                for column in columns:
-                    values[column.name] = normalize_value(existing[self._physical_name(grain_key, column.name)])
+            fresh = {column.name for column in columns if self._is_fresh(grain, column, provenance, values, existing)}
+            if provenance is not None and len(fresh) == len(columns):
+                values.update({name: recorded[name] for name in fresh})
                 continue
             if provenance is None or self._layout.provenance.lacks_fan_out_list(self._layout.provenance.node_params(node), values, grain.spec):
                 raise RuntimeError(
@@ -505,26 +533,49 @@ class MaterializationBranch:
                     f"Node: {node.name!r}\n\n"
                     "How to fix: keep every required recipe input as a source or derived column in the branch graph."
                 )
+            unfilled = {
+                column.name: value.digest
+                for column in columns
+                if isinstance(value := recorded.get(column.name), DigestedValue)
+                and value.is_missing
+                and self._is_current(grain, column, provenance, values, existing)
+            }
+            for name, digest in unfilled.items():
+                if digest.kind == "opaque":
+                    raise self._replay_mismatch(grain, name, values, is_comparable=False)
             graph = self._layout.provenance.column_graph(node)
             node_inputs = self._layout.provenance.node_inputs(node, values, grain.spec)
             inputs = self._root._write_planner.run_inputs(graph, node_inputs, values.get(self._root._identity))
             result = yield RunGraph(graph, inputs)
             if read_stop(graph, result) is not None:
                 return changes, True
-            outputs = recorded_values(_run_values(result), records)
-            for column in columns:
-                if column.name not in outputs:
-                    continue
-                physical = self._physical_name(grain_key, column.name)
+            returned = _run_values(result)
+            digested = self._layout.provenance.digest_outputs(returned, recorded, grain.spec)
+            for name, digest in unfilled.items():
+                value = digested.get(name)
+                if not isinstance(value, DigestedValue) or value.digest != digest:
+                    raise self._replay_mismatch(grain, name, values, is_comparable=True)
+            outputs = recorded_values(returned, records)
+            written = [column for column in columns if column.name in outputs and not (unfilled and column.name in fresh)]
+            for column in written:
                 value = normalize_value(outputs[column.name])
-                values[column.name] = value
-                changes[physical] = value
-            for column in columns:
-                if column.name in outputs:
-                    stamp = self._layout.provenance.split_provenance(column.name, values, grain.spec) or provenance
-                    changes[f"{PROVENANCE_PREFIX}{self._physical_name(grain_key, column.name)}"] = stamp
+                digested_value = digested[column.name]
+                values[column.name] = replace(digested_value, value=value) if isinstance(digested_value, DigestedValue) else value
+                changes[self._physical_name(grain_key, column.name)] = value
+            for column in written:
+                stamp = self._layout.provenance.column_stamp(column, provenance, values, grain.spec)
+                changes[f"{PROVENANCE_PREFIX}{self._physical_name(grain_key, column.name)}"] = stamp
             self._record_recipe(node)
         return changes, False
+
+    def _replay_mismatch(self, grain: _LogicalGrain, column: str, values: Mapping[str, object], *, is_comparable: bool) -> ReplayMismatchError:
+        return ReplayMismatchError(
+            table=self._record.grains[grain.key].physical_table,
+            id=values[grain.spec.identity],
+            column=column,
+            is_comparable=is_comparable,
+            is_child=grain.key != "root",
+        )
 
     def _physical_spec(self, grain: _LogicalGrain, grain_key: str) -> TableSpec:
         plan = self._record.grains[grain_key]
@@ -669,7 +720,11 @@ class MaterializationBranch:
         for root_row in root_rows:
             parent_id = root_row[self._root._identity]
             values = self._logical_values(root_grain, "root", root_row)
-            changes, stopped = yield from self._converge_columns(root_grain, "root", root_row, values)
+            try:
+                changes, stopped = yield from self._converge_columns(root_grain, "root", root_row, values)
+            except ReplayMismatchError as error:
+                receipts.append(self._root._write_planner.raise_or_report_mismatch(parent_id, error))
+                continue
             wrote = bool(changes)
             boundary_stamps: dict[str, dict[str, str]] = {}
             selected: list[tuple[_LogicalGrain, str, list[dict[str, Any]], list[dict[str, Any]]]] = []
@@ -712,6 +767,7 @@ class MaterializationBranch:
             # so a refused fan-out leaves this root row untouched (#499).
             superseded: list[tuple[str, RowPredicate]] = []
             retired: list[tuple[str, RowPredicate]] = []
+            mismatch: ReplayMismatchError | None = None
             for grain, table_name, child_rows, items in selected:
                 if stopped:
                     break
@@ -719,10 +775,16 @@ class MaterializationBranch:
                 incoming_ids: set[str] = set()
                 for item in items:
                     incoming_ids.add(str(item.get(grain.spec.identity, "")))
-                    child_wrote, stopped = yield from self._converge_child(grain, item, parent_id, child_gen, superseded)
+                    try:
+                        child_wrote, stopped = yield from self._converge_child(grain, item, parent_id, child_gen, superseded)
+                    except ReplayMismatchError as error:
+                        mismatch = error
+                        break
                     wrote = child_wrote or wrote
                     if stopped:
                         break
+                if mismatch is not None:
+                    break
                 stamps = boundary_stamps.get(grain.key, {})
                 if stopped:
                     changes.update(dict.fromkeys(stamps))
@@ -732,12 +794,15 @@ class MaterializationBranch:
                     if str(row.get(grain.spec.identity, "")) not in incoming_ids:
                         retired.append((table_name, [(PARENT_LINK_COLUMN, "eq", parent_id), (grain.spec.identity, "eq", row[grain.spec.identity])]))
                         wrote = True
-            if stopped and self._root._on_error == "raise":
+            if mismatch is not None or (stopped and self._root._on_error == "raise"):
                 for _grain, table_name, _child_rows, _items in selected:
                     if table_name in child_gens:
                         written: RowPredicate = [(PARENT_LINK_COLUMN, "eq", parent_id), ("_write_gen", "eq", child_gens[table_name])]
                         self._root._store.delete_rows(table_name, written)
-                receipts.append(stopped_receipt(parent_id, WriteOutcome.SKIPPED))
+                if mismatch is not None:
+                    receipts.append(self._root._write_planner.raise_or_report_mismatch(parent_id, mismatch))
+                else:
+                    receipts.append(stopped_receipt(parent_id, WriteOutcome.SKIPPED))
                 continue
             for table_name, older in superseded:
                 self._root._store.delete_rows(table_name, older)
@@ -761,13 +826,8 @@ class MaterializationBranch:
         stale: list[str] = []
         for node in self._layout.provenance.nodes_in_dependency_order(grain.spec):
             provenance = self._layout.provenance.node_provenance(node, values, grain.spec)
-            for column in self._layout.provenance.node_columns(node, grain.spec):
-                physical = self._physical_name(grain_key, column.name)
-                stamp = self._layout.provenance.split_provenance(column.name, values, grain.spec) or provenance
-                if provenance is None or row.get(physical) is None or row.get(f"{PROVENANCE_PREFIX}{physical}") != stamp:
-                    stale.append(column.name)
-                elif physical in row:
-                    values[column.name] = normalize_value(row[physical])
+            columns = self._layout.provenance.node_columns(node, grain.spec)
+            stale.extend(column.name for column in columns if not self._is_fresh(grain, column, provenance, values, row))
         return tuple(stale)
 
     def status(self) -> TableStatus:

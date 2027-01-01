@@ -20,7 +20,7 @@ class SyncMaterializationNodeExecutor:
         ctx: ExecutionContext,
     ) -> dict[str, Any]:
         del state
-        operation = node.table._write_planner.insert([node.map_inputs_to_params(inputs)])
+        operation = node.table._plan_insert([node.map_inputs_to_params(inputs)])
         receipt = node.table._drive_sync(
             operation,
             event_processors=ctx.event_processors,

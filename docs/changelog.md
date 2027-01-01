@@ -7,6 +7,13 @@ was recreated, so they are not links.
 
 ### Added
 
+- **HyperTable: leave out a step's output with `as_table(..., exclude=["raw"])` or `@node(ephemeral=True)`.** Later steps
+  read the value and no row holds it, in a root or a child table (`exclude=["page.scan"]`). The row keeps a fingerprint, so
+  an unrelated write runs nothing, and a step that needs the value again has it made again once. If it comes out
+  differently and a kept column was made from the earlier one, the write raises the new `ReplayMismatchError` and changes
+  nothing. Mapped-item fields cannot be left out yet.
+  See [Leaving out a step's output](08-hypertable/api-reference.md#leaving-out-a-steps-output).
+
 - **HyperTable: `as_table(..., keep_history=True)` keeps every version of every row**, child rows included, in a
   `SqliteTableStore`. `get(id, as_of=3)` and `rows(as_of=3)` read the table as version 3 left it, `versions(since=cursor)`
   lists what changed since, deletions included, and `last_version` is the newest. A root row and its child rows make one
@@ -464,6 +471,10 @@ was recreated, so they are not links.
   pointing at `runner.map(..., workflow_id=...)`. (#484)
 
 ### Fixed
+
+- **HyperTable: a write no longer runs steps twice when a fan-out step also makes a stored column.** With a step that returns
+  both `pages` and `count`, `update()` ran the changed steps on their own and then the whole graph again. It now runs the
+  whole graph once. `rederive()` on such a table still raises `RuntimeError`, now before any step runs.
 
 - **HyperTable: a fan-out step that returns a wrong value no longer empties the child table.** A tuple, a set, `None` or any
   other value that was not a list counted as "no items": the write reported success and deleted the child rows the parent

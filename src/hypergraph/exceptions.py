@@ -685,3 +685,42 @@ class StaleRowError(RuntimeError):
             "Nothing of this row was written.\n\n"
             "How to fix: make the same call again; it starts from the row as it is now."
         )
+
+
+class ReplayMismatchError(RuntimeError):
+    """A value a table does not store was made again for a step, and it is not the value a kept column was made from.
+
+    Nothing of the row was written. Attributes: ``table``, the row's ``id``, and the ``column`` that came out differently."""
+
+    def __init__(
+        self,
+        *,
+        table: str,
+        id: object,
+        column: str,
+        is_comparable: bool,
+        is_child: bool,
+        dependent: str | None = None,
+        is_sibling: bool = False,
+        reader: str | None = None,
+    ) -> None:
+        self.table = table
+        self.id = id
+        self.column = column
+        outcome = (
+            "and this time it came out differently"
+            if is_comparable
+            else "and nothing can tell whether it comes out the same, because its type cannot be compared"
+        )
+        rederive = "rederive_row() for its parent row" if is_child else f"rederive_row({id!r}), or rederive({column!r}) for every row"
+        if dependent is None:
+            kept = "A branch keeps the row's other columns, and they can have been made from the earlier one."
+        else:
+            kept = (
+                f"{dependent!r} was made {'with' if is_sibling else 'from'} the earlier one and stays, "
+                f"so {reader!r} {'would' if is_comparable else 'might'} not match it."
+            )
+            rederive += f", or store {column!r}"
+        super().__init__(
+            f"Row {id!r} of table {table!r} needs {column!r} again, {outcome}. {kept} Nothing of this row was written.\nHow to fix: call {rederive}."
+        )

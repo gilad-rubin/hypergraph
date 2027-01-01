@@ -21,7 +21,7 @@ class AsyncMaterializationNodeExecutor:
         ctx: ExecutionContext,
     ) -> dict[str, Any]:
         del state
-        operation = node.table._write_planner.insert([node.map_inputs_to_params(inputs)])
+        operation = node.table._plan_insert([node.map_inputs_to_params(inputs)])
         # Passed as explicit keywords rather than **options: unpacking a dict
         # collapses the values into one union type, which mypy cannot match
         # against _drive_async's per-keyword annotations.

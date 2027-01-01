@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from hypergraph.materialization._branch_registry import load_branch_records
 from hypergraph.materialization._commit import DeclaredColumns, drop_superseded_hits, fill_nulls
+from hypergraph.materialization._exclude import require_stored, stored_spec
 from hypergraph.materialization._provenance import Provenance
 from hypergraph.materialization._schema import PARENT_LINK_COLUMN, TableSpec, is_internal_column
 
@@ -62,9 +64,37 @@ class IndexPolicy:
 
     def _queryable_columns(self, spec: TableSpec) -> set[str]:
         columns = {column.name for column in spec.columns if column.role != "internal"}
-        physical = self._store.open(self._spec, self._spec.children).get(spec.name, [])
+        root = stored_spec(self._spec)
+        physical = self._store.open(root, root.children).get(spec.name, [])
         columns.update(name for name in physical if not is_internal_column(name))
-        return columns
+        return columns - spec.excluded
+
+    @staticmethod
+    def _index_columns(index_spec: Mapping[str, object]) -> set[str]:
+        filtered = [column for column, _operator, _value in _where_predicate(index_spec.get("rows"))]
+        return {str(column) for column in (index_spec["vector"], index_spec.get("text"), *filtered) if column is not None}
+
+    def require_stored_columns(self, verb: str) -> None:
+        """Refuse a write while a saved index or branch uses a column the table no longer stores: the write would empty it."""
+        tables = {spec.name: spec.excluded for spec in (self._spec, *self._spec.children) if spec.excluded}
+        if not tables or not self._store.supports_manifests():
+            return
+        for name, index_spec in self._load().items():
+            if used := sorted(self._index_columns(index_spec) & tables.get(index_spec["on"], frozenset())):
+                self._refuse_write(verb, f"index {name!r}", used, f"drop_index({name!r}), or ")
+        for name, record in load_branch_records(self._store, self._spec.name).items():
+            for grain in record.grains.values():
+                physical = {artifact.physical for artifact in grain.columns.values()}
+                if used := sorted(physical & tables.get(grain.physical_table, frozenset())):
+                    self._refuse_write(verb, f"branch {name!r}", used, "")
+
+    def _refuse_write(self, verb: str, user: str, columns: list[str], drop: str) -> None:  # type: ignore[valid-type]
+        raise ValueError(
+            f"{verb} cannot write table {self._spec.name!r} while {user} uses a column it does not store.\n\n"
+            f"Columns: {', '.join(columns)}\n\n"
+            "The older rows still hold its values, and this write would clear them.\n\n"
+            f"How to fix: {drop}take {columns[0]!r} out of exclude= and drop ephemeral=True."
+        )
 
     def _load(self) -> dict[str, dict[str, Any]]:
         manifest = self._store.load_manifest(self._spec.name) or {}
@@ -121,6 +151,8 @@ class IndexPolicy:
         if _branch is None:
             spec = self._resolve_table(on)
             table_name = spec.name
+            filtered = [column for column, _operator, _value in _where_predicate(rows)]
+            require_stored("HyperTable.create_index()", spec, [vector, *([] if text is None else [text]), *filtered])
             columns = self._queryable_columns(spec)
             recipe_fingerprint = self._recipe_fingerprint(spec, vector)
         else:
@@ -179,11 +211,16 @@ class IndexPolicy:
         index: str,
         limit: int,
         where: Any,
-    ) -> list[dict[str, Any]]:  # type: ignore[valid-type]
+    ) -> tuple[TableSpec | None, list[dict[str, Any]]]:  # type: ignore[valid-type]
+        """The hits, and the table they are rows of: ``None`` for one that only a branch has."""
         indexes = self._load()
         if index not in indexes:
             raise KeyError(f"no index named {index!r}; known indexes: {sorted(indexes)}")
         index_spec = indexes[index]
+        table = next((spec for spec in (self._spec, *self._spec.children) if spec.name == index_spec["on"]), None)
+        if table is not None:
+            filtered = [column for column, _operator, _value in _where_predicate(where)]
+            require_stored("HyperTable.search()", table, [*self._index_columns(index_spec), *filtered])
         combined_where = [*_where_predicate(index_spec.get("rows")), *_where_predicate(where)]
         row_key = self._row_key(index_spec["on"])
         missing = self._columns.missing_names(index_spec["on"])
@@ -198,5 +235,5 @@ class IndexPolicy:
             )
             current = hits if row_key is None else drop_superseded_hits(self._store, index_spec["on"], row_key, hits)
             if len(current) >= limit or len(hits) < window:
-                return fill_nulls(current[:limit], missing)
+                return table, fill_nulls(current[:limit], missing)
             window *= 2

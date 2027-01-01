@@ -264,6 +264,37 @@ class StaleRowError(RuntimeError):
 Make the same call again: it starts from the row as it is now. See
 [Two writers at once](../08-hypertable/api-reference.md#two-writers-at-once).
 
+### ReplayMismatchError
+
+```python
+from hypergraph import ReplayMismatchError
+```
+
+Raised by a write to a HyperTable that leaves out a step's output
+(`exclude=` or `@node(ephemeral=True)`). A step needed that value, the step that
+makes it ran again, and the value is not the one that a column the row keeps was
+made from. Nothing of that row was written.
+
+```python
+class ReplayMismatchError(RuntimeError):
+    table: str       # the table of the row, e.g. "doc"
+    id: str | int    # the row's identity
+    column: str      # the left-out column that came out differently
+```
+
+A value of a type that cannot be compared raises it before the step that makes
+the value runs again. In a `rederive()`, or a branch's `sync()`, other steps can
+have run by then; nothing of the row is written either way. Call
+`rederive_row(id)`, or `rederive(column)` for every row, or store the column.
+
+A Materialization Branch's `sync()` raises it too, for a column that was left out
+before and is stored again, in a row that does not hold the value yet.
+Under `on_error="store"` a root row stays as it was and its receipt says
+`SKIPPED` with status `ERROR`; a root table's child row becomes an `ERROR` row,
+while a branch's `sync()` leaves child rows unchanged and reports the error in
+the root row's receipt the same way. See
+[When the value comes out differently](../08-hypertable/api-reference.md#when-the-value-comes-out-differently).
+
 ## Diagnostic code registry
 
 Every terminal execution failure carries a typed, privacy-safe `Diagnostic`

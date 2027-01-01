@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from contextvars import ContextVar, Token
 from dataclasses import replace
 from functools import partial
@@ -20,6 +20,7 @@ from hypergraph.materialization._commit import (
 from hypergraph.materialization._commit import (
     dedup_rows as _dedup_rows,
 )
+from hypergraph.materialization._exclude import ephemeral_columns, exclude_names, require_stored, resolve_exclusions, stored_spec
 from hypergraph.materialization._fingerprint import compute_node_definition_hash, warn_on_unreported_settings
 from hypergraph.materialization._history import TableHistory
 from hypergraph.materialization._hypertable_viz import render_hypertable
@@ -102,7 +103,9 @@ def pop_host_recorder(token: Token[Checkpointer | None]) -> None:
     _HOST_RECORDER.reset(token)
 
 
-def _public_row(row: dict[str, Any], spec: TableSpec | None = None, dead_bound: frozenset[str] | None = None) -> dict[str, Any]:
+def _public_row(
+    row: dict[str, Any], spec: TableSpec | None = None, dead_bound: frozenset[str] | None = None, excluded: frozenset[str] | None = None
+) -> dict[str, Any]:
     gate_outputs = gate_output_names(spec) if spec is not None else frozenset()
     # A name the child graph binds is recipe, not data. Fresh stores no longer
     # build a column for it; a store written before that fix still holds the
@@ -113,8 +116,9 @@ def _public_row(row: dict[str, Any], spec: TableSpec | None = None, dead_bound: 
     # ``child_graph=None``, so root reads are untouched either way.
     dead = dead_bound if dead_bound is not None else (dead_bound_names(spec) if spec is not None else frozenset())
     result = {}
+    hidden = excluded if excluded is not None else (spec.excluded if spec is not None else frozenset())
     for k, v in row.items():
-        if is_internal_column(k) or k in gate_outputs:
+        if is_internal_column(k) or k in gate_outputs or k in hidden:
             continue
         if k in dead and v is None:
             continue
@@ -128,6 +132,10 @@ def _where_predicate(where: Any) -> list[tuple[str, str, Any]]:
     if isinstance(where, dict):
         return [(key, "eq", value) for key, value in where.items()]
     return list(where)
+
+
+def _filtered_columns(where: RowFilter | None) -> list[str]:
+    return [predicate[0] for predicate in _where_predicate(where)]
 
 
 def _run_write_step(step: Callable[[], Any]) -> tuple[bool, Any]:
@@ -172,6 +180,7 @@ class ChildTable:
         self, where: RowFilter | None, parent: str | None, limit: int | None, columns: list[str] | None, as_of: int | None
     ) -> list[dict[str, Any]]:
         predicates = _where_predicate(where)
+        self._require_stored(f"HyperTable.child({self._spec.name!r})", _filtered_columns(where))
         child_columns = {*self._parent._store.column_names(self._spec.name), *self._parent._declared_columns.missing_names(self._spec.name)}
         parent_columns = set(self._parent._store.column_names(self._parent._spec.name))
         child_predicates: list[tuple[str, str, Any]] = []
@@ -200,6 +209,13 @@ class ChildTable:
         key = (PARENT_LINK_COLUMN, self._spec.identity)
         return self._parent._declared_columns.newest_rows(self._spec.name, key, child_predicates, limit=limit, columns=columns)
 
+    def _require_stored(self, verb: str, names: Collection[str]) -> None:
+        """Refuse an excluded column: of this table, or of the root table for a name that only the root has."""
+        require_stored(verb, self._spec, names)
+        inherited = self._parent._spec.excluded.intersection(names) - {column.name for column in self._spec.columns}
+        if inherited:
+            require_stored(verb, self._parent._spec, inherited - set(self._parent._store.column_names(self._spec.name)))
+
     def get(self, parent_id: str, child_id: str | int, *, as_of: int | None = None) -> dict[str, Any] | None:
         """One public child row, or ``None``; ``as_of`` reads it as that version left it."""
         rows = self._matching_rows([(PARENT_LINK_COLUMN, "eq", parent_id), (self._spec.identity, "eq", child_id)], as_of=as_of)
@@ -220,6 +236,7 @@ class ChildTable:
         at the same version.
         """
         columns = check_public_columns(columns)
+        self._require_stored("ChildTable.rows()", columns or ())
         physical = None
         if columns is not None:
             held = [name for name in columns if name != self._parent._identity]
@@ -242,6 +259,7 @@ class ChildTable:
         ``HyperTable.versions`` does, over the child rows that match.
         """
         columns = check_public_columns(columns)
+        self._require_stored("ChildTable.versions()", columns or ())
         where = [(name, "eq", value) for name, value in ((PARENT_LINK_COLUMN, parent_id), (self._spec.identity, child_id)) if value is not None]
         held = None if columns is None else [name for name in columns if name != self._parent._identity]
         return self._parent._row_versions(self._spec, where, self._public_row, since=since, limit=limit, columns=columns, held=held)
@@ -260,6 +278,8 @@ class ChildTable:
         )
 
     def set(self, where: Any, **fields: Any) -> int:
+        self._parent._require_writable("ChildTable.set()")
+        self._require_stored("ChildTable.set()", fields.keys())
         # A bound name the spec declares no column for would otherwise evolve a
         # brand-new physical column nothing can read back as data. A name the
         # spec DOES declare meets the content-key and computed-column refusals
@@ -301,6 +321,7 @@ class ChildTable:
         return len(rows)
 
     def delete(self, where: Any) -> int:
+        self._parent._require_writable("ChildTable.delete()")
         commit = self._parent._write_planner.commit
         commit.start()
         rows = self._matching_rows(where)
@@ -326,6 +347,7 @@ class HyperTable:
         on_error: Literal["raise", "store"] = "raise",
         name: str | None = None,
         keep_history: bool = False,
+        exclude: Collection[str] = (),
     ) -> None:
         if runner is None:
             # Default constructed here (eagerly, at construction time) so the
@@ -385,6 +407,7 @@ class HyperTable:
                 self._graph = self._graph.bind(root_bindings)
         else:
             self._graph = graph
+        self._excluded = resolve_exclusions(self._graph, self._map_over_nodes, identity=identity, name=name, exclude=exclude_names(exclude))
         self._spec: TableSpec | None = None
         self._analyzed = False
         self._column_graphs: dict[int, Any] = {}
@@ -409,15 +432,17 @@ class HyperTable:
             self._components,
             self._map_over_nodes,
             name=self._name,
+            excluded=self._excluded,
         )
+        physical = stored_spec(self._spec)
         self._provenance_obj = Provenance(
             self._graph,
             self._spec,
             self._components,
             self._column_graphs,
         )
-        self._resolve_store(self._spec)
-        self._declared_columns_obj = DeclaredColumns(self._store, self._spec, self._history)
+        self._resolve_store(physical)
+        self._declared_columns_obj = DeclaredColumns(self._store, physical, self._history)
         self._indexes_obj = IndexPolicy(self._store, self._spec, self._provenance_obj, self._declared_columns_obj)
         self._write_planner_obj = WritePlanner(
             self._graph,
@@ -455,6 +480,12 @@ class HyperTable:
         if self._write_planner_obj is None:
             raise RuntimeError("HyperTable write planner requested before graph analysis")
         return self._write_planner_obj.for_call()
+
+    def _require_writable(self, verb: str, names: Collection[str] = ()) -> None:
+        """Before a write plans anything: refuse a value for an excluded column, and a write that would empty a column in use."""
+        self._ensure_analyzed()
+        require_stored(verb, self._spec, names)
+        self._indexes.require_stored_columns(verb)
 
     def _resolve_store(self, spec: TableSpec) -> None:
         from hypergraph.materialization._table_store import TableStore
@@ -784,13 +815,13 @@ class HyperTable:
 
     def _count_stale_columns(self, row: dict[str, Any], counts: dict[str, int], spec: TableSpec | None = None) -> None:
         """Attribute a stale row to the specific columns whose provenance no longer matches."""
+        row = self._provenance_policy.restated(row, spec)
         values = self._provenance_policy.stored_values(row, spec)
         stale: set[str] = set()
         for node in self._provenance_policy.nodes_in_dependency_order(spec):
             prov = self._provenance_policy.node_provenance(node, values, spec)
             for c in self._provenance_policy.node_columns(node, spec):
-                stamp = self._provenance_policy.split_provenance(c.name, values, spec) or prov
-                if prov is None or self._provenance_policy.column_is_null(row.get(c.name)) or row.get(f"_provenance_{c.name}") != stamp:
+                if prov is None or not self._provenance_policy.column_is_fresh(c, prov, values, row, spec):
                     stale.add(c.name)
         for name in stale:
             counts[name] = counts.get(name, 0) + 1
@@ -932,6 +963,7 @@ class HyperTable:
         """
         columns = check_public_columns(columns)
         self._ensure_analyzed()
+        require_stored("HyperTable.rows()", self._spec, [*(columns or ()), *_filtered_columns(where)])
         predicate = _where_predicate(where)
         if as_of is None:
             rows = self._newest_rows(predicate, limit=limit, columns=columns)
@@ -962,6 +994,7 @@ class HyperTable:
         """
         columns = check_public_columns(columns)
         self._ensure_analyzed()
+        require_stored("HyperTable.versions()", self._spec, columns or ())
         where = [] if identity_value is None else [(self._identity, "eq", identity_value)]
         public_row = partial(_public_row, spec=self._spec)
         return self._row_versions(self._spec, where, public_row, since=since, limit=limit, columns=columns, held=columns)
@@ -1099,6 +1132,16 @@ class HyperTable:
                 "A branch writes its columns into the table's own rows, outside the commits that make versions.\n\n"
                 "How to fix: attach the branch to a table without keep_history=True, or derive the values in this table's graph."
             )
+        for place, hidden in (
+            (f"table {self._spec.name!r}", {column for columns in self._excluded.values() for column in columns}),
+            ("the branch graph", ephemeral_columns(graph) if isinstance(graph, Graph) else set()),
+        ):
+            if hidden:
+                raise GraphConfigError(
+                    f"HyperTable.attach() cannot use {place}, which leaves out {', '.join(map(repr, sorted(hidden)))}.\n\n"
+                    "A branch derives from the stored columns of the table's rows, and no row holds an excluded value.\n\n"
+                    "How to fix: store those columns in both graphs, or derive the branch's values in this table's own graph."
+                )
         if self._branches_obj is None:
             from hypergraph.materialization._branches import BranchPolicy
 
@@ -1153,11 +1196,12 @@ class HyperTable:
         ``station``) without minting a separate index.
         """
         self._ensure_analyzed()
-        hits = self._indexes.search(query_vector, index=index, limit=limit, where=where)
+        table, hits = self._indexes.search(query_vector, index=index, limit=limit, where=where)
+        excluded = frozenset() if table is None else table.excluded
         results = []
         for row in hits:
             distance = row.pop("_distance", None)
-            public = _public_row(row, self._spec)
+            public = _public_row(row, self._spec, excluded=excluded)
             if PARENT_LINK_COLUMN in row:
                 public[self._identity] = _normalize_value(row[PARENT_LINK_COLUMN])
             public["_distance"] = _normalize_value(distance)
@@ -1166,7 +1210,7 @@ class HyperTable:
 
     def set(self, where: Any, **fields: Any) -> int | Awaitable[int]:
         """Bulk metadata update for all rows matching a predicate."""
-        self._ensure_analyzed()
+        self._require_writable("HyperTable.set()", [*fields, *_filtered_columns(where)])
         if self._is_async_runner():
             return self._set_async(where, fields)
         return self._write_planner.set_rows(tuple(_where_predicate(where)), fields)
@@ -1192,15 +1236,19 @@ class HyperTable:
         *args: Any,
         **kwargs: Any,
     ) -> RowReceipt | TableReceipt | Awaitable[RowReceipt | TableReceipt]:
-        self._ensure_analyzed()
         items = self._insert_items(*args, **kwargs)
-        items = require_row_identity("HyperTable.insert()", self._identity, items)
         single = not (args and isinstance(args[0], list))
-        operation = self._write_planner.insert(items)
+        operation = self._plan_insert(items)
         if self._is_async_runner():
             return self._insert_async(operation, single=single)
         receipt = self._drive_sync(operation)
         return receipt.receipts[0] if single else receipt
+
+    def _plan_insert(self, items: list[dict[str, object]]) -> WriteOperation:
+        self._ensure_analyzed()
+        items = require_row_identity("HyperTable.insert()", self._identity, items)
+        self._require_writable("HyperTable.insert()", {name for item in items for name in item})
+        return self._write_planner.insert(items)
 
     def as_node(
         self,
@@ -1223,7 +1271,7 @@ class HyperTable:
         A dict the row brings for ``map_over`` adds, changes and retires child rows by key; left out, they stay.
         A column a node computes is refused with ``ValueError``.
         """
-        self._ensure_analyzed()
+        self._require_writable("HyperTable.update()", changes)
         require_public_changes("HyperTable.update()", self._spec.identity, changes)
         refuse_computed_columns("HyperTable.update()", self._spec, changes)
         operation = self._write_planner.update(identity_value, changes)
@@ -1239,7 +1287,7 @@ class HyperTable:
         component still answers unless the caller turns it off. ``sources`` replaces the stored values it names,
         and a name that is not a source is a ``ValueError``.
         """
-        self._ensure_analyzed()
+        self._require_writable("HyperTable.rederive_row()")
         operation = self._write_planner.rederive_row(identity_value, sources)
         if self._is_async_runner():
             return self._drive_async(operation)
@@ -1247,7 +1295,7 @@ class HyperTable:
 
     def delete(self, identity_value: str) -> None | Awaitable[None]:
         """Delete a row and cascade-delete its children."""
-        self._ensure_analyzed()
+        self._require_writable("HyperTable.delete()")
         if self._is_async_runner():
             return self._delete_async(identity_value)
         return self._write_planner.delete(identity_value)
@@ -1277,6 +1325,7 @@ class HyperTable:
         """
         self._ensure_analyzed()
         items = require_row_identity("HyperTable.sync()", self._identity, items)
+        self._require_writable("HyperTable.sync()", {name for item in items for name in item})
         operation = self._write_planner.sync(items)
         if self._is_async_runner():
             return self._drive_async(operation)
@@ -1288,8 +1337,10 @@ class HyperTable:
         *,
         missing_only: bool = False,
     ) -> TableReceipt | Awaitable[TableReceipt]:
-        """Re-derive one column, optionally only where its value is missing."""
-        self._ensure_analyzed()
+        """Re-derive one column, optionally only where its value is missing.
+
+        A column the table does not store is missing in every row, so ``missing_only`` is a ``ValueError`` for it."""
+        self._require_writable("HyperTable.rederive()", [column] if missing_only else ())
         operation = self._write_planner.derive_column(column, backfill=missing_only)
         if self._is_async_runner():
             return self._drive_async(operation)

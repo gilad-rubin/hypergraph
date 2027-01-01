@@ -256,10 +256,8 @@ def test_falsifier_distinct_identities_insert_and_settle_as_before(store, runner
     [
         # The column-scoped reconcile re-runs the boundary once (DerivedChildren).
         pytest.param(split_by_content, 1, id="reconcile-boundary"),
-        # The reconcile runs the counting node for ``word_count``, cannot scope
-        # a boundary that produces a stored column, and repairs through the
-        # whole graph, which runs it again.
-        pytest.param(split_by_content_counting, 2, id="whole-graph-boundary"),
+        # A boundary that produces a stored column runs with the whole graph, decided before any step runs.
+        pytest.param(split_by_content_counting, 1, id="whole-graph-boundary"),
     ],
 )
 @pytest.mark.parametrize("on_error", ["raise", "store"])

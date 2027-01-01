@@ -108,6 +108,7 @@ class FunctionNode(CallableMixin, HyperNode):
     _timeout: float | None
     _provider_limit: ProcessLocalLimiter | None
     _trace_io: bool | None
+    _ephemeral: bool
 
     def __init__(
         self,
@@ -125,6 +126,7 @@ class FunctionNode(CallableMixin, HyperNode):
         provider_limit: ProcessLocalLimiter | None = None,
         trace_io: bool | None = None,
         version: str | int | None = None,
+        ephemeral: bool = False,
     ) -> None:
         """Wrap a function as a node.
 
@@ -171,6 +173,9 @@ class FunctionNode(CallableMixin, HyperNode):
                      recipes, durable identities) until the version changes.
                      Change it when the output changes. ``source_hash`` still
                      reads the code, for a test that asks on every edit.
+            ephemeral: Leave this node's outputs out of a HyperTable: later
+                     steps read them, and no column holds them. It changes
+                     nothing outside a table.
         Warning:
             If the function has a return type annotation but no output_name
             is provided, a warning is emitted. This helps catch cases where
@@ -213,6 +218,8 @@ class FunctionNode(CallableMixin, HyperNode):
 
         if trace_io is not None and not isinstance(trace_io, bool):
             raise TypeError(f"trace_io must be True, False, or None (defer to the graph), got {trace_io!r}.")
+        if not isinstance(ephemeral, bool):
+            raise TypeError(f"ephemeral must be True or False, got {ephemeral!r}.")
 
         self.func = func
         self._cache = cache
@@ -221,6 +228,7 @@ class FunctionNode(CallableMixin, HyperNode):
         self._timeout = timeout
         self._provider_limit = provider_limit
         self._trace_io = trace_io
+        self._ephemeral = ephemeral
         self._version = normalize_version(version)
         self._definition_hash = hash_definition(func, self._version)
         self._emit = ensure_tuple(emit) if emit else ()
@@ -230,6 +238,12 @@ class FunctionNode(CallableMixin, HyperNode):
         self.name = name or func.__name__
         data_outputs = _resolve_outputs(func, output_name)
         self.outputs = data_outputs + self._emit
+        if ephemeral and not data_outputs:
+            raise ValueError(
+                f"ephemeral=True has nothing to leave out on node {self.name!r}.\n\n"
+                "It keeps a node's outputs out of a HyperTable, and this node has none.\n\n"
+                "How to fix: give the node an output_name, or drop ephemeral=True."
+            )
 
         inputs, self._context_param = extract_inputs(func)
         self.inputs, self._rename_history = _apply_renames(inputs, rename_inputs, "inputs")
@@ -298,6 +312,11 @@ class FunctionNode(CallableMixin, HyperNode):
             return self.outputs
         # outputs = data_outputs + emit, so strip the emit portion
         return self.outputs[: len(self.outputs) - len(self._emit)]
+
+    @property
+    def ephemeral_outputs(self) -> tuple[str, ...]:
+        """Every data output when the node is declared ``ephemeral=True``, else none."""
+        return self.data_outputs if self._ephemeral else ()
 
     @property
     def output_annotation(self) -> dict[str, Any]:
@@ -399,6 +418,7 @@ def node(
     provider_limit: ProcessLocalLimiter | None = None,
     trace_io: bool | None = None,
     version: str | int | None = None,
+    ephemeral: bool = False,
 ) -> FunctionNode | Callable[[Callable], FunctionNode]:
     """Decorator to wrap a function as a FunctionNode.
 
@@ -444,6 +464,9 @@ def node(
                  becomes its name plus this version, never its source, so a
                  code edit moves no hash until the version changes. Change it
                  when the output changes.
+        ephemeral: Leave this node's outputs out of a HyperTable: later steps
+                 read them, and no column holds them. Outside a table it
+                 changes nothing.
     Returns:
         FunctionNode if source provided, else decorator function.
 
@@ -472,6 +495,7 @@ def node(
             provider_limit=provider_limit,
             trace_io=trace_io,
             version=version,
+            ephemeral=ephemeral,
         )
         fn_node.__wrapped__ = func  # type: ignore[attr-defined]
         return fn_node

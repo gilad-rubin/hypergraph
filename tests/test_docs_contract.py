@@ -293,12 +293,13 @@ def test_hypertable_docs_pin_graph_backed_receipt_contract() -> None:
     human = _read("docs/03-patterns/07-human-in-the-loop.md")
 
     parameters = inspect.signature(Graph.as_table).parameters
-    assert tuple(parameters) == ("self", "identity", "store", "runner", "page_max_concurrency", "on_error", "name", "keep_history")
+    assert tuple(parameters) == ("self", "identity", "store", "runner", "page_max_concurrency", "on_error", "name", "keep_history", "exclude")
     assert parameters["runner"].default is None
     assert parameters["page_max_concurrency"].default == 16
     assert parameters["on_error"].default == "raise"
     assert parameters["name"].default is None
     assert parameters["keep_history"].default is False
+    assert parameters["exclude"].default == ()
     assert isinstance(HyperTable.store, property)
 
     attach_parameters = inspect.signature(HyperTable.attach).parameters

@@ -20,9 +20,12 @@ import networkx as nx
 
 from hypergraph import Graph
 from hypergraph._utils import component_settings_payload
-from hypergraph.exceptions import ChildItemsError, DuplicateChildIdentityError
+from hypergraph.exceptions import ChildItemsError, DuplicateChildIdentityError, ReplayMismatchError
 from hypergraph.materialization._commit import normalize_to_dict
+from hypergraph.materialization._exclude import DigestedValue
 from hypergraph.materialization._fingerprint import (
+    SKIPPED_DIGEST,
+    ColumnStamp,
     _component_config_hashes,
     _plain_value_payload,
     _provenance_input,
@@ -35,6 +38,8 @@ from hypergraph.materialization._fingerprint import (
     compute_recipe_fingerprint,
     compute_row_fingerprint,
     compute_table_recipe_fingerprint,
+    digest_again,
+    digest_value,
     graph_bound_payloads,
     nested_bound_payloads,
     recorded_values,
@@ -64,6 +69,18 @@ _Items = tuple[tuple[str, Any], ...]
 #: What a column's provenance is set to so that its node re-runs: never equal to
 #: a provenance, and not the None of a row that never recorded one.
 STALE_PROVENANCE = "stale"
+
+
+def stale_stamp(stamp: object) -> str:
+    """``stamp`` so that its node re-runs. It keeps the digest of the value, which tells whether the next one differs."""
+    parsed = ColumnStamp.parse(stamp)
+    return STALE_PROVENANCE if parsed is None or parsed.digest is None else str(replace(parsed, provenance="0" * 64))
+
+
+def stamped_provenance(stamp: object) -> str | None:
+    """The provenance in a stored ``_provenance_<column>`` cell, without the digest beside it."""
+    parsed = ColumnStamp.parse(stamp)
+    return None if parsed is None else parsed.provenance
 
 
 def _freeze(values: Mapping[str, Any]) -> _Items:
@@ -96,6 +113,17 @@ def split_boundary_provenance(value: Any) -> tuple[str | None, int | None]:
         return provenance, int(count)
     except ValueError:
         return None, None
+
+
+def _replace_stamp_provenance(stamp: object, old: str | None, new: str | None) -> object:
+    """A stamp made for the provenance ``old`` as one for ``new``, with the count or the digest beside it. Any other stays."""
+    recorded, count = split_boundary_provenance(stamp)
+    if None in (old, new):
+        return stamp
+    if count is not None and recorded == old:
+        return f"{new}#{count}"
+    parsed = ColumnStamp.parse(stamp)
+    return str(replace(parsed, provenance=new)) if parsed is not None and parsed.provenance == old else stamp
 
 
 @dataclass(frozen=True, slots=True)
@@ -278,6 +306,7 @@ class ReconcileState:
     whole graph can run: when ``is_final``, no such run follows, so they stop
     the reconcile once one has to run, not already when one may have to.
     ``postponed`` are the questions moved after the steps that do not need their answers, in the order they ask.
+    ``replays`` holds, by step, what it returned when it ran again only for a value the row does not hold.
     """
 
     spec: TableSpec
@@ -301,17 +330,21 @@ class ReconcileState:
     is_final: bool = False
     #: The row was derived under today's child recipe: a node it recorded no provenance for is judged by its inputs.
     recorded_under_today: bool = False
+    replays: _Items = ()
 
 
 @dataclass(frozen=True, slots=True)
 class RunNode:
-    """A single unavoidable runner call requested by the pure planner."""
+    """A single unavoidable runner call requested by the pure planner.
+
+    A ``replay`` runs ``node`` again because ``needed_by`` reads a value of it that the row does not hold."""
 
     node: Any
     inputs: _Items
     provenance: str
-    kind: Literal["column", "boundary"]
+    kind: Literal["column", "boundary", "replay"]
     child_spec: TableSpec | None = None
+    needed_by: HyperNode | None = None
 
     def input_values(self) -> dict[str, Any]:
         return _thaw(self.inputs)
@@ -514,13 +547,15 @@ class Provenance:
             value = values.get(name)
             if isinstance(value, FanOutSource):
                 inputs[name] = value.fingerprint
+            elif isinstance(value, DigestedValue) and value.digest.kind != "skipped":
+                inputs[name] = str(value.digest)
             elif producer is not None:
                 upstream = self.node_provenance(producer, values)
                 if upstream is None:
                     return None
                 inputs[name] = upstream
             elif name in values and not (has_default and self._is_turned_off_output(name, values, spec)):
-                inputs[name] = values[name]
+                inputs[name] = str(value.digest) if isinstance(value, DigestedValue) else value
             elif name in self.fan_out_lists(spec) or not has_default:
                 return None
         recorded = recorded_values(inputs, self.record_columns(spec))
@@ -958,7 +993,7 @@ class Provenance:
 
     def _node_is_unchanged(self, node: HyperNode, values: Mapping[str, object], existing: Mapping[str, object]) -> bool:
         """Whether the row stores everything ``node`` returns for ``values``, and ``node`` ran for it."""
-        stored = {column.name for column in self.node_columns(node)}
+        stored = {column.name for column in self.node_columns(node) if column.stored and not self.column_is_null(existing.get(column.name))}
         return stored >= set(node.data_outputs) and self._is_recorded_for(node, values, existing) and self._is_chosen(node, existing)
 
     def _is_chosen(self, node: HyperNode, existing: Mapping[str, object]) -> bool:
@@ -1001,18 +1036,95 @@ class Provenance:
         if getattr(node, "graph", None) is not None and node.name not in off:
             return False
         split = {column.name: self.split_provenance(column.name, _thaw(state.values), state.spec) for column in columns}
-        stamps = {column.name: existing.get(f"{PROVENANCE_PREFIX}{column.name}") for column in columns}
+        stamps = {column.name: stamped_provenance(existing.get(f"{PROVENANCE_PREFIX}{column.name}")) for column in columns}
         return all(
-            stamps[name] == stamp
-            if stamp is not None
-            else self.column_is_null(existing.get(name)) and (node.name in off or stamps[name] == provenance)
-            for name, stamp in split.items()
+            stamps[column.name] == stamp
+            if (stamp := split[column.name]) is not None
+            else self.is_empty(column, existing) and (node.name in off or stamps[column.name] == provenance)
+            for column in columns
         )
 
     def stored_values(self, row: Mapping[str, object], spec: TableSpec | None = None) -> dict[str, object]:
-        """A stored row's public values, and the dicts a root row was stored with."""
+        """A stored row's public values, and the dicts a root row was stored with. A value its readers hashed the digest of is a
+        ``DigestedValue``, also where the row does not hold it."""
         values = {name: normalize_value(value) for name, value in row.items() if not is_internal_column(name)}
+        for column in self.derived_columns(spec):
+            stamp = ColumnStamp.parse(row.get(f"{PROVENANCE_PREFIX}{column.name}"))
+            if stamp is not None and stamp.digest is not None:
+                value = values.get(column.name)
+                values[column.name] = DigestedValue(stamp.digest) if self.column_is_null(value) else DigestedValue(stamp.digest, value)
+            elif not column.stored:
+                values.setdefault(column.name, None)
         return {**values, **self.recorded_fan_outs(row)} if spec is None or spec is self.spec else values
+
+    def is_empty(self, column: ColumnSpec, row: Mapping[str, object]) -> bool:
+        """Whether a stored row has no value of ``column``. Where the row keeps a digest, only a step that a gate turned off
+        left none: a hidden value and a returned ``None`` are values."""
+        stamp = ColumnStamp.parse(row.get(f"{PROVENANCE_PREFIX}{column.name}"))
+        if stamp is not None and stamp.digest is not None:
+            return stamp.digest.kind == "skipped"
+        return not column.stored or self.column_is_null(row.get(column.name))
+
+    def column_stamp(self, column: ColumnSpec, provenance: str | None, values: Mapping[str, object], spec: TableSpec | None = None) -> str | None:
+        """What a row stores in ``_provenance_<column>``. It names the digest exactly when ``values`` gives the readers one."""
+        own = self.split_provenance(column.name, values, spec) or provenance
+        value = values.get(column.name)
+        if own is None or (column.stored and not isinstance(value, DigestedValue)):
+            return own
+        return str(ColumnStamp(own, value.digest if isinstance(value, DigestedValue) else SKIPPED_DIGEST))
+
+    def digest_outputs(
+        self, outputs: Mapping[str, object], recorded: Mapping[str, object] | None = None, spec: TableSpec | None = None
+    ) -> dict[str, object]:
+        """A run's ``outputs``, with a ``DigestedValue`` for each column no row holds, and for each that ``recorded``, the
+        values of the stored row, has one for. The same value keeps the digest it had."""
+        digested = dict(outputs)
+        for column in self.derived_columns(spec):
+            before = None if recorded is None else recorded.get(column.name)
+            if column.name not in outputs or (column.stored and not isinstance(before, DigestedValue)):
+                continue
+            value = outputs[column.name]
+            same = digest_again(value, before.digest, column.arrow_type) if isinstance(before, DigestedValue) else digest_value(value)
+            digested[column.name] = DigestedValue(same, value)
+        return digested
+
+    def restated(self, row: dict[str, object], spec: TableSpec | None = None) -> dict[str, object]:
+        """``row`` as if derived without the excluded columns it still holds. A reader whose stamp matches their values gets
+        the stamp for their digests; one that does not match is stale and stays so."""
+        pending = [column for column in self.derived_columns(spec) if not column.stored and self._has_undigested_value(column, row)]
+        if not pending:
+            return row
+        restated = dict(row)
+        for column in pending:
+            values = self.stored_values(restated, spec)
+            value = values[column.name]
+            digest = digest_value(value)
+            before = self._expected_provenances(values, spec)
+            after = self._expected_provenances({**values, column.name: DigestedValue(digest, value)}, spec)
+            for name, provenance in before.items():
+                cell = f"{PROVENANCE_PREFIX}{name}"
+                restated[cell] = _replace_stamp_provenance(restated.get(cell), provenance, after[name])
+            own = f"{PROVENANCE_PREFIX}{column.name}"
+            restated[own] = str(ColumnStamp(str(restated[own]), digest))
+        return restated
+
+    def _has_undigested_value(self, column: ColumnSpec, row: Mapping[str, object]) -> bool:
+        """Whether the row still holds a value of ``column``, and its readers hashed that value and not a digest."""
+        stamp = ColumnStamp.parse(row.get(f"{PROVENANCE_PREFIX}{column.name}"))
+        return stamp is not None and stamp.digest is None and not self.column_is_null(row.get(column.name))
+
+    def _expected_provenances(self, values: Mapping[str, object], spec: TableSpec | None) -> dict[str, str | None]:
+        """By column, and by ``map_over`` input, the provenance its step has for ``values``."""
+        expected: dict[str, str | None] = {}
+        for node in self.nodes_in_dependency_order(spec):
+            provenance = self.node_provenance(node, values, spec)
+            for column in self.node_columns(node, spec):
+                expected[column.name] = self.split_provenance(column.name, values, spec) or provenance
+        for child_spec in self.spec.children if spec is None or spec is self.spec else ():
+            boundary = self.boundary_node(child_spec)
+            if boundary is not None and child_spec.map_input is not None:
+                expected[child_spec.map_input] = self.node_provenance(boundary, values, spec)
+        return expected
 
     def recorded_fan_outs(self, row: Mapping[str, object]) -> dict[str, FanOutSource]:
         """The dicts a stored root row brought, by their stamps alone. A row whose dict was refused has none."""
@@ -1055,11 +1167,14 @@ class Provenance:
     def node_is_fresh(
         self, node: HyperNode, provenance: str, values: Mapping[str, object], existing: Mapping[str, object], spec: TableSpec | None = None
     ) -> bool:
-        return all(
-            existing.get(f"_provenance_{column.name}") == (self.split_provenance(column.name, values, spec) or provenance)
-            and not self.column_is_null(existing.get(column.name))
-            for column in self.node_columns(node, spec)
-        )
+        return all(self.column_is_fresh(column, provenance, values, existing, spec) for column in self.node_columns(node, spec))
+
+    def column_is_fresh(
+        self, column: ColumnSpec, provenance: str, values: Mapping[str, object], existing: Mapping[str, object], spec: TableSpec | None = None
+    ) -> bool:
+        """Whether a stored row has a value of ``column`` that its step made for ``values``."""
+        recorded = stamped_provenance(existing.get(f"{PROVENANCE_PREFIX}{column.name}"))
+        return recorded == (self.split_provenance(column.name, values, spec) or provenance) and not self.is_empty(column, existing)
 
     def unrecorded_but_fresh(self, node: Any, provenance: str, existing: Mapping[str, Any], spec: TableSpec | None = None) -> bool:
         """A node the row holds values but no provenance for, whose inputs are the ones the row was derived from.
@@ -1073,9 +1188,7 @@ class Provenance:
         never taken for one.
         """
         columns = self.node_columns(node, spec)
-        if not columns or any(
-            existing.get(f"{PROVENANCE_PREFIX}{column.name}") is not None or self.column_is_null(existing.get(column.name)) for column in columns
-        ):
+        if not columns or any(existing.get(f"{PROVENANCE_PREFIX}{column.name}") is not None or self.is_empty(column, existing) for column in columns):
             return False
         return self.node_provenance(node, self.stored_values(existing, spec), spec) == provenance
 
@@ -1110,6 +1223,8 @@ class Provenance:
     def column_is_null(value: Any) -> bool:
         import math
 
+        if isinstance(value, DigestedValue):
+            return value.digest.kind == "skipped"
         return value is None or (isinstance(value, float) and math.isnan(value))
 
     def row_converged(self, row: Mapping[str, Any]) -> bool:
@@ -1188,6 +1303,12 @@ class Provenance:
                 if postponed is not None:
                     current = postponed
                     continue
+                resolved, replay = self._resolve_missing_inputs(current, node)
+                if replay is not None:
+                    return current, replay
+                if resolved is not current:
+                    current = resolved
+                    continue
                 return self._run_or_route(
                     current,
                     RunNode(
@@ -1198,7 +1319,10 @@ class Provenance:
                     ),
                     values,
                 )
-            node_outputs = {column.name: normalize_value(existing.get(column.name)) for column in self.node_columns(node, current.spec)}
+            names = [column.name for column in self.node_columns(node, current.spec)]
+            node_outputs = {
+                name: value if isinstance(value := values.get(name), DigestedValue) else normalize_value(existing.get(name)) for name in names
+            }
             current = self._advance_column(current, node, provenance, node_outputs)
 
         while current.boundary_index < len(current.spec.children):
@@ -1207,7 +1331,7 @@ class Provenance:
                 current = self._settle_source(current, child_spec)
                 continue
             boundary = self.boundary_node(child_spec)
-            if boundary is None or any(boundary in self.column_producers(column) for column in self.derived_columns()):
+            if boundary is None or any(column.stored for column in self.node_columns(boundary, current.spec)):
                 return current, ReconcileUnavailable()
             values = _thaw(current.values)
             provenance = self.node_provenance(boundary, values, current.spec)
@@ -1238,6 +1362,12 @@ class Provenance:
                 if planned is None:
                     return current, ReconcileUnavailable()
                 current = planned
+                continue
+            resolved, replay = self._resolve_missing_inputs(current, boundary)
+            if replay is not None:
+                return current, replay
+            if resolved is not current:
+                current = resolved
                 continue
             return self._run_or_route(current, request, values)
 
@@ -1294,6 +1424,8 @@ class Provenance:
         reach = {gate.name: self.node_names_downstream({gate.name}, graph) for gate in gates}
         stale = self._stale_steps(state)
         changing = self.node_names_downstream(stale, graph)
+        if any(self._requires_full_run(boundary, changing, state) for boundary, _ in self._boundaries(state)):
+            return None
         made = {output for node in graph.nodes.values() for output in node.data_outputs}
         makers = [{name for name, node in graph.nodes.items() if output in node.data_outputs} for output in made]
         rival_producers = [names for names in makers if len(names) > 1]
@@ -1337,10 +1469,15 @@ class Provenance:
         ungated = waiting.difference(*reach.values())
         blocked = {name for name in waiting if name in stale & ungated or listed.intersection(graph.nodes[name].wait_for)}
         blocked.update(*(names for names in rival_producers if names & running and not any(names <= set(routed.nodes) for routed in slices)))
-        blocked.update(*(routed.nodes for routed in slices if blocked & set(routed.nodes)))
         certain = stale.union(*(routed.nodes for routed in slices if stale & set(routed.nodes)))
+        first_steps = [*(graph.nodes[name] for name in alone), *(next(iter(routed.nodes.values())) for routed in slices)]
+        runs = [(step, *self._run_inputs_and_steps(step, slices, state)) for step in first_steps]
+        blocked.update(*(steps for _, names, steps in runs if not self._can_replay_inputs(names, certain, state)))
+        blocked.update(*(routed.nodes for routed in slices if blocked & set(routed.nodes)))
         avoids_whole_run = bool(waiting or self.split_columns(state.spec))
         if blocked & (certain if state.is_final else running) or (avoids_whole_run and self._answers_a_remade_question(state, running)):
+            return None
+        if not all(self._can_replay_opaque_inputs(step, names, steps, running, certain, state) for step, names, steps in runs):
             return None
         depth = {name: len(nx.ancestors(graph.nx_graph, name)) for name in alone} if waiting else {}
         run_order = dict.fromkeys(changing, 1)
@@ -1352,6 +1489,176 @@ class Provenance:
         if any(self.lacks_fan_out_list(names, values, state.spec) for names in (*reads, *(routed.inputs.all for routed in slices))):
             return None
         return replace(state, nodes=nodes, slices=tuple(slices), blocked=frozenset(blocked))
+
+    def _requires_full_run(self, boundary: HyperNode, changing: Collection[str], state: ReconcileState) -> bool:
+        """Whether a step that fills child tables and makes columns too needs a run of the whole graph, which gives its items and
+        its columns at once. One whose columns are all excluded needs it only when it has to run."""
+        columns = self.node_columns(boundary, state.spec)
+        return any(column.stored for column in columns) or (bool(columns) and boundary.name in changing)
+
+    def _run_inputs_and_steps(self, step: HyperNode, slices: Collection[Graph], state: ReconcileState) -> tuple[set[str], frozenset[str]]:
+        """What the run that settles ``step`` takes from the row, and the steps of that run: ``step``, or its gates' whole slice."""
+        values = _thaw(state.values)
+        routed = next((routed for routed in slices if step.name in routed.nodes), None)
+        if routed is None:
+            return set(self.node_inputs(step, values, state.spec)), frozenset({step.name})
+        return {name for name in routed.inputs.all if name in values and name not in routed.inputs.bound}, frozenset(routed.nodes)
+
+    @staticmethod
+    def _is_missing(value: object) -> bool:
+        return isinstance(value, DigestedValue) and value.is_missing
+
+    @staticmethod
+    def _is_replay_changed(value: object) -> bool:
+        return isinstance(value, DigestedValue) and value.replayed_digest is not None
+
+    @staticmethod
+    def _producers(name: str, graph: Graph) -> list[HyperNode]:
+        return [node for node in graph.nodes.values() if name in node.data_outputs]
+
+    def _can_replay_inputs(self, names: Collection[str], running: Collection[str], state: ReconcileState) -> bool:
+        """Whether each value of ``names`` that the row does not hold comes from a step that is ``running`` or can run alone."""
+        values, existing = _thaw(state.values), _thaw(state.existing)
+        pending, seen = list(names), set()
+        while pending:
+            name = pending.pop()
+            if name in seen or not self._is_missing(values.get(name)):
+                continue
+            seen.add(name)
+            producers = self._producers(name, state.graph)
+            if any(producer.name in running for producer in producers):
+                continue
+            if len(producers) != 1 or producers[0].wait_for or self._is_in_loop(producers[0].name, state.graph):
+                return False
+            provenance = self.node_provenance(producers[0], values, state.spec)
+            is_current = provenance is not None and stamped_provenance(existing.get(f"{PROVENANCE_PREFIX}{name}")) == provenance
+            if not is_current or self.lacks_fan_out_list(self.node_params(producers[0]), values, state.spec):
+                return False
+            pending.extend(self.node_inputs(producers[0], values, state.spec))
+        return True
+
+    def _can_replay_opaque_inputs(
+        self,
+        step: HyperNode,
+        names: Collection[str],
+        steps: Collection[str],
+        running: Collection[str],
+        certain: Collection[str],
+        state: ReconcileState,
+    ) -> bool:
+        """Whether ``step`` may get a replayed value that nothing can compare. ``ReplayMismatchError`` when a kept column was made
+        from the earlier one. ``False`` when that is not certain yet, and a run of the whole graph can follow."""
+        values = _thaw(state.values)
+        for name in sorted(names):
+            value = values.get(name)
+            if not isinstance(value, DigestedValue) or not value.is_missing or value.digest.kind != "opaque":
+                continue
+            producer = self._producers(name, state.graph)[0]
+            if producer.name in certain:
+                continue
+            dependent = self._find_retained_dependent(producer, {*running, *steps}, state)
+            if dependent is not None:
+                raise self._replay_mismatch(name, dependent, step, state)
+            if not state.is_final and self._find_retained_dependent(producer, {*certain, *steps}, state) is not None:
+                return False
+        return True
+
+    def _find_retained_dependent(self, producer: HyperNode, running: Collection[str], state: ReconcileState) -> str | None:
+        """What the row keeps from an earlier run of ``producer``: another output of it that is stored, or the column of a step that
+        reads one and is not ``running``. ``None`` when another result can take its place."""
+        columns, existing = {column.name: column for column in self.node_columns(producer, state.spec)}, _thaw(state.existing)
+        for output in producer.data_outputs:
+            if output not in columns or (columns[output].stored and not self.column_is_null(existing.get(output))):
+                return output
+        steps = dict.fromkeys([*state.nodes, *(boundary for boundary, _ in self._boundaries(state))])
+        readers = [node for node in steps if node is not producer and not set(producer.data_outputs).isdisjoint(node.inputs)]
+        return next((self._column_label(reader, state) for reader in readers if reader.name not in running), None)
+
+    def _column_label(self, step: HyperNode, state: ReconcileState) -> str:
+        """The column that stands for ``step`` in an error: a stored one when it has one."""
+        columns = sorted(self.node_columns(step, state.spec), key=lambda column: not column.stored)
+        return columns[0].name if columns else step.data_outputs[0]
+
+    def _replay_mismatch(self, name: str, dependent: str, step: HyperNode, state: ReconcileState) -> ReplayMismatchError:
+        values = _thaw(state.values)
+        value = values[name]
+        return ReplayMismatchError(
+            table=state.spec.name,
+            id=values[state.spec.identity],
+            column=name,
+            dependent=dependent,
+            is_sibling=dependent in self._producers(name, state.graph)[0].data_outputs,
+            reader=self._column_label(step, state),
+            is_comparable=not isinstance(value, DigestedValue) or value.digest.kind != "opaque",
+            is_child=state.spec.parent_link is not None,
+        )
+
+    def _resolve_missing_inputs(self, state: ReconcileState, step: HyperNode) -> tuple[ReconcileState, RunNode | None]:
+        """Before ``step`` runs: the replay that makes a value it reads and the row does not hold, the deepest first. After the
+        last one, ``state`` with each value that came out differently accepted, or ``ReplayMismatchError``."""
+        if step.name in state.blocked:
+            return state, None
+        names, steps = self._run_inputs_and_steps(step, state.slices or (), state)
+        values = _thaw(state.values)
+        missing = next((name for name in sorted(names) if self._is_missing(values.get(name))), None)
+        if missing is None:
+            for name in sorted(names):
+                if self._is_replay_changed(_thaw(state.values).get(name)):
+                    state = self._accept_replayed_value(state, name, step, steps)
+            return state, None
+        if not self._can_replay_inputs([missing], (), state):
+            return replace(state, blocked=state.blocked | steps), None
+        while True:
+            producer = self._producers(missing, state.graph)[0]
+            inputs = self.node_inputs(producer, values, state.spec)
+            upstream = next((name for name in sorted(inputs) if self._is_missing(inputs[name])), None)
+            if upstream is None:
+                provenance = str(self.node_provenance(producer, values, state.spec))
+                return state, RunNode(node=producer, inputs=_freeze(inputs), provenance=provenance, kind="replay", needed_by=step)
+            missing = upstream
+
+    def _accept_replayed_value(self, state: ReconcileState, name: str, step: HyperNode, running: frozenset[str]) -> ReconcileState:
+        """``state`` with the replayed value of ``name`` in place of the one the row knew, and the same for the values it was made
+        from. ``ReplayMismatchError`` when the row keeps a column made from the earlier one."""
+        producer = self._producers(name, state.graph)[0]
+        replays, values = _thaw(state.replays), _thaw(state.values)
+        matching = {node for node, results in replays.items() if not any(self._is_replay_changed(values.get(output)) for output in results)}
+        stale = self._stale_steps(state)
+        certain = stale.union(*(routed.nodes for routed in state.slices or () if stale & set(routed.nodes)))
+        dependent = self._find_retained_dependent(producer, {*running, *matching, *certain}, state)
+        if dependent is not None:
+            raise self._replay_mismatch(name, dependent, step, state)
+        for source, value in self.node_inputs(producer, values, state.spec).items():
+            if self._is_replay_changed(value):
+                state = self._accept_replayed_value(state, source, producer, running | {producer.name})
+        values, outputs, provenances = _thaw(state.values), _thaw(state.outputs), dict(state.provenances)
+        for column in self.node_columns(producer, state.spec):
+            value, result = values.get(column.name), replays[producer.name].get(column.name)
+            if isinstance(value, DigestedValue):
+                digest = value.replayed_digest or digest_again(result, value.digest, column.arrow_type)
+                values[column.name] = DigestedValue(digest, result)
+                if column.name in outputs:
+                    outputs[column.name] = values[column.name]
+        for node in (producer, *(state.graph.nodes[replayed] for replayed in matching)):
+            provenance = self.node_provenance(node, values, state.spec)
+            for column in self.node_columns(node, state.spec):
+                provenances[column.name] = str(self.column_stamp(column, provenance, values, state.spec))
+        return replace(state, values=_freeze(values), outputs=_freeze(outputs), provenances=tuple(provenances.items()))
+
+    def apply_replay(self, state: ReconcileState, request: RunNode, node_outputs: Mapping[str, object]) -> ReconcileState:
+        """``state`` with the values a replay returned, for the rest of the write. The row's stamps stay as they are."""
+        values, outputs = _thaw(state.values), _thaw(state.outputs)
+        for column in self.node_columns(request.node, state.spec):
+            value = values.get(column.name)
+            if not isinstance(value, DigestedValue) or not value.is_missing:
+                continue
+            result = node_outputs.get(column.name)
+            digest = digest_again(result, value.digest, column.arrow_type) if column.name in node_outputs else SKIPPED_DIGEST
+            values[column.name] = DigestedValue(value.digest, result, None if digest == value.digest else digest)
+            if column.name in outputs:
+                outputs[column.name] = values[column.name]
+        replays = (*state.replays, (request.node.name, dict(node_outputs)))
+        return replace(state, values=_freeze(values), outputs=_freeze(outputs), replays=replays)
 
     def _postpone_question(self, state: ReconcileState, question: HyperNode) -> ReconcileState | None:
         """``state`` with a question no gate decides, which is about to ask, after every step that needs no answer to it or to one
@@ -1407,7 +1714,7 @@ class Provenance:
         graph, existing = state.graph, _thaw(state.existing)
         columns = {node.name: self.node_columns(node, state.spec) for node in state.nodes}
         boundaries = {boundary.name for boundary, _ in self._boundaries(state)}
-        empty = {name for name, held in columns.items() if all(self.column_is_null(existing.get(column.name)) for column in held)}
+        empty = {name for name, held in columns.items() if all(self.is_empty(column, existing) for column in held)}
         off = self._turned_off_steps(graph, existing)
         answered = self.node_names_downstream({name for name, node in graph.nodes.items() if node.is_interrupt}, graph)
         unproven = self.node_names_downstream(off, graph) & (empty | boundaries | answered)
@@ -1515,11 +1822,11 @@ class Provenance:
         if not executed:
             provenances = dict(state.provenances)
             shared = [
-                provenances[column.name]
+                stamped_provenance(provenances[column.name])
                 for column in self.node_columns(node, state.spec)
                 if len(self.column_producers(column)) > 1 and column.name in provenances
             ]
-            if shared:
+            if shared and shared[0] is not None:
                 provenance = shared[0]
         current = replace(state, routed_scope=state.routed_scope - {node.name})
         return self._advance_column(current, node, provenance, _thaw(current.routed_outputs) if executed else {})
@@ -1567,7 +1874,7 @@ class Provenance:
                 outputs[column.name] = node_outputs[column.name]
                 values[column.name] = node_outputs[column.name]
             values.setdefault(column.name, None)
-            provenances[column.name] = self.split_provenance(column.name, values, state.spec) or provenance
+            provenances[column.name] = str(self.column_stamp(column, provenance, values, state.spec))
         return replace(
             state,
             values=_freeze(values),

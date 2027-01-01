@@ -48,14 +48,14 @@ def _physical_columns(spec: Any) -> list[tuple[str, pa.DataType]]:
     Every shipped store builds a new table from this one list, so no two stores
     disagree about which columns exist before the first write. ``answer``
     columns are left out: schema evolution adds them when the first answer
-    arrives. A column with no declared type is ``int64`` for ``_write_gen`` and
-    ``utf8`` otherwise.
+    arrives, and so are the columns no row holds. A column with no declared type
+    is ``int64`` for ``_write_gen`` and ``utf8`` otherwise.
     """
     import pyarrow as pa
 
     columns: list[tuple[str, pa.DataType]] = []
     for col in spec.columns:
-        if col.role not in _PHYSICAL_ROLES:
+        if col.role not in _PHYSICAL_ROLES or not col.stored:
             continue
         default = pa.int64() if col.role == "internal" and col.name == "_write_gen" else pa.utf8()
         columns.append((col.name, col.arrow_type or default))
