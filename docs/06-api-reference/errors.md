@@ -290,7 +290,9 @@ have run by then; nothing of the row is written either way. Call
 A Materialization Branch's `sync()` raises it too, for a column that was left out
 before and is stored again, in a row that does not hold the value yet.
 Under `on_error="store"` a root row stays as it was and its receipt says
-`SKIPPED` with status `ERROR`; a child row becomes an `ERROR` row. See
+`SKIPPED` with status `ERROR`; a root table's child row becomes an `ERROR` row,
+while a branch's `sync()` leaves child rows unchanged and reports the error in
+the root row's receipt the same way. See
 [When the value comes out differently](../08-hypertable/api-reference.md#when-the-value-comes-out-differently).
 
 ## Diagnostic code registry

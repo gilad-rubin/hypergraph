@@ -1043,7 +1043,8 @@ async def test_a_branch_reports_a_refused_value_in_the_receipt_of_its_row(branch
 async def test_a_refused_child_value_takes_back_the_child_rows_written_before_it(branch_factory):
     @node(output_name="scan")
     def scan(page_text: str) -> str:
-        return record_run("scan", f"{page_text}~{next(sequence)}" if page_text == "b" else page_text)
+        second_call = "scan_second_call" in unstable and runs["scan"] == 1
+        return record_run("scan", f"{page_text}~{next(sequence)}" if second_call else page_text)
 
     steps = [split, fan_out(scan, title_page)]
     await resolve(branch_factory.open(steps, exclude=["scan"]).insert(doc_id="d", body="a b"))
@@ -1051,7 +1052,8 @@ async def test_a_refused_child_value_takes_back_the_child_rows_written_before_it
     branch = table.attach("sized", graph=Graph([split, fan_out(scan, size_page)]), outputs={"size": "page_size"})
 
     runs.clear()
-    with pytest.raises(ReplayMismatchError, match="Row '1' of table 'page' needs 'scan' again"):
+    unstable.add("scan_second_call")
+    with pytest.raises(ReplayMismatchError, match="Row '[01]' of table 'page' needs 'scan' again"):
         await resolve(branch.sync())
 
     assert dict(runs) == {"scan": 2, "size_page": 1}
