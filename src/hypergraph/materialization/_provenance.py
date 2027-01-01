@@ -946,6 +946,8 @@ class Provenance:
         off = self._turned_off_steps(state.graph, existing)
         if not columns or node.name not in self.node_names_downstream(off, state.graph):
             return False
+        if getattr(node, "graph", None) is not None and node.name not in off:
+            return False
         split = {column.name: self.split_provenance(column.name, _thaw(state.values), state.spec) for column in columns}
         stamps = {column.name: existing.get(f"{PROVENANCE_PREFIX}{column.name}") for column in columns}
         return all(

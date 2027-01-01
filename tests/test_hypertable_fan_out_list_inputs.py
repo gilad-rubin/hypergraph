@@ -1340,7 +1340,7 @@ async def _assert_only_note_runs(table, value, *, makers=None):
         await _call(write())
         assert (table.get("d1")["note"], CALLS - before, table.status().is_fresh) == (f"south: {value}", {"note": 1, **(makers or {})}, True)
     row = table.get("d1")
-    sources = {name: row[name] for name in ("doc_id", "text", "station", "enabled", "polished")}
+    sources = {name: row[name] for name in ("doc_id", "text", "station", "enabled", "polished", "wanted") if name in row}
     before = CALLS.copy()
     receipt = await _call(table.sync([sources]))
     assert ([written.outcome for written in receipt.receipts], CALLS) == ([WriteOutcome.SKIPPED], before)
@@ -1401,6 +1401,34 @@ async def test_a_step_takes_its_default_for_what_a_gate_in_a_nested_graph_turned
         row = table.get("d1")
         made = None if row["text"] == "nothing" else f"extra {row['text']}"
         assert row["note"] == f"{row['station']}: {made if row['wanted'] == 'yes' else 'no extra'}"
+
+
+@node(output_name="extra")
+def make_extra_with_hint(text: str, hint: str = "no hint") -> str | None:
+    CALLS["extra"] += 1
+    return None if text == "nothing" else f"extra {text}, {hint}"
+
+
+NESTED_EXTRAS = {
+    "turned off inside": ([is_wanted], {"wanted": "no"}, "no extra", {}),
+    "turned on inside": ([is_wanted], {"wanted": "yes"}, "extra alpha, no hint", {}),
+    "returned None behind a gate": ([is_wanted], {"wanted": "yes", "text": "nothing"}, None, {"extra": 1}),
+    "returned None with no gate": ([], {"text": "nothing"}, None, {"extra": 1}),
+}
+
+
+@pytest.mark.parametrize("runner", [SyncRunner, AsyncRunner])
+@pytest.mark.parametrize("polished", [True, False])
+@pytest.mark.parametrize("extra", NESTED_EXTRAS)
+@some_orders
+async def test_a_nested_graph_after_a_turned_off_step_passes_on_only_what_it_returned(store, order, extra, polished, runner):
+    gates, row, value, makers = NESTED_EXTRAS[extra]
+    nested = Graph([make_extra_with_hint.with_name("make_extra"), *gates], name="nested").select("extra").as_node()
+    steps = _replaced_steps("with notes", order, make_hint, _gate("make_hint", END), nested, note_extra)
+    table = _table(store, *steps, runner=runner())
+    await _call(table.insert(**_approval_row(steps, polished=polished, enabled=False, **row)))
+
+    await _assert_only_note_runs(table, value, makers=makers)
 
 
 @node(output_name=("draft", "notes"))
