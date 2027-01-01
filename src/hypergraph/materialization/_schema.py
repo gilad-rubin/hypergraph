@@ -128,7 +128,8 @@ def require_row_identity(verb: str, identity: str, rows: Iterable[_Row]) -> list
 
 @dataclass(frozen=True)
 class ColumnSpec:
-    """One column of a table. Without ``stored`` no row holds it: a step makes it, and only its provenance stamp is kept."""
+    """One column of a table. Without ``stored`` no row holds it: a step makes it, or the mapped item that a step made, and
+    only its provenance stamp is kept."""
 
     name: str
     role: str  # identity, source, derived, parent_link, internal
@@ -165,9 +166,10 @@ class TableSpec:
         return frozenset(column.name for column in self.columns if not column.stored)
 
 
-def record_columns(spec: TableSpec) -> dict[str, Any]:
-    """The columns declared as a model, a dataclass or a list of them, by name, with their Arrow types."""
-    return {column.name: column.arrow_type for column in spec.columns if column.stored and _holds_struct(column.arrow_type)}
+def record_columns(spec: TableSpec, *, stored: bool = True) -> dict[str, Any]:
+    """The columns declared as a model, a dataclass or a list of them, by name, with their Arrow types: those the table stores,
+    or those it does not."""
+    return {column.name: column.arrow_type for column in spec.columns if column.stored is stored and _holds_struct(column.arrow_type)}
 
 
 def gate_output_names(spec: TableSpec) -> frozenset[str]:
@@ -579,7 +581,7 @@ def analyze_table(
 ) -> TableSpec:
     """Build the root ``TableSpec``: identity + source columns + derived columns + child tables.
 
-    ``excluded`` names, by table, the derived columns no row holds."""
+    ``excluded`` names, by table, the derived columns and the mapped-item fields no row holds."""
     input_types = _input_types(graph)
     _validate_column_name(identity, "identity")
     root_columns = [_column(identity, role="identity")]
@@ -758,6 +760,7 @@ def _analyze_map_over(
     child_columns = [_column(identity, role="identity", python_type=key_type), _column(PARENT_LINK_COLUMN, role="parent_link")]
 
     if inner_graph:
+        hidden = excluded.get(table_name, ())
         input_types = _input_types(inner_graph)
         component_names = set(components.keys())
         inner_all = input_names(inner_graph.inputs.required) | input_names(inner_graph.inputs.optional)
@@ -768,15 +771,18 @@ def _analyze_map_over(
         bound = graph_bound_names(inner_graph)
         for inp_name in sorted(inner_all):
             if inp_name != identity and inp_name not in component_names and inp_name not in bound:
-                child_columns.append(_column(inp_name, role="source", content_key=True, python_type=input_types.get(inp_name, str)))
+                python_type = input_types.get(inp_name, str)
+                child_columns.append(_column(inp_name, role="source", content_key=True, python_type=python_type, stored=inp_name not in hidden))
         nodes_dict = inner_graph.nodes if isinstance(inner_graph.nodes, dict) else {}
         for _name, n in nodes_dict.items():
             for out_name in n.data_outputs if hasattr(n, "data_outputs") else []:
                 _validate_column_name(out_name, "derived")
-                is_stored = out_name not in excluded.get(table_name, ())
+                is_stored = out_name not in hidden
                 child_columns.append(_column(out_name, role="derived", produced_by=n, python_type=_output_type(n, out_name), stored=is_stored))
-        derived_child_cols = [c for c in child_columns if c.role == "derived"]
-        child_columns.extend(_column(f"{PROVENANCE_PREFIX}{c.name}", role="internal") for c in derived_child_cols)
+        stamped_cols = [c for c in child_columns if c.role == "derived" or (c.content_key and not c.stored)]
+        unread = sorted(set(hidden) - {c.name for c in child_columns})
+        child_columns.extend(_column(field_name, role="source", stored=False) for field_name in unread)
+        child_columns.extend(_column(f"{PROVENANCE_PREFIX}{c.name}", role="internal") for c in stamped_cols)
         # Child rows stamp their own child-graph recipe (scoped, like the
         # child fingerprint), so the column exists exactly when a recipe does.
         child_columns.append(_column(RECIPE_COLUMN, role="internal"))

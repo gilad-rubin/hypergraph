@@ -1736,7 +1736,8 @@ class Graph:
         store that keeps history (``SqliteTableStore``) and a table that is new.
 
         ``exclude`` names step outputs the table does not store, as
-        ``column`` or ``table.column``, like ``@node(ephemeral=True)``. Later
+        ``column`` or ``table.column``, like ``@node(ephemeral=True)``, and
+        fields of the items that a step returns for ``map_over``. Later
         steps read them, and a step that needs one again has it made again.
         """
         from hypergraph.materialization import HyperTable

@@ -271,7 +271,7 @@ class RowBuilder:
             QUESTION_COLUMN: None,
         }
         self._stamp_recipe(row, spec.name, spec)
-        row.update({key: value for key, value in item.items() if key not in (spec.identity, "_parent_id")})
+        row.update({key: storable_value(value) for key, value in item.items() if key not in (spec.identity, "_parent_id")})
         row.update(annotations or {})
         row.update({name: storable_value(value) for name, value in (outputs or {}).items()})
         for name in spec.excluded:
@@ -285,8 +285,9 @@ class RowBuilder:
                     break
         return row
 
-    @staticmethod
-    def rebuild_child_items(rows: list[dict[str, object]], child_spec: TableSpec, source: FanOutSource | None = None) -> list[dict[str, object]]:
+    def rebuild_child_items(
+        self, rows: list[dict[str, object]], child_spec: TableSpec, source: FanOutSource | None = None
+    ) -> list[dict[str, object]]:
         """Recover the source items of stored child rows, dropping derived columns.
 
         A name the child graph binds is recipe, so a legacy store's dead column
@@ -296,15 +297,20 @@ class RowBuilder:
         NULL residue drops — a declared column or a populated user annotation of
         the same name is real data and survives the rebuild as before.
         A NULL reads as ``None``, except in a dict the row brought: its ``source`` knows which fields an item left out.
+        So does the stamp of a field that the table does not store, or did not when the row was derived.
         """
         derived = {column.name for column in child_spec.columns if column.role == "derived"}
         dead = dead_bound_names(child_spec)
         items = [
-            {
-                key: normalize_value(value)
-                for key, value in row.items()
-                if key not in derived and not (key in dead and value is None) and key != "_parent_id" and not is_internal_column(key)
-            }
+            self._provenance.read_back_item(
+                {
+                    key: normalize_value(value)
+                    for key, value in row.items()
+                    if key not in derived and not (key in dead and value is None) and key != "_parent_id" and not is_internal_column(key)
+                },
+                row,
+                child_spec,
+            )
             for row in dedup_child_rows(rows, child_spec.identity)
         ]
         return items if source is None else source.drop_omitted(items, child_spec.identity)
