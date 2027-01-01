@@ -277,7 +277,7 @@ class ReconcileState:
     step runs; ``None`` until then. ``blocked`` are the steps only a run of the
     whole graph can run: when ``is_final``, no such run follows, so they stop
     the reconcile once one has to run, not already when one may have to.
-    ``postponed`` are the questions moved after the steps that do not need their answers.
+    ``postponed`` are the questions moved after the steps that do not need their answers, in the order they ask.
     """
 
     spec: TableSpec
@@ -297,7 +297,7 @@ class ReconcileState:
     routed_executed: frozenset[str] = frozenset()
     slices: tuple[Graph, ...] | None = None
     blocked: frozenset[str] = frozenset()
-    postponed: frozenset[str] = frozenset()
+    postponed: tuple[str, ...] = ()
     is_final: bool = False
     #: The row was derived under today's child recipe: a node it recorded no provenance for is judged by its inputs.
     recorded_under_today: bool = False
@@ -378,7 +378,7 @@ class Provenance:
         self._records: dict[str, dict[str, Any]] = {}
         self._bound_by_node: dict[int, tuple[Mapping[str, Any], frozenset[str]]] | None = None
         self._answer_graphs: dict[tuple[str, ...], Any] = {}
-        self._routed_graphs: dict[tuple[str, frozenset[str]], Graph | None] = {}
+        self._routed_graphs: dict[tuple[str, frozenset[str], frozenset[str]], Graph | None] = {}
         self._remaining_graphs: dict[frozenset[str], Graph] = {}
         self._split_columns: dict[str, dict[str, list[HyperNode]]] = {}
 
@@ -697,11 +697,10 @@ class Provenance:
             return False
         graph = self.graph if spec is None or spec.child_graph is None else spec.child_graph
         makers = {step for step, node in graph.nodes.items() if name in node.data_outputs}
-        return (
-            bool(makers)
-            and makers <= self._turned_off_steps(graph, values)
-            and not any(step in self.node_names_downstream(set(graph.nx_graph.successors(step)), graph) for step in makers)
-        )
+        return bool(makers) and makers <= self._turned_off_steps(graph, values) and not any(self._is_in_loop(step, graph) for step in makers)
+
+    def _is_in_loop(self, step: str, graph: Graph) -> bool:
+        return step in self.node_names_downstream(set(graph.nx_graph.successors(step)), graph)
 
     # -- graph slicing -------------------------------------------------------
     #
@@ -786,13 +785,14 @@ class Provenance:
             frontier = predecessors
         return None
 
-    def routed_graph(self, gates: frozenset[str], source: Graph, table_name: str) -> Graph | None:
-        """The slice ``gates`` decide: they and everything they can reach. ``None`` when only a run of the whole graph
-        can start it: it holds a loop, which stored values cannot enter part way, or waits for a step outside it."""
-        cache_key = (table_name, gates)
+    def routed_graph(self, gates: frozenset[str], source: Graph, table_name: str, without: frozenset[str] = frozenset()) -> Graph | None:
+        """The slice ``gates`` decide: they and everything they can reach, except the steps in ``without``. ``None`` when only
+        a run of the whole graph can start it: it holds a loop, which stored values cannot enter part way, or waits for a step
+        outside it."""
+        cache_key = (table_name, gates, without)
         if cache_key in self._routed_graphs:
             return self._routed_graphs[cache_key]
-        selected = self.node_names_downstream(set(gates), source)
+        selected = self.node_names_downstream(set(gates), source) - without
         nodes = [node for name, node in source.nodes.items() if name in selected]
         waits_outside = {output for node in nodes for output in node.wait_for} - {output for node in nodes for output in node.outputs}
         if waits_outside or not nx.is_directed_acyclic_graph(source.nx_graph.subgraph(selected)):
@@ -858,8 +858,9 @@ class Provenance:
         settled: Collection[str] = (),
     ) -> dict[str, object]:
         """The answers a run of ``graph`` takes instead of asking: one whose question cannot come out differently in that run,
-        and one ``provided`` now, unless the row has this question already and the run makes again what it is about. A step before
-        the question that ``graph`` leaves out has to be up to date, or ``settled`` earlier in this write."""
+        and one ``provided`` now, unless the row has this question already and the run makes again what it is about, or the reply
+        is outdated. A step before the question that ``graph`` leaves out has to be up to date, or ``settled`` earlier in this
+        write."""
         answers: dict[str, object] = {}
         for column in self._answer_columns():
             question = self.column_producers(column)[0]
@@ -879,7 +880,8 @@ class Provenance:
             )
             reruns_question = not steps <= self.node_names_downstream({question.name}, graph)
             is_recorded = existing.get(f"{PROVENANCE_PREFIX}{column.name}") is not None
-            if is_reusable or (column.name in provided and not (reruns_question and is_recorded)):
+            is_outdated = (reruns_question and is_recorded) or self._is_outdated_reply(column, values, existing)
+            if is_reusable or (column.name in provided and not is_outdated):
                 answers[column.name] = values[column.name]
         return answers
 
@@ -897,10 +899,57 @@ class Provenance:
         provenance = self.node_provenance(producers[0], values) if len(producers) == 1 else None
         return provenance is not None and existing.get(f"{PROVENANCE_PREFIX}{column.name}") == provenance
 
-    def _is_pending(self, column: ColumnSpec, values: Mapping[str, object], existing: Mapping[str, object]) -> bool:
-        """Whether the row waits for this answer, to a question that reads in ``values`` what it read when it was asked."""
-        is_waiting = RowStatus.of_stored(existing) is RowStatus.WAITING and self.column_is_null(existing.get(column.name))
-        return is_waiting and self._question_is_unchanged(column, values, existing)
+    def _is_outdated_reply(self, column: ColumnSpec, values: Mapping[str, object], existing: Mapping[str, object]) -> bool:
+        """Whether the row waits without this answer, and its question reads something else in ``values`` than what the row
+        showed. Another answer does not count: one write can give both."""
+        if RowStatus.of_stored(existing) is not RowStatus.WAITING or not self.column_is_null(existing.get(column.name)):
+            return False
+        question, answers = self.column_producers(column)[0], {answer.name for answer in self._answer_columns()}
+        is_asked = existing.get(f"{PROVENANCE_PREFIX}{column.name}") is not None
+        stored = {name: value for name, value in self.stored_values(existing).items() if is_asked or not self.column_is_null(value)}
+        shown = {**values, **{name: value for name, value in stored.items() if name not in answers}}
+        return self.node_provenance(question, values) != self.node_provenance(question, shown)
+
+    def turned_off_answers(self, values: Mapping[str, object], existing: Mapping[str, object], fresh: bool = False) -> set[str]:
+        """The answers in ``values`` to questions that the row's gates turned off, and that no change in ``values`` can turn on.
+        The gate that ends a loop turns off no question: the loop's steps ran before it, and what follows the loop reads them.
+        A ``fresh`` run takes the stored answers, so there a loop that reads something else now can turn a question on; another
+        write asks such a question again."""
+        stored = self.stored_values(existing)
+        values = {**stored, **values}
+        ended = self._turned_off_steps(self.graph, existing)
+        off = self._turned_off_steps(self.graph, existing, {name for name in ended if self._is_in_loop(name, self.graph)})
+        questions = {column.name: self.column_producers(column)[0] for column in self._answer_columns() if column.name in values}
+
+        def is_unchanged(step: HyperNode) -> bool:
+            if step.name not in ended:
+                return self._is_recorded_for(step, values, existing)
+            return not fresh or step.name in off or self.node_provenance(step, values) == self.node_provenance(step, stored)
+
+        return {
+            name
+            for name, question in questions.items()
+            if question.name in off and all(is_unchanged(step) for step in self._upstream_nodes(question, self.graph))
+        }
+
+    def refusal_graph(self, taken: Collection[str], refused: Collection[str], existing: Mapping[str, object]) -> tuple[Graph, set[str]]:
+        """What is left to run when a write changes only answers and the row's gates turned off the questions of ``refused``: the
+        steps after the ``taken`` answers and after a refused one that the row still stores, without those that stay turned off.
+        Also the columns that only such turned-off steps make."""
+        nodes = self.graph.nodes
+        questions = {column.name: self.column_producers(column)[0].name for column in self._answer_columns()}
+        changing = self.node_names_downstream({questions[name] for name in taken})
+        after_refused = self.node_names_downstream({questions[name] for name in refused})
+        replaced = self.node_names_downstream({questions[name] for name in refused if not self.column_is_null(existing.get(name))})
+        gates = [node for name, node in nodes.items() if node.is_gate and name not in changing]
+        decisions = {output: existing.get(output) for gate in gates for output in gate.data_outputs}
+        looped = {name for name in nodes if name not in after_refused and self._is_in_loop(name, self.graph)}
+        off = self._turned_off_steps(self.graph, decisions, looped)
+        selected = changing | replaced
+        graph = Graph([node for name, node in nodes.items() if name in selected - off], name=f"{self.spec.name}__answer")
+        made = {output for name, node in nodes.items() if name not in off for output in node.data_outputs}
+        cleared = {output for name in selected & off for output in nodes[name].data_outputs} - made
+        return self._rebind(graph, {**self.components, **self.graph._bound}), cleared
 
     def _is_recorded_for(self, node: HyperNode, values: Mapping[str, object], existing: Mapping[str, object]) -> bool:
         """Whether every column ``node`` has on the row was derived from ``values``."""
@@ -923,8 +972,9 @@ class Provenance:
             return isinstance(decision, bool) and name == (gate.when_true if decision else gate.when_false)
         return name in decision if isinstance(decision, list) else name == decision
 
-    def _turned_off_steps(self, graph: Graph, decisions: Mapping[str, object]) -> set[str]:
-        """The steps that the gates' ``decisions`` keep from running: no gate chose them, or nothing is left to make what they need or wait for."""
+    def _turned_off_steps(self, graph: Graph, decisions: Mapping[str, object], ran: Collection[str] = ()) -> set[str]:
+        """The steps that the gates' ``decisions`` keep from running: no gate chose them, or nothing is left to make what they need or wait for.
+        A step that ``ran`` before its gate decided is not one of them."""
 
         def is_unchosen(gate: str, name: str) -> bool:
             decision = normalize_value(decisions.get(graph.nodes[gate].data_outputs[0]))
@@ -937,7 +987,7 @@ class Provenance:
             return bool(gates and all(is_unchosen(gate, name) for gate in gates)) or any(steps and steps <= turned_off for steps in makers)
 
         turned_off: set[str] = set()
-        while found := {name for name in graph.nodes if name not in turned_off and is_turned_off(name)}:
+        while found := {name for name in graph.nodes if name not in turned_off and name not in ran and is_turned_off(name)}:
             turned_off |= found
         return turned_off
 
@@ -1116,7 +1166,7 @@ class Provenance:
             provenance = self.node_provenance(node, values, current.spec)
             if provenance is None:
                 return current, ReconcileUnavailable()
-            if self._takes_answer(current, node, provenance):
+            if self._takes_answer(current, node):
                 answers = {column.name: values[column.name] for column in self.node_columns(node, current.spec)}
                 current = self._advance_column(current, node, provenance, answers)
                 continue
@@ -1211,17 +1261,14 @@ class Provenance:
             children=(*state.children, children),
         )
 
-    def _takes_answer(self, state: ReconcileState, node: HyperNode, provenance: str) -> bool:
-        """Whether this write answers ``node``'s question. A reply to the question the row waits for does not count
-        when a step before it has returned something else since: that question is asked again."""
+    def _takes_answer(self, state: ReconcileState, node: HyperNode) -> bool:
+        """Whether this write answers ``node``'s question. A reply to the question the row waits for does not count when what
+        the question reads has changed since: that question is asked again."""
         columns = self.node_columns(node, state.spec)
         if not node.is_interrupt or not columns or any(column.name not in state.incoming_names for column in columns):
             return False
         existing, values = _thaw(state.existing), _thaw(state.values)
-        asked = {**self.stored_values(existing, state.spec), **{name: values[name] for name in state.incoming_names}}
-        return not any(
-            existing.get(f"{PROVENANCE_PREFIX}{column.name}") != provenance and self._is_pending(column, asked, existing) for column in columns
-        )
+        return not any(self._is_outdated_reply(column, values, existing) for column in columns)
 
     def _is_up_to_date(self, state: ReconcileState, node: HyperNode, provenance: str) -> bool:
         existing, values = _thaw(state.existing), _thaw(state.values)
@@ -1308,18 +1355,40 @@ class Provenance:
 
     def _postpone_question(self, state: ReconcileState, question: HyperNode) -> ReconcileState | None:
         """``state`` with a question no gate decides, which is about to ask, after every step that needs no answer to it or to one
-        postponed before. ``None`` when none of those is left. Only the question's turn shows that it takes no answer."""
-        slices = state.slices or ()
-        if not question.is_interrupt or question.name in state.blocked or any(question.name in routed.nodes for routed in slices):
+        postponed before. ``None`` when it is the next to ask. Only the question's turn shows that it takes no answer. Two
+        things stay as they are: the steps that fill a ``map_over`` child table do not run before the question, and a question
+        inside a nested graph is not postponed."""
+        if not question.is_interrupt or question.name in state.blocked or any(question.name in routed.nodes for routed in state.slices or ()):
             return None
-        postponed = state.postponed | {question.name}
-        held = self.node_names_downstream(postponed, state.graph)
-        held.update(*(routed.nodes for routed in slices if held & set(routed.nodes)))
-        remaining = state.nodes[state.node_index :]
-        if all(node.name in held for node in remaining):
+        postponed = tuple(dict.fromkeys((*state.postponed, question.name)))
+        unanswered = frozenset(self.node_names_downstream(set(postponed), state.graph))
+        slices = tuple(self._slice_before(routed, unanswered, state) for routed in state.slices or ())
+        place: dict[str, int] = {}
+        for index, name in reversed(list(enumerate(postponed, start=1))):
+            held = self.node_names_downstream({name}, state.graph)
+            held.update(*(routed.nodes for routed in slices if held & set(routed.nodes)))
+            place.update(dict.fromkeys(held, index))
+        unsettled = sorted(state.nodes[state.node_index :], key=lambda node: place.get(node.name, 0))
+        if unsettled[0] is question:
             return None
-        unsettled = sorted(remaining, key=lambda node: node.name in held)
-        return replace(state, nodes=(*state.nodes[: state.node_index], *unsettled), postponed=postponed)
+        return replace(state, nodes=(*state.nodes[: state.node_index], *unsettled), slices=slices, postponed=postponed)
+
+    def postponed_question(self, state: ReconcileState) -> RunNode | None:
+        """The run that asks the first postponed question, for a write that a later question is about to pause."""
+        question = next((node for node in state.nodes if node.name in state.postponed[:1]), None)
+        values = _thaw(state.values)
+        provenance = None if question is None else self.node_provenance(question, values, state.spec)
+        if question is None or provenance is None:
+            return None
+        return RunNode(node=question, inputs=_freeze(self.node_inputs(question, values, state.spec)), provenance=provenance, kind="column")
+
+    def _slice_before(self, routed: Graph, unanswered: frozenset[str], state: ReconcileState) -> Graph:
+        """``routed`` without the steps that need an answer still missing, unless one of its gates chooses such a step."""
+        gates = frozenset(name for name, node in routed.nodes.items() if node.is_gate)
+        later = unanswered & set(routed.nodes)
+        if not later or any(later.intersection((name, *routed.nodes[name].targets)) for name in gates):
+            return routed
+        return self.routed_graph(gates, state.graph, state.spec.name, later) or routed
 
     def _answers_a_remade_question(self, state: ReconcileState, running: Collection[str]) -> bool:
         """Whether this write answers a question the row has already, and runs a step before it again: the answer is not for what
@@ -1352,7 +1421,7 @@ class Provenance:
         stale: set[str] = set()
         for node in state.nodes[state.node_index :]:
             provenance = self.node_provenance(node, values, state.spec)
-            if provenance is None or not (self._takes_answer(state, node, provenance) or self._is_up_to_date(state, node, provenance)):
+            if provenance is None or not (self._takes_answer(state, node) or self._is_up_to_date(state, node, provenance)):
                 stale.add(node.name)
         for boundary, child_spec in self._boundaries(state):
             provenance = self.node_provenance(boundary, values, state.spec)
@@ -1398,7 +1467,8 @@ class Provenance:
         executed: frozenset[str] | set[str],
     ) -> ReconcileState:
         """Settle the node the routed run was reached for and what the run made of the nodes settled before it, and arm the rest.
-        A column the run returned nothing for is empty now, except an answer. Child tables are settled again: one may have to follow this run.
+        A column the run returned nothing for is empty now, except a stored answer: one this write gives to a question that the
+        run turned off is refused. Child tables are settled again: one may have to follow this run.
 
         The node that triggered the gate is settled with its OWN provenance,
         unlike every other node in the scope (see ``_settle_routed``). That
@@ -1406,7 +1476,15 @@ class Provenance:
         """
         ran = [node for node in state.nodes if node.name in request.graph.nodes]
         columns = [column.name for node in ran for column in self.node_columns(node, state.spec) if column.role == "derived"]
-        state = replace(state, values=_freeze({**_thaw(state.values), **{name: None for name in columns if name not in run_outputs}}))
+        off = self._turned_off_steps(request.graph, run_outputs)
+        questions = [column.name for node in ran if node.is_interrupt and node.name in off for column in self.node_columns(node, state.spec)]
+        refused = dict.fromkeys(name for name in questions if name in state.incoming_names)
+        state = replace(
+            state,
+            values=_freeze({**_thaw(state.values), **{name: None for name in columns if name not in run_outputs}, **refused}),
+            outputs=_freeze({**_thaw(state.outputs), **refused}),
+            incoming_names=tuple(name for name in state.incoming_names if name not in refused),
+        )
         run_values = {**_thaw(state.values), **run_outputs}
         for node in state.nodes[: state.node_index]:
             if node.name in executed and (provenance := self.node_provenance(node, run_values, state.spec)) is not None:

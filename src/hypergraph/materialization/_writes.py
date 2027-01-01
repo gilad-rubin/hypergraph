@@ -55,6 +55,7 @@ from hypergraph.materialization._provenance import (
     ReconcileComplete,
     ReconcileResult,
     ReconcileUnavailable,
+    RunNode,
     RunRoutedGraph,
     normalize_value,
     split_boundary_provenance,
@@ -373,7 +374,8 @@ class WritePlanner:
         values = self._provenance.stored_values(existing)
         values.update(item)
         accepted = self._provenance.run_input_names(graph) | answer_names
-        return {name: values[name] for name in accepted if name in values}
+        made = {column.name for column in self._provenance.derived_columns() if not self._provenance.column_is_null(values.get(column.name))}
+        return {name: values[name] for name in accepted | (made & set(graph.inputs.optional)) if name in values}
 
     def _source_inputs(self, item: Mapping[str, Any]) -> dict[str, Any]:
         sources = {column.name for column in self._spec.columns if column.role == "source"}
@@ -510,12 +512,14 @@ class WritePlanner:
                 if pause is not None:
                     provenances = dict(state.provenances)
                     provenances.update(self._rows.provenances_for_values({**dict(state.values), **run_outputs}, pause, executed, target))
-                    return _PausedConvergence(
+                    paused = _PausedConvergence(
                         pause=pause,
                         outputs={name: value for name, value in {**dict(state.outputs), **run_outputs}.items() if name != pause.response_key},
                         provenances=provenances,
                         provenance=_pause_provenance(provenances, pause, routed=True),
                     )
+                    earlier = self._provenance.postponed_question(state)
+                    return paused if earlier is None else (yield from self._ask_earlier(earlier, paused, item[target.identity]))
                 state = self._provenance.apply_routed_result(state, step, run_outputs, executed)
                 derived = True
                 continue
@@ -544,6 +548,15 @@ class WritePlanner:
             derived = True
 
     # -- children ------------------------------------------------------------
+
+    def _ask_earlier(self, question: RunNode, paused: _PausedConvergence, parent_id: object) -> Generator[RunGraph, object, _PausedConvergence]:
+        """``paused`` at ``question``, which comes before the one that a gate's run just asked."""
+        graph = self._provenance.column_graph(question.node)
+        pause = _run_pause((yield RunGraph(graph, self.run_inputs(graph, question.input_values(), parent_id))))
+        if pause is None:
+            return paused
+        provenances = {**paused.provenances, pause.response_key: question.provenance}
+        return replace(paused, pause=pause, provenances=provenances, provenance=question.provenance)
 
     @staticmethod
     def _child_annotations(existing: Mapping[str, Any] | None, spec: TableSpec) -> dict[str, Any]:
@@ -1107,12 +1120,18 @@ class WritePlanner:
         answer_names: set[str],
         write_gen: int,
         child_gens: ChildGenerations,
+        refused: Collection[str] = (),
     ) -> Generator[RunGraph, Any, RowReceipt]:
         identity_value = item[self._identity]
-        graph = self._provenance.answer_graph(answer_names)
-        inputs = self.run_inputs(graph, self._answer_inputs(graph, item, existing, answer_names), identity_value)
+        cleared: set[str] = set()
+        if refused:
+            graph, cleared = self._provenance.refusal_graph(answer_names, refused, existing)
+        else:
+            graph = self._provenance.answer_graph(answer_names)
+        taken = self._answer_inputs(graph, item, existing, answer_names)
+        inputs = self.run_inputs(graph, {name: value for name, value in taken.items() if name not in cleared}, identity_value)
         try:
-            result = yield RunGraph(graph, inputs)
+            result = (yield RunGraph(graph, inputs)) if graph.nodes else {}
         except Exception as error:
             if self._on_error == "raise":
                 raise
@@ -1124,7 +1143,7 @@ class WritePlanner:
                 error=f"{type(error).__name__}: {error}",
             )
 
-        rerun = {output for node in graph.nodes.values() for output in node.data_outputs}
+        rerun = {output for node in graph.nodes.values() for output in node.data_outputs} | cleared
         outputs = {
             column.name: normalize_value(existing[column.name])
             for column in self._provenance.derived_columns()
@@ -1151,6 +1170,9 @@ class WritePlanner:
         fan_outs = self._rows.recorded_fan_out_stamps(existing)
         outputs.update(_run_values(result))
         pause = _run_pause(result)
+        if pause is None and refused and RowStatus.of_stored(existing) is RowStatus.WAITING:
+            waiting_for, _ = deserialize_question(existing["_question"])
+            pause = None if waiting_for.response_key in answer_names else waiting_for
         computed = self._rows.provenances_for_values({**item, **outputs}, pause)
         provenances = {name: stamp for name, stamp in {**computed, **recorded}.items() if stamp is not None}
         if pause is not None:
@@ -1199,8 +1221,14 @@ class WritePlanner:
             item = {**item, **self._provenance.fan_out_sources(item, existing, parent=identity_value)}
         except ChildItemsError as error:
             return self._refused_items(item, write_gen, error, existing, outcome)
+        refused = set() if existing is None else self._provenance.turned_off_answers(item, existing, fresh) & provided_names
+        item = {name: value for name, value in item.items() if name not in refused} | ({} if fresh else dict.fromkeys(refused))
         source_inputs = self._source_inputs(item)
         plan = self.classify_write(item, provided_names, existing)
+        taken_names = provided_names - refused
+        taken_answers = set(plan.answers) - refused if refused and isinstance(plan, ResumeAnswers) else None
+        if taken_answers is not None:
+            plan = ReconcileColumns(plan.row, parent_skipped=False)
         if fresh:
             # A forced re-derive reuses nothing stored: the whole graph runs.
             plan = FullDerive(plan.row, parent_skipped=False)
@@ -1226,6 +1254,8 @@ class WritePlanner:
 
             if isinstance(plan, ReconcileColumns):
                 receipt = yield from self._reconciled_parent(item, source_inputs, provided_names, plan, outcome, write_gen, child_gens, before)
+                if receipt is None and taken_answers is not None:
+                    receipt = yield from self._resume_answer(item, source_inputs, plan.row, taken_answers, write_gen, child_gens, refused)
                 if receipt is not None:
                     return receipt
 
@@ -1233,7 +1263,7 @@ class WritePlanner:
                 yield from self._derived_parent(
                     item,
                     source_inputs,
-                    provided_names,
+                    taken_names,
                     plan.row,
                     plan.parent_skipped,
                     outcome,

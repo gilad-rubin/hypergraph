@@ -558,9 +558,19 @@ was recreated, so they are not links.
 - **HyperTable: a question that is asked again no longer empties the columns made beside it.** An `update()` that changed
   what a question is about could ask before it ran the other steps that the change reaches. The row then lost what those
   steps had made, a gated column for example, and the answer did not bring it back. A question now asks after the
-  steps that no gate decides and the gates that lead to no question, except those that need an answer still missing. What
-  these make, and each answer the row takes or keeps, is stored while the row waits and after the answer. Two gates that
-  each may ask still run one after the other: when the first asks, the step that the second would choose does not run.
+  steps that no gate decides and the gates beside it, except the steps that need an answer still missing. What these make,
+  and each answer the row takes or keeps, is stored while the row waits and after the answer. Questions keep their order:
+  when two have to ask, the same one asks first as before. Two cases are as they were: a step that fills a `map_over` child
+  table does not run before the question, and a question inside a nested graph still asks before the steps beside it. Two
+  gates that each may ask still run one after the other: when the first asks, the step that the second would choose does
+  not run.
+
+- **HyperTable: a row no longer takes an answer to a question it does not ask.** When a row waited and one `update()` brought
+  the reply together with a new value of a source that the question reads, the old reply was stored beside the new value. The
+  question is now asked again. An answer to a question that a gate turned off was stored too, and `rederive_row()` used it.
+  Such an answer is now left out, and what was made from an earlier one is cleared, while the row keeps its other answers and
+  runs no step before them again. An answer given with `insert()` of a new row counts as before, and so does an answer in or
+  after a loop that ended. `rederive_row()` with a new source uses a stored answer whose gate the new source opens.
 
 - **HyperTable: a write that runs several gates, or a gate with several child tables, keeps what each run returned.** The
   second run of one write replaced what the first had returned for steps not stored yet. With two `map_over` child tables

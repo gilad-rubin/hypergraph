@@ -9,6 +9,7 @@ from typing import ClassVar
 import pytest
 
 from hypergraph import END, Graph, ifelse, interrupt, node, route
+from hypergraph.graph.validation import GraphConfigError
 from hypergraph.materialization import RowStatus, SqliteTableStore, WriteOutcome
 from hypergraph.materialization._lancedb_store import LanceDBStore
 from hypergraph.runners import AsyncRunner, SyncRunner
@@ -104,8 +105,8 @@ async def _call(result):
     return await result if hasattr(result, "__await__") else result
 
 
-def _table(store, *nodes, runner=None):
-    return Graph([*nodes]).as_table(identity="doc_id", store=store, runner=runner or SyncRunner())
+def _table(store, *nodes, runner=None, entrypoint=None):
+    return Graph([*nodes], entrypoint=entrypoint).as_table(identity="doc_id", store=store, runner=runner or SyncRunner())
 
 
 def _loud(table):
@@ -1783,6 +1784,384 @@ async def test_a_reply_to_a_draft_that_changed_is_asked_again_after_the_gate_bes
     await table.update("d1", approval="new")
     row = table.get("d1")
     assert (row["approval"], row["quote"], table.waiting()) == ("new", "quote of two", ())
+
+
+@interrupt(answer_name="place")
+def ask_place(station: str) -> Approval:
+    return Approval(prompt=station)
+
+
+@node(output_name="placed")
+def use_place(place: str) -> str:
+    return f"placed {place}"
+
+
+@node(output_name="worded_text")
+def use_wording(wording: str) -> str:
+    return f"worded {wording}"
+
+
+@pytest.mark.parametrize("order", ["0123456", "6543210"])
+@pytest.mark.parametrize("change", [{"station": "south"}, {"station": "south", "text": "gamma"}], ids=["one source", "with the list"])
+async def test_a_reply_does_not_count_when_its_question_reads_a_source_that_changed(store, change, order):
+    steps = _in_order([ask_place, use_place, make_title, produce_items, SHOUTS, take_opening, summarize_doc], order)
+    table = _table(store, *steps, runner=AsyncRunner())
+    await table.insert(doc_id="d1", text="alpha|beta", station="north", metadata="m")
+
+    receipt = await table.update("d1", place="yes to north", **change)
+    row = table.get("d1")
+    assert (receipt.status, receipt.pause.value.prompt, row["place"], row["placed"]) == (RowStatus.WAITING, "south", None, None)
+
+    receipt = await table.update("d1", place="yes to south")
+    assert (receipt.status, table.get("d1")["placed"]) == (RowStatus.COMPLETE, "placed yes to south")
+
+
+async def test_a_reply_to_the_second_open_question_does_not_count_when_its_source_changed(store):
+    table = _table(store, write_draft, approve_draft, publish, ask_place, use_place, runner=AsyncRunner())
+    await table.insert(doc_id="d1", text="one", station="north", approval="yes", place="here")
+    asked = (await table.update("d1", text="two", station="south")).pause.response_key
+    other, source = ("place", "station") if asked == "approval" else ("approval", "text")
+
+    await table.update("d1", **{other: "old", source: "newer"})
+    row = table.get("d1")
+    assert (row["place"], row["placed"], row["approval"], row["published"]) == (None, None, None, None)
+
+
+@pytest.mark.parametrize("change", [{"text": "two"}, {"station": "north", "text": "two"}], ids=["another source", "the same value"])
+async def test_a_reply_counts_while_the_sources_of_its_question_stay(store, change):
+    table = _table(store, ask_place, use_place, make_title, runner=AsyncRunner())
+    await table.insert(doc_id="d1", text="one", station="north")
+
+    assert (await table.update("d1", place="yes", **change)).status is RowStatus.COMPLETE
+    assert (table.get("d1")["placed"], table.get("d1")["title"]) == ("placed yes", "Two")
+
+    await table.insert(doc_id="d2", text="one", station="north", place="known")
+    assert table.get("d2")["placed"] == "placed known"
+
+
+@pytest.mark.parametrize("order", ["0123", "3210"])
+@pytest.mark.parametrize(
+    ("first", "writes"),
+    [
+        ({"worded": True}, [{"wording": "late", "worded": False}]),
+        ({"worded": True}, [{"wording": "late", "worded": False, "text": "two"}]),
+        ({"worded": False}, [{"wording": "late"}]),
+        ({"worded": False}, [{"wording": "late", "text": "two"}]),
+        ({"worded": False, "wording": "early"}, [{"wording": "late"}]),
+        ({"worded": True, "wording": "early"}, [{"worded": False}]),
+        ({"worded": True, "wording": "early"}, [{"worded": False}, {"wording": "late"}]),
+    ],
+    ids=["closes", "closes with a source", "closed", "closed with a source", "closed from the start", "stored answer", "after it closed"],
+)
+async def test_an_answer_to_a_question_that_a_gate_turned_off_makes_nothing(store, first, writes, order):
+    table = _table(store, *_in_order([is_worded, ask_wording, use_wording, make_title], order), runner=AsyncRunner())
+    await table.insert(doc_id="d1", text="one", **first)
+    for write in writes:
+        assert (await table.update("d1", **write)).status is RowStatus.COMPLETE
+    row = table.get("d1")
+    assert (row["worded_text"], row["title"]) == (None, row["text"].title())
+    assert row["wording"] is None or "wording" not in writes[-1]
+
+    await table.rederive_row("d1")
+    row = table.get("d1")
+    assert (row["wording"], row["worded_text"], row["title"]) == (None, None, row["text"].title())
+
+    assert (await table.update("d1", worded=True)).pause.response_key == "wording"
+    await table.update("d1", wording="yes")
+    assert (table.get("d1")["worded_text"], table.waiting()) == ("worded yes", ())
+
+
+@interrupt(answer_name="reply")
+def ask_reply(text: str) -> Approval:
+    return Approval(prompt=text)
+
+
+@node(output_name="said")
+def say(reply: str) -> str:
+    return f"said {reply}"
+
+
+@route(targets=["ask_reply", END])
+def is_over(said: str) -> str:
+    return END if "bye" in said else "ask_reply"
+
+
+@node(output_name="version")
+def revise(text: str, verdict: str = "") -> str:
+    return f"{text} {verdict}"
+
+
+@interrupt(answer_name="verdict")
+def judge(version: str) -> Approval:
+    return Approval(prompt=version)
+
+
+@route(targets=["revise", END])
+def is_good(verdict: str = "") -> str:
+    return "revise" if verdict.startswith("no") else END
+
+
+@node(output_name="said")
+def conclude(verdict: str = "") -> str:
+    return f"said {verdict}"
+
+
+@ifelse(when_true="confirm", when_false=END)
+def is_risky(said: str) -> bool:
+    return "risky" in said
+
+
+@interrupt(answer_name="sure")
+def confirm(said: str) -> Approval:
+    return Approval(prompt=said)
+
+
+@node(output_name="confirmed")
+def use_sure(sure: str) -> str:
+    return f"confirmed {sure}"
+
+
+@ifelse(when_true="confirm_title", when_false=END)
+def is_risky_title(title: str) -> bool:
+    return title == "Risky"
+
+
+@interrupt(answer_name="sure")
+def confirm_title(title: str) -> Approval:
+    return Approval(prompt=title)
+
+
+@ifelse(when_true="confirm_version", when_false=END)
+def is_risky_version(version: str) -> bool:
+    return "risky" in version
+
+
+@interrupt(answer_name="sure")
+def confirm_version(version: str) -> Approval:
+    return Approval(prompt=version)
+
+
+LOOPS = {
+    "question first": ([ask_reply, say, is_over], "ask_reply", "reply"),
+    "step first": ([revise, judge, is_good, conclude], "revise", "verdict"),
+}
+
+
+def _loop_table(store, loop, *after, order=1):
+    steps, entrypoint, answer = LOOPS[loop]
+    return _table(store, *[*steps, *after][::order], runner=AsyncRunner(), entrypoint=entrypoint), answer
+
+
+@pytest.mark.parametrize("order", [1, -1])
+@pytest.mark.parametrize("loop", LOOPS)
+@pytest.mark.parametrize("text", [None, "one", "two"], ids=["derived again", "same source", "new source"])
+async def test_an_answer_in_a_loop_that_ended_still_counts(store, loop, text, order):
+    table, answer = _loop_table(store, loop, order=order)
+    await table.insert(doc_id="d1", text="one", **{answer: "bye"})
+    expected = "bye" if text is None else "bye now"
+
+    receipt = await (table.rederive_row("d1") if text is None else table.update("d1", text=text, **{answer: expected}))
+
+    row = table.get("d1")
+    assert (receipt.status, row[answer], row["said"], row["text"]) == (RowStatus.COMPLETE, expected, f"said {expected}", text or "one")
+
+
+async def test_an_answer_alone_to_the_question_that_starts_a_loop_leaves_the_row_as_it_was(store):
+    table, _ = _loop_table(store, "question first")
+    await table.insert(doc_id="d1", text="one", reply="bye")
+
+    with pytest.raises(GraphConfigError, match="entrypoint"):
+        await table.update("d1", reply="bye now")
+
+    assert (table.get("d1")["reply"], table.get("d1")["said"], table.waiting()) == ("bye", "said bye", ())
+
+
+@pytest.mark.parametrize("order", [1, -1])
+@pytest.mark.parametrize("gates", [[], [is_risky]], ids=["no gate", "open gate"])
+@pytest.mark.parametrize("loop", LOOPS)
+async def test_an_answer_to_a_question_after_a_loop_still_counts(store, loop, gates, order):
+    table, answer = _loop_table(store, loop, *gates, confirm, use_sure, order=order)
+    await table.insert(doc_id="d1", text="one", sure="yes", **{answer: "bye risky"})
+
+    await table.rederive_row("d1")
+    row = table.get("d1")
+    assert (row[answer], row["sure"], row["confirmed"], table.waiting()) == ("bye risky", "yes", "confirmed yes", ())
+
+    await table.update("d1", sure="certain")
+    row = table.get("d1")
+    assert (row[answer], row["sure"], row["confirmed"], table.waiting()) == ("bye risky", "certain", "confirmed certain", ())
+
+
+@pytest.mark.parametrize("order", [1, -1])
+@pytest.mark.parametrize("early", [{}, {"sure": "early"}], ids=["never answered", "answered early"])
+@pytest.mark.parametrize("late", [None, {}, {"text": "two"}], ids=["derived again", "answer", "answer with a source"])
+@pytest.mark.parametrize("loop", LOOPS)
+async def test_a_closed_gate_after_a_loop_takes_no_answer_and_keeps_those_of_the_loop(store, loop, late, early, order):
+    table, answer = _loop_table(store, loop, is_risky, confirm, use_sure, order=order)
+    await table.insert(doc_id="d1", text="one", **{answer: "bye"}, **early)
+
+    if late is None:
+        await table.rederive_row("d1")
+    else:
+        await table.update("d1", sure="late", **late, **({answer: "bye"} if late else {}))
+
+    row = table.get("d1")
+    assert (row[answer], row["said"], row.get("sure"), row["confirmed"], table.waiting()) == ("bye", "said bye", None, None, ())
+
+
+@node(output_name="clean")
+def polish(text: str, clean: str = "") -> str:
+    CALLS["polish"] += 1
+    return f"clean {text}"
+
+
+@route(targets=["polish", END])
+def is_clean(clean: str = "") -> str:
+    return END if clean.startswith("clean") else "polish"
+
+
+@interrupt(answer_name="approval")
+def approve_clean(clean: str = "") -> Approval:
+    return Approval(prompt=clean)
+
+
+@node(output_name="published")
+def publish_clean(approval: str, clean: str = "") -> str:
+    return f"{clean}: {approval}"
+
+
+@ifelse(when_true="confirm_text", when_false=END)
+def is_flagged(flag: bool, clean: str = "") -> bool:
+    return flag
+
+
+@ifelse(when_true="confirm_text", when_false=END)
+def is_risky_clean(clean: str = "") -> bool:
+    return "risky" in clean
+
+
+@interrupt(answer_name="sure")
+def confirm_text(text: str) -> Approval:
+    return Approval(prompt=text)
+
+
+@node(output_name="summary")
+def summarize(published: str, confirmed: str = "unconfirmed") -> str:
+    return f"{published}, {confirmed}"
+
+
+@node(output_name="draft")
+def draft_clean(clean: str = "") -> str:
+    return f"draft of {clean}"
+
+
+@pytest.mark.parametrize("order", [1, -1])
+@pytest.mark.parametrize("approval", [{}, {"approval": "new"}], ids=["alone", "with another answer"])
+@pytest.mark.parametrize("early", [{}, {"sure": "early"}], ids=["never answered", "answered early"])
+@pytest.mark.parametrize(("gate", "flag"), [(is_flagged, {"flag": False}), (is_risky_clean, {})], ids=["source", "loop"])
+async def test_a_refused_answer_keeps_the_other_answers_of_a_row_with_a_loop(store, gate, flag, early, approval, order):
+    steps = [polish, is_clean, approve_clean, publish_clean, gate, confirm_text, use_sure, summarize]
+    table = _table(store, *steps[::order], runner=AsyncRunner(), entrypoint="polish")
+    await table.insert(doc_id="d1", text="one", approval="first", **flag, **early)
+    await table.update("d1", approval="ok")
+    polished = CALLS["polish"]
+
+    receipt = await table.update("d1", sure="late", **approval)
+
+    row, expected = table.get("d1"), approval.get("approval", "ok")
+    assert (receipt.status, row["approval"], row["published"]) == (RowStatus.COMPLETE, expected, f"clean one: {expected}")
+    assert (row["sure"], row["confirmed"], row["summary"]) == (None, None, f"clean one: {expected}, unconfirmed")
+    assert (CALLS["polish"], table.waiting()) == (polished, ())
+
+
+@pytest.mark.parametrize("order", [1, -1])
+async def test_a_refused_answer_leaves_a_row_with_a_loop_waiting_for_its_open_question(store, order):
+    steps = [polish, is_clean, draft_clean, approve_draft, publish, is_flagged, confirm_text, use_sure]
+    table = _table(store, *steps[::order], runner=AsyncRunner(), entrypoint="polish")
+    await table.insert(doc_id="d1", text="one", flag=False)
+    polished = CALLS["polish"]
+
+    receipt = await table.update("d1", sure="late")
+    row = table.get("d1")
+    assert (receipt.status, receipt.pause.response_key, row["draft"]) == (RowStatus.WAITING, "approval", "draft of clean one")
+    assert (row["sure"], row["confirmed"], len(table.waiting()), CALLS["polish"]) == (None, None, 1, polished)
+
+    receipt = await table.update("d1", sure="late", approval="yes")
+    row = table.get("d1")
+    assert (receipt.status, row["approval"], row["published"]) == (RowStatus.COMPLETE, "yes", "draft of clean one: yes")
+    assert (row["sure"], row["confirmed"], table.waiting(), CALLS["polish"]) == (None, None, (), polished)
+
+
+@pytest.mark.parametrize("order", [1, -1])
+@pytest.mark.parametrize("early", [True, False], ids=["answered early", "closed after the answer"])
+async def test_a_source_that_opens_a_gate_after_a_loop_keeps_the_stored_answer(store, early, order):
+    table = _table(store, *[polish, is_clean, is_risky_clean, confirm_text, use_sure][::order], runner=AsyncRunner(), entrypoint="polish")
+    await table.insert(doc_id="d1", text="one" if early else "risky", sure="yes")
+    if not early:
+        await table.update("d1", text="one")
+    assert table.get("d1")["sure"] == "yes"
+
+    receipt = await table.rederive_row("d1", text="risky two")
+    row = table.get("d1")
+    assert (receipt.status, row["clean"], row["sure"], row["confirmed"]) == (RowStatus.COMPLETE, "clean risky two", "yes", "confirmed yes")
+
+    await table.update("d1", text="one")
+    await table.rederive_row("d1", text="one")
+    assert (table.get("d1")["sure"], table.get("d1")["confirmed"]) == (None, None)
+
+
+@pytest.mark.parametrize("order", [1, -1])
+async def test_a_source_that_opens_a_gate_after_a_loop_with_a_question_keeps_both_answers(store, order):
+    steps = [revise, judge, is_good, is_risky_version, confirm_version, use_sure]
+    table = _table(store, *steps[::order], runner=AsyncRunner(), entrypoint="revise")
+    await table.insert(doc_id="d1", text="one", verdict="bye", sure="early")
+
+    await table.rederive_row("d1", text="risky")
+
+    row = table.get("d1")
+    assert (row["version"], row["verdict"], row["sure"], row["confirmed"]) == ("risky bye", "bye", "early", "confirmed early")
+
+
+async def test_a_closed_gate_that_reads_a_column_takes_no_answer(store):
+    table = _table(store, make_title, is_risky_title, confirm_title, use_sure, runner=AsyncRunner())
+    await table.insert(doc_id="d1", text="one")
+
+    await table.update("d1", sure="late")
+    assert (table.get("d1")["sure"], table.get("d1")["confirmed"]) == (None, None)
+
+    assert (await table.update("d1", text="risky")).pause.response_key == "sure"
+    await table.update("d1", sure="yes")
+    assert (table.get("d1")["sure"], table.get("d1")["confirmed"]) == ("yes", "confirmed yes")
+
+
+@pytest.mark.parametrize("order", ["01234567", "76543210", "45670123"])
+@pytest.mark.parametrize("worded", [True, False])
+async def test_a_question_asks_before_a_gated_one_and_keeps_the_gate_whose_step_it_shares(store, worded, order):
+    @node(output_name="joined")
+    def join_quote(approval: str, quote: str = "nothing") -> str:
+        return f"{quote}: {approval}"
+
+    steps = [write_draft, approve_draft, is_worded, ask_wording, is_quoted, quote_text, quote_station, join_quote]
+    table = _table(store, *_in_order(steps, order), runner=AsyncRunner())
+    await table.insert(doc_id="d1", text="one", station="north", worded=True, quoted=True, approval="yes", wording="short")
+
+    receipt = await table.update("d1", text="two", quoted=False, worded=worded)
+    row = table.get("d1")
+    assert (receipt.pause.response_key, receipt.pause.value.prompt) == ("approval", "draft v2")
+    assert (row["quote"], row["joined"], row["approval"]) == ("quote of north", None, None)
+
+    await table.update("d1", approval="sure")
+    assert (table.get("d1")["quote"], table.get("d1")["joined"]) == ("quote of north", "quote of north: sure")
+
+
+@pytest.mark.parametrize("order", ["01234", "23014"])
+async def test_two_questions_that_ask_again_keep_their_order(store, order):
+    steps = _in_order([ask_place, use_place, ask_wording, use_wording, make_title], order)
+    table = _table(store, *steps, runner=AsyncRunner())
+    await table.insert(doc_id="d1", text="one", station="north", place="here", wording="short")
+
+    receipt = await table.update("d1", text="two", station="south")
+    assert (receipt.pause.response_key, table.get("d1")["title"]) == ("place" if order[0] == "0" else "wording", "Two")
 
 
 @pytest.mark.parametrize("order", ["012345", "543210", "240513"])
