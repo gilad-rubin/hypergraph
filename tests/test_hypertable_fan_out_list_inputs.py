@@ -1931,6 +1931,16 @@ def confirm_title(title: str) -> Approval:
     return Approval(prompt=title)
 
 
+@ifelse(when_true="confirm_version", when_false=END)
+def is_risky_version(version: str) -> bool:
+    return "risky" in version
+
+
+@interrupt(answer_name="sure")
+def confirm_version(version: str) -> Approval:
+    return Approval(prompt=version)
+
+
 LOOPS = {
     "question first": ([ask_reply, say, is_over], "ask_reply", "reply"),
     "step first": ([revise, judge, is_good, conclude], "revise", "verdict"),
@@ -1997,6 +2007,119 @@ async def test_a_closed_gate_after_a_loop_takes_no_answer_and_keeps_those_of_the
 
     row = table.get("d1")
     assert (row[answer], row["said"], row.get("sure"), row["confirmed"], table.waiting()) == ("bye", "said bye", None, None, ())
+
+
+@node(output_name="clean")
+def polish(text: str, clean: str = "") -> str:
+    CALLS["polish"] += 1
+    return f"clean {text}"
+
+
+@route(targets=["polish", END])
+def is_clean(clean: str = "") -> str:
+    return END if clean.startswith("clean") else "polish"
+
+
+@interrupt(answer_name="approval")
+def approve_clean(clean: str = "") -> Approval:
+    return Approval(prompt=clean)
+
+
+@node(output_name="published")
+def publish_clean(approval: str, clean: str = "") -> str:
+    return f"{clean}: {approval}"
+
+
+@ifelse(when_true="confirm_text", when_false=END)
+def is_flagged(flag: bool, clean: str = "") -> bool:
+    return flag
+
+
+@ifelse(when_true="confirm_text", when_false=END)
+def is_risky_clean(clean: str = "") -> bool:
+    return "risky" in clean
+
+
+@interrupt(answer_name="sure")
+def confirm_text(text: str) -> Approval:
+    return Approval(prompt=text)
+
+
+@node(output_name="summary")
+def summarize(published: str, confirmed: str = "unconfirmed") -> str:
+    return f"{published}, {confirmed}"
+
+
+@node(output_name="draft")
+def draft_clean(clean: str = "") -> str:
+    return f"draft of {clean}"
+
+
+@pytest.mark.parametrize("order", [1, -1])
+@pytest.mark.parametrize("approval", [{}, {"approval": "new"}], ids=["alone", "with another answer"])
+@pytest.mark.parametrize("early", [{}, {"sure": "early"}], ids=["never answered", "answered early"])
+@pytest.mark.parametrize(("gate", "flag"), [(is_flagged, {"flag": False}), (is_risky_clean, {})], ids=["source", "loop"])
+async def test_a_refused_answer_keeps_the_other_answers_of_a_row_with_a_loop(store, gate, flag, early, approval, order):
+    steps = [polish, is_clean, approve_clean, publish_clean, gate, confirm_text, use_sure, summarize]
+    table = _table(store, *steps[::order], runner=AsyncRunner(), entrypoint="polish")
+    await table.insert(doc_id="d1", text="one", approval="first", **flag, **early)
+    await table.update("d1", approval="ok")
+    polished = CALLS["polish"]
+
+    receipt = await table.update("d1", sure="late", **approval)
+
+    row, expected = table.get("d1"), approval.get("approval", "ok")
+    assert (receipt.status, row["approval"], row["published"]) == (RowStatus.COMPLETE, expected, f"clean one: {expected}")
+    assert (row["sure"], row["confirmed"], row["summary"]) == (None, None, f"clean one: {expected}, unconfirmed")
+    assert (CALLS["polish"], table.waiting()) == (polished, ())
+
+
+@pytest.mark.parametrize("order", [1, -1])
+async def test_a_refused_answer_leaves_a_row_with_a_loop_waiting_for_its_open_question(store, order):
+    steps = [polish, is_clean, draft_clean, approve_draft, publish, is_flagged, confirm_text, use_sure]
+    table = _table(store, *steps[::order], runner=AsyncRunner(), entrypoint="polish")
+    await table.insert(doc_id="d1", text="one", flag=False)
+    polished = CALLS["polish"]
+
+    receipt = await table.update("d1", sure="late")
+    row = table.get("d1")
+    assert (receipt.status, receipt.pause.response_key, row["draft"]) == (RowStatus.WAITING, "approval", "draft of clean one")
+    assert (row["sure"], row["confirmed"], len(table.waiting()), CALLS["polish"]) == (None, None, 1, polished)
+
+    receipt = await table.update("d1", sure="late", approval="yes")
+    row = table.get("d1")
+    assert (receipt.status, row["approval"], row["published"]) == (RowStatus.COMPLETE, "yes", "draft of clean one: yes")
+    assert (row["sure"], row["confirmed"], table.waiting(), CALLS["polish"]) == (None, None, (), polished)
+
+
+@pytest.mark.parametrize("order", [1, -1])
+@pytest.mark.parametrize("early", [True, False], ids=["answered early", "closed after the answer"])
+async def test_a_source_that_opens_a_gate_after_a_loop_keeps_the_stored_answer(store, early, order):
+    table = _table(store, *[polish, is_clean, is_risky_clean, confirm_text, use_sure][::order], runner=AsyncRunner(), entrypoint="polish")
+    await table.insert(doc_id="d1", text="one" if early else "risky", sure="yes")
+    if not early:
+        await table.update("d1", text="one")
+    assert table.get("d1")["sure"] == "yes"
+
+    receipt = await table.rederive_row("d1", text="risky two")
+    row = table.get("d1")
+    assert (receipt.status, row["clean"], row["sure"], row["confirmed"]) == (RowStatus.COMPLETE, "clean risky two", "yes", "confirmed yes")
+
+    await table.update("d1", text="one")
+    await table.rederive_row("d1", text="one")
+    assert (table.get("d1")["sure"], table.get("d1")["confirmed"]) == (None, None)
+
+
+@pytest.mark.parametrize("order", [1, -1])
+async def test_a_source_that_opens_a_gate_after_a_loop_with_a_question_keeps_both_answers(store, order):
+    steps = [revise, judge, is_good, is_risky_version, confirm_version, use_sure]
+    table = _table(store, *steps[::order], runner=AsyncRunner(), entrypoint="revise")
+    await table.insert(doc_id="d1", text="one", verdict="bye", sure="early")
+
+    await table.rederive_row("d1", text="risky")
+
+    row = table.get("d1")
+    assert (row["version"], row["verdict"], row["sure"], row["confirmed"]) == ("risky bye", "bye", "early", "confirmed early")
 
 
 async def test_a_closed_gate_that_reads_a_column_takes_no_answer(store):

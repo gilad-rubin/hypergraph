@@ -910,19 +910,46 @@ class Provenance:
         shown = {**values, **{name: value for name, value in stored.items() if name not in answers}}
         return self.node_provenance(question, values) != self.node_provenance(question, shown)
 
-    def turned_off_answers(self, values: Mapping[str, object], existing: Mapping[str, object]) -> set[str]:
+    def turned_off_answers(self, values: Mapping[str, object], existing: Mapping[str, object], fresh: bool = False) -> set[str]:
         """The answers in ``values`` to questions that the row's gates turned off, and that no change in ``values`` can turn on.
-        The gate that ends a loop turns off no question: the loop's steps ran before it, and what follows the loop reads them."""
-        values = {**self.stored_values(existing), **values}
+        The gate that ends a loop turns off no question: the loop's steps ran before it, and what follows the loop reads them.
+        A ``fresh`` run takes the stored answers, so there a loop that reads something else now can turn a question on; another
+        write asks such a question again."""
+        stored = self.stored_values(existing)
+        values = {**stored, **values}
         ended = self._turned_off_steps(self.graph, existing)
         off = self._turned_off_steps(self.graph, existing, {name for name in ended if self._is_in_loop(name, self.graph)})
         questions = {column.name: self.column_producers(column)[0] for column in self._answer_columns() if column.name in values}
+
+        def is_unchanged(step: HyperNode) -> bool:
+            if step.name not in ended:
+                return self._is_recorded_for(step, values, existing)
+            return not fresh or step.name in off or self.node_provenance(step, values) == self.node_provenance(step, stored)
+
         return {
             name
             for name, question in questions.items()
-            if question.name in off
-            and all(step.name in ended or self._is_recorded_for(step, values, existing) for step in self._upstream_nodes(question, self.graph))
+            if question.name in off and all(is_unchanged(step) for step in self._upstream_nodes(question, self.graph))
         }
+
+    def refusal_graph(self, taken: Collection[str], refused: Collection[str], existing: Mapping[str, object]) -> tuple[Graph, set[str]]:
+        """What is left to run when a write changes only answers and the row's gates turned off the questions of ``refused``: the
+        steps after the ``taken`` answers and after a refused one that the row still stores, without those that stay turned off.
+        Also the columns that only such turned-off steps make."""
+        nodes = self.graph.nodes
+        questions = {column.name: self.column_producers(column)[0].name for column in self._answer_columns()}
+        changing = self.node_names_downstream({questions[name] for name in taken})
+        after_refused = self.node_names_downstream({questions[name] for name in refused})
+        replaced = self.node_names_downstream({questions[name] for name in refused if not self.column_is_null(existing.get(name))})
+        gates = [node for name, node in nodes.items() if node.is_gate and name not in changing]
+        decisions = {output: existing.get(output) for gate in gates for output in gate.data_outputs}
+        looped = {name for name in nodes if name not in after_refused and self._is_in_loop(name, self.graph)}
+        off = self._turned_off_steps(self.graph, decisions, looped)
+        selected = changing | replaced
+        graph = Graph([node for name, node in nodes.items() if name in selected - off], name=f"{self.spec.name}__answer")
+        made = {output for name, node in nodes.items() if name not in off for output in node.data_outputs}
+        cleared = {output for name in selected & off for output in nodes[name].data_outputs} - made
+        return self._rebind(graph, {**self.components, **self.graph._bound}), cleared
 
     def _is_recorded_for(self, node: HyperNode, values: Mapping[str, object], existing: Mapping[str, object]) -> bool:
         """Whether every column ``node`` has on the row was derived from ``values``."""

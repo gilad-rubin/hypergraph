@@ -1120,12 +1120,18 @@ class WritePlanner:
         answer_names: set[str],
         write_gen: int,
         child_gens: ChildGenerations,
+        refused: Collection[str] = (),
     ) -> Generator[RunGraph, Any, RowReceipt]:
         identity_value = item[self._identity]
-        graph = self._provenance.answer_graph(answer_names)
-        inputs = self.run_inputs(graph, self._answer_inputs(graph, item, existing, answer_names), identity_value)
+        cleared: set[str] = set()
+        if refused:
+            graph, cleared = self._provenance.refusal_graph(answer_names, refused, existing)
+        else:
+            graph = self._provenance.answer_graph(answer_names)
+        taken = self._answer_inputs(graph, item, existing, answer_names)
+        inputs = self.run_inputs(graph, {name: value for name, value in taken.items() if name not in cleared}, identity_value)
         try:
-            result = yield RunGraph(graph, inputs)
+            result = (yield RunGraph(graph, inputs)) if graph.nodes else {}
         except Exception as error:
             if self._on_error == "raise":
                 raise
@@ -1137,7 +1143,7 @@ class WritePlanner:
                 error=f"{type(error).__name__}: {error}",
             )
 
-        rerun = {output for node in graph.nodes.values() for output in node.data_outputs}
+        rerun = {output for node in graph.nodes.values() for output in node.data_outputs} | cleared
         outputs = {
             column.name: normalize_value(existing[column.name])
             for column in self._provenance.derived_columns()
@@ -1164,6 +1170,9 @@ class WritePlanner:
         fan_outs = self._rows.recorded_fan_out_stamps(existing)
         outputs.update(_run_values(result))
         pause = _run_pause(result)
+        if pause is None and refused and RowStatus.of_stored(existing) is RowStatus.WAITING:
+            waiting_for, _ = deserialize_question(existing["_question"])
+            pause = None if waiting_for.response_key in answer_names else waiting_for
         computed = self._rows.provenances_for_values({**item, **outputs}, pause)
         provenances = {name: stamp for name, stamp in {**computed, **recorded}.items() if stamp is not None}
         if pause is not None:
@@ -1212,13 +1221,14 @@ class WritePlanner:
             item = {**item, **self._provenance.fan_out_sources(item, existing, parent=identity_value)}
         except ChildItemsError as error:
             return self._refused_items(item, write_gen, error, existing, outcome)
-        refused = set() if existing is None else self._provenance.turned_off_answers(item, existing) & provided_names
+        refused = set() if existing is None else self._provenance.turned_off_answers(item, existing, fresh) & provided_names
         item = {name: value for name, value in item.items() if name not in refused} | ({} if fresh else dict.fromkeys(refused))
         source_inputs = self._source_inputs(item)
         plan = self.classify_write(item, provided_names, existing)
         taken_names = provided_names - refused
-        if refused and isinstance(plan, ResumeAnswers):
-            plan, taken_names = ReconcileColumns(plan.row, parent_skipped=False), set(item) - refused
+        taken_answers = set(plan.answers) - refused if refused and isinstance(plan, ResumeAnswers) else None
+        if taken_answers is not None:
+            plan = ReconcileColumns(plan.row, parent_skipped=False)
         if fresh:
             # A forced re-derive reuses nothing stored: the whole graph runs.
             plan = FullDerive(plan.row, parent_skipped=False)
@@ -1244,6 +1254,8 @@ class WritePlanner:
 
             if isinstance(plan, ReconcileColumns):
                 receipt = yield from self._reconciled_parent(item, source_inputs, provided_names, plan, outcome, write_gen, child_gens, before)
+                if receipt is None and taken_answers is not None:
+                    receipt = yield from self._resume_answer(item, source_inputs, plan.row, taken_answers, write_gen, child_gens, refused)
                 if receipt is not None:
                     return receipt
 

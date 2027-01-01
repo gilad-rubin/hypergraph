@@ -568,8 +568,9 @@ was recreated, so they are not links.
 - **HyperTable: a row no longer takes an answer to a question it does not ask.** When a row waited and one `update()` brought
   the reply together with a new value of a source that the question reads, the old reply was stored beside the new value. The
   question is now asked again. An answer to a question that a gate turned off was stored too, and `rederive_row()` used it.
-  Such an answer is now left out, and what was made from an earlier one is cleared. An answer given with `insert()` of a new
-  row counts as before, and so does an answer in or after a loop that ended.
+  Such an answer is now left out, and what was made from an earlier one is cleared, while the row keeps its other answers and
+  runs no step before them again. An answer given with `insert()` of a new row counts as before, and so does an answer in or
+  after a loop that ended. `rederive_row()` with a new source uses a stored answer whose gate the new source opens.
 
 - **HyperTable: a write that runs several gates, or a gate with several child tables, keeps what each run returned.** The
   second run of one write replaced what the first had returned for steps not stored yet. With two `map_over` child tables
