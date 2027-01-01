@@ -1712,6 +1712,79 @@ async def test_a_gate_that_asks_nothing_keeps_its_step_beside_a_question_that_is
     assert (table.get("d1")["title"], table.get("d1")["approval"], table.waiting()) == ("Two", "yes again", ())
 
 
+@interrupt(answer_name="wording")
+def ask_wording(text: str) -> Approval:
+    return Approval(prompt=text)
+
+
+@ifelse(when_true="ask_wording", when_false=END)
+def is_worded(worded: bool) -> bool:
+    return worded
+
+
+@pytest.mark.parametrize("order", ["012345", "543210", "453012"])
+@pytest.mark.parametrize(
+    ("first", "change", "published"),
+    [
+        ({"worded": True, "approval": "yes", "wording": "short"}, {"text": "two", "approval": "mine"}, "draft v2: mine: 0"),
+        ({"worded": False, "approval": "yes"}, {"text": "two", "approval": "mine", "worded": True}, "draft v2: mine: 0"),
+        ({"worded": True, "approval": "yes", "wording": "short"}, {"text": "one "}, "draft v1: yes: 0"),
+        ({"worded": False}, {"text": "one ", "approval": "mine", "worded": True}, "draft v1: mine: 0"),
+    ],
+    ids=["new answer", "gate turns on", "stored answer", "reply to an unchanged draft"],
+)
+async def test_an_answer_the_row_takes_is_kept_when_a_gated_question_beside_it_asks(store, first, change, published, order):
+    steps = _in_order([clean_text, write_cleaned_draft, approve_draft, publish_counted, is_worded, ask_wording], order)
+    table = _table(store, *steps, runner=AsyncRunner())
+    await table.insert(doc_id="d1", text="one", **first)
+
+    receipt = await table.update("d1", **change)
+    assert (receipt.pause.response_key, table.get("d1")["published"]) == ("wording", published)
+
+    receipt = await table.update("d1", wording="long")
+    row = table.get("d1")
+    assert (receipt.status, row["published"], row["approval"], row["wording"]) == (
+        RowStatus.COMPLETE,
+        published,
+        change.get("approval", "yes"),
+        "long",
+    )
+    assert table.status().is_fresh
+
+
+@pytest.mark.parametrize("order", ["012345", "543210", "450123"])
+async def test_a_gate_that_reads_an_answer_the_row_takes_runs_before_another_gates_question(store, order):
+    @ifelse(when_true="publish_draft", when_false=END)
+    def is_approved(approval: str) -> bool:
+        return approval != "no"
+
+    steps = _in_order([write_draft, approve_draft, is_approved, publish_draft, is_worded, ask_wording], order)
+    table = _table(store, *steps, runner=AsyncRunner())
+    await table.insert(doc_id="d1", text="one", worded=True, approval="yes", wording="short")
+
+    receipt = await table.update("d1", text="two", approval="mine")
+    assert (receipt.pause.response_key, table.get("d1")["published"]) == ("wording", "published draft v2")
+
+    await table.update("d1", wording="long")
+    row = table.get("d1")
+    assert (row["approval"], row["published"], row["wording"], table.waiting()) == ("mine", "published draft v2", "long", ())
+
+
+@pytest.mark.parametrize("order", ["012345", "543210", "345012"])
+async def test_a_reply_to_a_draft_that_changed_is_asked_again_after_the_gate_beside_it(store, order):
+    steps = _in_order([clean_text, write_cleaned_draft, approve_draft, is_quoted, quote_text, quote_station], order)
+    table = _table(store, *steps, runner=AsyncRunner())
+    await table.insert(doc_id="d1", text="one", station="north", quoted=True)
+
+    receipt = await table.update("d1", text="two", approval="old")
+    row = table.get("d1")
+    assert (receipt.pause.value.prompt, row["approval"], row["quote"]) == ("draft v2", None, "quote of two")
+
+    await table.update("d1", approval="new")
+    row = table.get("d1")
+    assert (row["approval"], row["quote"], table.waiting()) == ("new", "quote of two", ())
+
+
 @pytest.mark.parametrize("order", ["012345", "543210", "240513"])
 async def test_a_gate_inside_another_gates_slice_leaves_the_steps_outside_both_alone(store, order):
     @ifelse(when_true="label", when_false="is_first_version")

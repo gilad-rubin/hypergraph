@@ -277,6 +277,7 @@ class ReconcileState:
     step runs; ``None`` until then. ``blocked`` are the steps only a run of the
     whole graph can run: when ``is_final``, no such run follows, so they stop
     the reconcile once one has to run, not already when one may have to.
+    ``postponed`` are the questions moved after the steps that do not need their answers.
     """
 
     spec: TableSpec
@@ -296,6 +297,7 @@ class ReconcileState:
     routed_executed: frozenset[str] = frozenset()
     slices: tuple[Graph, ...] | None = None
     blocked: frozenset[str] = frozenset()
+    postponed: frozenset[str] = frozenset()
     is_final: bool = False
     #: The row was derived under today's child recipe: a node it recorded no provenance for is judged by its inputs.
     recorded_under_today: bool = False
@@ -1132,6 +1134,10 @@ class Provenance:
                         return current, ReconcileUnavailable()
                     current = planned
                     continue
+                postponed = self._postpone_question(current, node)
+                if postponed is not None:
+                    current = postponed
+                    continue
                 return self._run_or_route(
                     current,
                     RunNode(
@@ -1234,9 +1240,8 @@ class Provenance:
         """``state`` with the gates' slices this write runs. ``None`` when only a run of the whole graph makes every step run
         once, on what the row is going to store. Asked before the first step runs, so none runs here and again with the whole graph.
         Steps outside the slices run first: a slice holds everything its gates lead to, so none of them reads one. A slice also
-        holds every gate that leads to a step another of its gates chooses, or to another producer of a column it makes. A question
-        and what follows it run last, after any slice that may not ask its own: a pause ends the write, and the answer runs only
-        what follows the question."""
+        holds every gate that leads to a step another of its gates chooses, or to another producer of a column it makes. A slice
+        with a question runs after those without: a pause ends the write, and the answer runs only what follows the question."""
         graph, values = state.graph, _thaw(state.values)
         gates = [node for node in graph.nodes.values() if node.is_gate]
         reach = {gate.name: self.node_names_downstream({gate.name}, graph) for gate in gates}
@@ -1275,6 +1280,7 @@ class Provenance:
         slices = [routed for group in groups if (routed := self.routed_graph(group, graph, state.spec.name)) is not None]
         if len(slices) < len(groups):
             return None
+        slices.sort(key=lambda routed: any(node.is_interrupt for node in routed.nodes.values()))
         remade = {output for name in changing for output in graph.nodes[name].data_outputs}
         running = {name for name in changing if name in stale or remade.intersection(graph.nodes[name].inputs)}
         alone = running.difference(*(routed.nodes for routed in slices))
@@ -1293,17 +1299,27 @@ class Provenance:
         run_order = dict.fromkeys(changing, 1)
         for place, routed in enumerate(slices, start=2):
             run_order.update(dict.fromkeys(routed.nodes, place))
-        questions = {name for name in running if graph.nodes[name].is_interrupt}
-        for asked in (questions, questions & alone):
-            asking = self.node_names_downstream(asked, graph)
-            asking.update(*(routed.nodes for routed in slices if asking & set(routed.nodes)))
-            run_order.update({name: run_order[name] + len(slices) + 2 for name in asking & run_order.keys()})
         unsettled = sorted(state.nodes[state.node_index :], key=lambda node: (run_order.get(node.name, 0), depth.get(node.name, 0)))
         nodes = (*state.nodes[: state.node_index], *unsettled)
         reads = [self.node_params(node) for node in (*nodes, *(boundary for boundary, _ in self._boundaries(state))) if node.name in run_order]
         if any(self.lacks_fan_out_list(names, values, state.spec) for names in (*reads, *(routed.inputs.all for routed in slices))):
             return None
         return replace(state, nodes=nodes, slices=tuple(slices), blocked=frozenset(blocked))
+
+    def _postpone_question(self, state: ReconcileState, question: HyperNode) -> ReconcileState | None:
+        """``state`` with a question no gate decides, which is about to ask, after every step that needs no answer to it or to one
+        postponed before. ``None`` when none of those is left. Only the question's turn shows that it takes no answer."""
+        slices = state.slices or ()
+        if not question.is_interrupt or question.name in state.blocked or any(question.name in routed.nodes for routed in slices):
+            return None
+        postponed = state.postponed | {question.name}
+        held = self.node_names_downstream(postponed, state.graph)
+        held.update(*(routed.nodes for routed in slices if held & set(routed.nodes)))
+        remaining = state.nodes[state.node_index :]
+        if all(node.name in held for node in remaining):
+            return None
+        unsettled = sorted(remaining, key=lambda node: node.name in held)
+        return replace(state, nodes=(*state.nodes[: state.node_index], *unsettled), postponed=postponed)
 
     def _answers_a_remade_question(self, state: ReconcileState, running: Collection[str]) -> bool:
         """Whether this write answers a question the row has already, and runs a step before it again: the answer is not for what

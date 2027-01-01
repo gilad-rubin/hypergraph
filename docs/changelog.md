@@ -557,8 +557,10 @@ was recreated, so they are not links.
 
 - **HyperTable: a question that is asked again no longer empties the columns made beside it.** An `update()` that changed
   what a question is about could ask before it ran the other steps that the change reaches. The row then lost what those
-  steps had made, a gated column for example, and the answer did not bring it back. The steps that the
-  question has nothing to do with now run before it, so what they make is stored while the row waits and after the answer.
+  steps had made, a gated column for example, and the answer did not bring it back. A question now asks after the
+  steps that no gate decides and the gates that lead to no question, except those that need an answer still missing. What
+  these make, and each answer the row takes or keeps, is stored while the row waits and after the answer. Two gates that
+  each may ask still run one after the other: when the first asks, the step that the second would choose does not run.
 
 - **HyperTable: a write that runs several gates, or a gate with several child tables, keeps what each run returned.** The
   second run of one write replaced what the first had returned for steps not stored yet. With two `map_over` child tables
