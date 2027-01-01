@@ -1234,8 +1234,9 @@ class Provenance:
         """``state`` with the gates' slices this write runs. ``None`` when only a run of the whole graph makes every step run
         once, on what the row is going to store. Asked before the first step runs, so none runs here and again with the whole graph.
         Steps outside the slices run first: a slice holds everything its gates lead to, so none of them reads one. A slice also
-        holds every gate that leads to a step another of its gates chooses, or to another producer of a column it makes. Where a
-        split column or a step that waits needs no run of the whole graph, a question runs last: its pause ends the write."""
+        holds every gate that leads to a step another of its gates chooses, or to another producer of a column it makes. A question
+        and what follows it run last, after any slice that may not ask its own: a pause ends the write, and the answer runs only
+        what follows the question."""
         graph, values = state.graph, _thaw(state.values)
         gates = [node for node in graph.nodes.values() if node.is_gate]
         reach = {gate.name: self.node_names_downstream({gate.name}, graph) for gate in gates}
@@ -1292,8 +1293,9 @@ class Provenance:
         run_order = dict.fromkeys(changing, 1)
         for place, routed in enumerate(slices, start=2):
             run_order.update(dict.fromkeys(routed.nodes, place))
-        if avoids_whole_run:
-            asking = self.node_names_downstream({name for name in running if graph.nodes[name].is_interrupt}, graph)
+        questions = {name for name in running if graph.nodes[name].is_interrupt}
+        for asked in (questions, questions & alone):
+            asking = self.node_names_downstream(asked, graph)
             asking.update(*(routed.nodes for routed in slices if asking & set(routed.nodes)))
             run_order.update({name: run_order[name] + len(slices) + 2 for name in asking & run_order.keys()})
         unsettled = sorted(state.nodes[state.node_index :], key=lambda node: (run_order.get(node.name, 0), depth.get(node.name, 0)))

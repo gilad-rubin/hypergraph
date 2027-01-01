@@ -1596,6 +1596,122 @@ async def test_a_gate_keeps_the_first_answer_while_the_row_waits_for_the_second(
     assert table.get("d1")["published"] == "draft v1: yes, sure"
 
 
+@node(output_name="quote")
+def quote_text(text: str) -> str:
+    return f"quote of {text}"
+
+
+@node(output_name="quote")
+def quote_station(station: str) -> str:
+    return f"quote of {station}"
+
+
+@ifelse(when_true="quote_text", when_false="quote_station")
+def is_quoted(quoted: bool) -> bool:
+    return quoted
+
+
+@node(output_name="headline")
+def headline_text(text: str) -> str:
+    return f"headline of {text}"
+
+
+@node(output_name="headline")
+def headline_station(station: str) -> str:
+    return f"headline of {station}"
+
+
+@ifelse(when_true="headline_text", when_false="headline_station")
+def is_headlined(headlined: bool) -> bool:
+    return headlined
+
+
+BESIDE_A_QUESTION = {
+    "a step with no gate": [make_title],
+    "a gate": [is_quoted, quote_text, quote_station],
+    "two gates": [is_quoted, quote_text, quote_station, is_headlined, headline_text, headline_station],
+}
+
+
+def _made_beside(row, steps):
+    made = {
+        "title": row["text"].title(),
+        "quote": f"quote of {row['text'] if row.get('quoted') else row['station']}",
+        "headline": f"headline of {row['text']}",
+    }
+    return {name: made[name] for step in steps if not step.is_gate for name in step.data_outputs}
+
+
+@pytest.mark.parametrize("change", [{}, {"quoted": False}], ids=["same branch", "other branch"])
+@pytest.mark.parametrize("beside", BESIDE_A_QUESTION)
+@pytest.mark.parametrize("order", ["question first", "question last", "reversed"])
+async def test_a_question_that_is_asked_again_keeps_what_the_steps_beside_it_made(store, beside, change, order):
+    asking, others = [clean_text, write_cleaned_draft, approve_draft], BESIDE_A_QUESTION[beside]
+    steps = {"question first": [*asking, *others], "question last": [*others, *asking], "reversed": [*asking, *others][::-1]}[order]
+    flags = {name: True for name in ("quoted", "headlined") if any(name in step.inputs for step in others)}
+    table = _table(store, *steps, runner=AsyncRunner())
+    await table.insert(doc_id="d1", text="one", station="north", **flags)
+    await table.update("d1", approval="yes")
+
+    receipt = await table.update("d1", text="two", **{name: value for name, value in change.items() if name in flags})
+    waiting = table.get("d1")
+    made = _made_beside(waiting, others)
+    assert (receipt.pause.value.prompt, waiting["draft"], waiting["approval"]) == ("draft v2", "draft v2", None)
+    assert made.items() <= waiting.items()
+
+    receipt = await table.update("d1", approval="yes again")
+    row = table.get("d1")
+    assert (receipt.status, row["draft"], row["approval"]) == (RowStatus.COMPLETE, "draft v2", "yes again")
+    assert made.items() <= row.items()
+    assert table.status().is_fresh
+
+
+@pytest.mark.parametrize("order", ["01234", "43210", "34012"])
+async def test_a_gate_that_reads_the_answer_waits_for_it_beside_another_gate(store, order):
+    @ifelse(when_true="publish_draft", when_false="publish_station")
+    def is_approved(approval: str) -> bool:
+        CALLS["approved"] += 1
+        return approval == "yes"
+
+    @node(output_name="published")
+    def publish_station(station: str) -> str:
+        return f"nothing from {station}"
+
+    steps = _in_order([write_draft, approve_draft, is_approved, publish_draft, publish_station], order)
+    table = _table(store, *steps, runner=AsyncRunner())
+    await table.insert(doc_id="d1", text="one", station="north")
+    await table.update("d1", approval="yes")
+    assert table.get("d1")["published"] == "published draft v1"
+    CALLS["approved"] = 0
+
+    await table.update("d1", text="two")
+    assert (len(table.waiting()), CALLS["approved"], table.get("d1")["published"]) == (1, 0, None)
+
+    await table.update("d1", approval="no")
+    assert (table.get("d1")["published"], CALLS["approved"]) == ("nothing from north", 1)
+
+
+@pytest.mark.parametrize("order", ["01234", "43210", "24013"])
+async def test_a_gate_that_asks_nothing_keeps_its_step_beside_a_question_that_is_asked_again(store, order):
+    @interrupt(answer_name="wording")
+    def ask_wording(text: str) -> Approval:
+        return Approval(prompt=text)
+
+    @ifelse(when_true="ask_wording", when_false="make_title")
+    def is_worded(worded: bool) -> bool:
+        return worded
+
+    table = _table(store, *_in_order([write_draft, approve_draft, is_worded, ask_wording, make_title], order), runner=AsyncRunner())
+    await table.insert(doc_id="d1", text="one", worded=False)
+    await table.update("d1", approval="yes")
+
+    receipt = await table.update("d1", text="two")
+    assert (receipt.pause.response_key, table.get("d1")["title"]) == ("approval", "Two")
+
+    await table.update("d1", approval="yes again")
+    assert (table.get("d1")["title"], table.get("d1")["approval"], table.waiting()) == ("Two", "yes again", ())
+
+
 @pytest.mark.parametrize("order", ["012345", "543210", "240513"])
 async def test_a_gate_inside_another_gates_slice_leaves_the_steps_outside_both_alone(store, order):
     @ifelse(when_true="label", when_false="is_first_version")

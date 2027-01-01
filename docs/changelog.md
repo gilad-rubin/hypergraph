@@ -555,6 +555,11 @@ was recreated, so they are not links.
   turned-off steps return, and gets the `None` that a step returned. A branch records the same stamp, so its second
   `sync()` runs nothing. A row stored by an earlier version gets the new stamp with its next `update()`.
 
+- **HyperTable: a question that is asked again no longer empties the columns made beside it.** An `update()` that changed
+  what a question is about could ask before it ran the other steps that the change reaches. The row then lost what those
+  steps had made, a gated column for example, and the answer did not bring it back. The steps that the
+  question has nothing to do with now run before it, so what they make is stored while the row waits and after the answer.
+
 - **HyperTable: a write that runs several gates, or a gate with several child tables, keeps what each run returned.** The
   second run of one write replaced what the first had returned for steps not stored yet. With two `map_over` child tables
   behind one gate, the step that wrote their source ran again for each, and each table could hold another version of it.
