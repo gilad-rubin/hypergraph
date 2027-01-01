@@ -407,7 +407,9 @@ class HyperTable:
                 self._graph = self._graph.bind(root_bindings)
         else:
             self._graph = graph
-        self._excluded = resolve_exclusions(self._graph, self._map_over_nodes, identity=identity, name=name, exclude=exclude_names(exclude))
+        self._excluded = resolve_exclusions(
+            self._graph, self._map_over_nodes, identity=identity, name=name, exclude=exclude_names(exclude), bound=self._components
+        )
         self._spec: TableSpec | None = None
         self._analyzed = False
         self._column_graphs: dict[int, Any] = {}

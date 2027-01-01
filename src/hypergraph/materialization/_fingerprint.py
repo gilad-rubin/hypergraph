@@ -470,13 +470,13 @@ def as_stored(value: object, arrow_type: pa.DataType | None) -> object:
         return value
 
 
-DigestKind = Literal["value", "none", "opaque", "skipped"]
+DigestKind = Literal["value", "none", "opaque", "skipped", "omitted", "unknown"]
 
 
 @dataclass(frozen=True, slots=True)
 class ValueDigest:
-    """What a row keeps of a value it does not store. ``none``: the step returned ``None``. ``skipped``: a gate turned it off.
-    ``opaque``: nothing can compare its type, so the fingerprint is random and equals no other."""
+    """What a row keeps of a value it does not store. ``none``: it was ``None``. ``skipped``: a gate turned its step off.
+    ``omitted``: the mapped item left the field out. ``opaque``: no two can be compared. ``unknown``: never stored."""
 
     kind: DigestKind
     fingerprint: str
@@ -487,8 +487,10 @@ class ValueDigest:
 
 NONE_DIGEST = ValueDigest("none", compute_payload_hash("none"))
 SKIPPED_DIGEST = ValueDigest("skipped", "0" * 64)
-_FIXED_DIGESTS = {digest.kind: digest for digest in (NONE_DIGEST, SKIPPED_DIGEST)}
-_DIGEST_STAMP = re.compile(r"u1\.([0-9a-f]{64})\.(value|none|opaque|skipped)\.([0-9a-f]{64})")
+OMITTED_DIGEST = ValueDigest("omitted", compute_payload_hash("omitted"))
+UNKNOWN_DIGEST = ValueDigest("unknown", "0" * 64)
+_FIXED_DIGESTS = {digest.kind: digest for digest in (NONE_DIGEST, SKIPPED_DIGEST, OMITTED_DIGEST)}
+_DIGEST_STAMP = re.compile(r"u1\.([0-9a-f]{64})\.(value|none|opaque|skipped|omitted)\.([0-9a-f]{64})")
 
 
 @dataclass(frozen=True, slots=True)
@@ -523,6 +525,11 @@ def digest_value(value: object) -> ValueDigest:
     except Exception:
         return ValueDigest("opaque", secrets.token_hex(32))
     return ValueDigest("value", content.hexdigest())
+
+
+def is_same_value(value: object, recorded: ValueDigest, arrow_type: pa.DataType | None) -> bool:
+    """Whether a value made again is the one ``recorded`` was taken of. Nothing tells it of a type that cannot be compared."""
+    return digest_again(value, recorded, arrow_type) == recorded
 
 
 def digest_again(value: object, recorded: ValueDigest, arrow_type: pa.DataType | None) -> ValueDigest:

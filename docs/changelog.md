@@ -11,8 +11,16 @@ was recreated, so they are not links.
   read the value and no row holds it, in a root or a child table (`exclude=["page.scan"]`). The row keeps a fingerprint, so
   an unrelated write runs nothing, and a step that needs the value again has it made again once. If it comes out
   differently and a kept column was made from the earlier one, the write raises the new `ReplayMismatchError` and changes
-  nothing. Mapped-item fields cannot be left out yet.
+  nothing.
   See [Leaving out a step's output](08-hypertable/api-reference.md#leaving-out-a-steps-output).
+
+- **HyperTable: leave out a field of the items that a step returns for `map_over`**, such as `exclude=["page_picture"]` or
+  `exclude=["page.page_picture"]`. Each child row keeps a fingerprint. A changed child step that does not read the field runs
+  without the step behind the dict, and one that reads it has that step run once per document. The field has to come out the
+  same, checked before any child step runs: otherwise the write raises `ReplayMismatchError`, and under `on_error="store"`
+  only the child rows that differ become error rows. A field that an item leaves out stays apart from one that is `None`.
+  Fields of a dict that each row brings, the identity and `lineage=` fields are refused.
+  See [A field of the mapped items](08-hypertable/api-reference.md#a-field-of-the-mapped-items).
 
 - **HyperTable: `as_table(..., keep_history=True)` keeps every version of every row**, child rows included, in a
   `SqliteTableStore`. `get(id, as_of=3)` and `rows(as_of=3)` read the table as version 3 left it, `versions(since=cursor)`
@@ -1144,6 +1152,12 @@ was recreated, so they are not links.
   and `client.rerun()` accepts it. (#496)
 
 ### Changed
+
+- **HyperTable: a step of the table's own graph that reads the dict another step returns for `map_over` no longer runs the
+  whole graph.** No row stores that dict, so the step behind it runs again alone, once, and `rederive()` of such a column works.
+  The dict has to have the keys and the fields that the child rows hold. When it does not, the write raises
+  `ReplayMismatchError` and changes nothing, where it used to derive the whole row again: `rederive_row()` does that.
+  See [A step that reads the whole dict](08-hypertable/api-reference.md#a-step-that-reads-the-whole-dict).
 
 - **Breaking, HyperTable: the step a `map_over(..., identity=...)` maps over returns a dict, not a list.** Each key is one
   child row's identity and each value its item, so the item no longer needs a field for it. The key's annotated type is

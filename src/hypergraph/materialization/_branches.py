@@ -22,11 +22,13 @@ from hypergraph.materialization._branch_registry import (
 )
 from hypergraph.materialization._commit import dedup_child_rows, dedup_rows, require_stored_key_type, write_generation
 from hypergraph.materialization._exclude import DigestedValue
-from hypergraph.materialization._fingerprint import NONE_DIGEST, ColumnStamp, recorded_values
+from hypergraph.materialization._fingerprint import NONE_DIGEST, OMITTED_DIGEST, ColumnStamp, ValueDigest, recorded_values
 from hypergraph.materialization._indexes import BranchIndexBinding, IndexPolicy
 from hypergraph.materialization._provenance import (
     FanOutSource,
+    MadeItems,
     Provenance,
+    RebuildChildren,
     normalize_child_items,
     normalize_value,
     split_boundary_provenance,
@@ -473,12 +475,15 @@ class MaterializationBranch:
         return self._record.grains[grain_key].columns[logical].physical
 
     def _logical_values(self, grain: _LogicalGrain, grain_key: str, row: Mapping[str, Any]) -> dict[str, Any]:
-        """A row's values by logical name. One whose readers hashed its digest is a ``DigestedValue``, also where the row has none."""
+        """A row's values by logical name. One whose readers hashed its digest is a ``DigestedValue``, also where the row has none.
+        A field that its mapped item left out is absent."""
         values: dict[str, Any] = {}
         for logical in grain.column_lineages:
             physical = self._physical_name(grain_key, logical)
             value = normalize_value(row.get(physical))
             stamp = ColumnStamp.parse(row.get(f"{PROVENANCE_PREFIX}{physical}"))
+            if stamp is not None and stamp.digest == OMITTED_DIGEST:
+                continue
             if stamp is not None and stamp.digest is not None:
                 values[logical] = DigestedValue(stamp.digest) if value is None else DigestedValue(stamp.digest, value)
             elif value is not None:
@@ -627,16 +632,49 @@ class MaterializationBranch:
             if additions:
                 self._root._store.evolve_schema(spec.name, additions)
 
-    @staticmethod
-    def _source_item(grain: _LogicalGrain, grain_key: str, plan: BranchRecord, row: Mapping[str, Any]) -> dict[str, Any]:
-        item: dict[str, Any] = {}
+    def _source_item(self, grain: _LogicalGrain, row: Mapping[str, object]) -> dict[str, object]:
+        """The mapped item that a child row came from, as far as the row tells."""
+        values = self._logical_values(grain, grain.key, row)
+        item: dict[str, object] = {}
         for column in grain.spec.columns:
             if column.role not in ("identity", "source"):
                 continue
-            physical = plan.grains[grain_key].columns[column.name].physical
-            if physical in row:
-                item[column.name] = normalize_value(row[physical])
+            physical = self._physical_name(grain.key, column.name)
+            stamp = ColumnStamp.parse(row.get(f"{PROVENANCE_PREFIX}{physical}"))
+            if physical in row and (stamp is None or stamp.digest != OMITTED_DIGEST):
+                item[column.name] = values.get(column.name)
         return item
+
+    def _find_needed_fields(self, grain: _LogicalGrain, rows: list[dict[str, object]]) -> dict[object, dict[str, ValueDigest]]:
+        """By child identity, the item fields that the branch's steps may read and the row does not hold: they were left out of
+        the table when the row was derived."""
+        provenance, graph = self._layout.provenance, grain.spec.child_graph
+        needed: dict[object, dict[str, ValueDigest]] = {}
+        for row in rows:
+            values = self._logical_values(grain, grain.key, row)
+            fields = {column.name: values.get(column.name) for column in provenance.item_columns(grain.spec)}
+            missing = {name: value.digest for name, value in fields.items() if isinstance(value, DigestedValue) and value.is_missing}
+            if not missing:
+                continue
+            stale = set(self._stale_columns(grain, grain.key, row))
+            makers = {node.name for node in graph.nodes.values() if stale.intersection(node.data_outputs)}
+            read = {name for step in provenance.node_names_downstream(makers, graph) for name in graph.nodes[step].inputs}
+            if found := {name: digest for name, digest in missing.items() if name in read}:
+                needed[values[grain.spec.identity]] = found
+        return needed
+
+    def _fill_items(
+        self, grain: _LogicalGrain, items: list[dict[str, object]], rows: list[dict[str, object]], children: RebuildChildren, parent: object
+    ) -> list[dict[str, object]]:
+        """``items`` with the fields that their stored rows need, from the dict that the boundary returned in this sync."""
+        identity = grain.spec.identity
+        stored = {item[identity]: item for item in (self._source_item(grain, row) for row in rows)}
+        filled: list[dict[str, object]] = []
+        for item in items:
+            needed = children.needed.get(item[identity], {})
+            fields = self._layout.provenance.fill_item(stored[item[identity]], children, parent) if needed else {}
+            filled.append({**item, **{name: fields[name] for name in needed}})
+        return filled
 
     def _write_root(self, existing: Mapping[str, Any], changes: Mapping[str, Any], write_gen: int) -> None:
         row = {key: normalize_value(value) for key, value in existing.items()}
@@ -675,7 +713,8 @@ class MaterializationBranch:
             superseded.append((table_name, self._older_generations(parent_id, identity, identity_value, write_generation(existing))))
         logical_values = dict(item)
         if existing is not None:
-            logical_values.update(self._logical_values(grain, grain.key, existing))
+            filled = {name: value for name, value in item.items() if isinstance(value, DigestedValue) and not value.is_missing}
+            logical_values.update({**self._logical_values(grain, grain.key, existing), **filled})
         changes, stopped = yield from self._converge_columns(grain, grain.key, existing or {}, logical_values)
         if stopped or (not changes and existing is not None):
             return False, stopped
@@ -698,6 +737,9 @@ class MaterializationBranch:
                     row[self._physical_name(grain.key, column.name)] = recorded[column.name]
         else:
             row = {key: normalize_value(value) for key, value in existing.items()}
+            records = self._layout.provenance.record_columns(grain.spec)
+            for name, value in recorded_values({name: value.read() for name, value in filled.items()}, records).items():
+                row[self._physical_name(grain.key, name)] = normalize_value(value)
         row.update(changes)
         row["_write_gen"] = write_gen
         self._root._store.write_rows(table_name, [row])
@@ -728,6 +770,8 @@ class MaterializationBranch:
             wrote = bool(changes)
             boundary_stamps: dict[str, dict[str, str]] = {}
             selected: list[tuple[_LogicalGrain, str, list[dict[str, Any]], list[dict[str, Any]]]] = []
+            mismatch: ReplayMismatchError | None = None
+            returned_by: dict[str, dict[str, object]] = {}
             for grain in self._layout.grains:
                 if grain.key == "root":
                     continue
@@ -742,34 +786,46 @@ class MaterializationBranch:
                 provenance = None if grain.spec.from_source else self._layout.provenance.node_provenance(grain.boundary_node, values)
                 stored = root_row.get(f"{PROVENANCE_PREFIX}{plan.boundary_physical}")
                 stored_provenance, stored_count = split_boundary_provenance(stored)
-                if grain.spec.from_source or (stored_provenance == provenance and stored_count == len(child_rows)):
-                    items = [self._source_item(grain, grain.key, self._record, row) for row in child_rows]
+                is_fresh = grain.spec.from_source or (stored_provenance == provenance and stored_count == len(child_rows))
+                needed = self._find_needed_fields(grain, child_rows)
+                returned = {} if grain.boundary_node is None else returned_by.get(grain.boundary_node.name, {})
+                if is_fresh:
+                    items = [self._source_item(grain, row) for row in child_rows]
                     if isinstance(source := values.get(str(grain.spec.map_input)), FanOutSource):
                         items = source.drop_omitted(items, grain.spec.identity)
-                elif provenance is None or self._layout.provenance.lacks_fan_out_list(
-                    self._layout.provenance.node_params(grain.boundary_node), values
-                ):
-                    raise RuntimeError(f"Materialization Branch boundary {grain.spec.map_input!r} is missing stored inputs")
-                else:
-                    boundary_graph = self._layout.provenance.column_graph(grain.boundary_node)
-                    boundary_inputs = self._layout.provenance.node_inputs(grain.boundary_node, values)
-                    result = yield RunGraph(boundary_graph, self._root._write_planner.run_inputs(boundary_graph, boundary_inputs, parent_id))
-                    stopped = read_stop(boundary_graph, result) is not None
-                    if stopped:
+                if grain.boundary_node is not None and (not is_fresh or self._layout.provenance.can_fill(needed)):
+                    boundary_params = self._layout.provenance.node_params(grain.boundary_node)
+                    if provenance is None or self._layout.provenance.lacks_fan_out_list(boundary_params, values):
+                        raise RuntimeError(f"Materialization Branch boundary {grain.spec.map_input!r} is missing stored inputs")
+                    if grain.boundary_node.name not in returned_by:
+                        boundary_graph = self._layout.provenance.column_graph(grain.boundary_node)
+                        boundary_inputs = self._layout.provenance.node_inputs(grain.boundary_node, values)
+                        result = yield RunGraph(boundary_graph, self._root._write_planner.run_inputs(boundary_graph, boundary_inputs, parent_id))
+                        stopped = read_stop(boundary_graph, result) is not None
+                        if stopped:
+                            break
+                        returned = returned_by[grain.boundary_node.name] = _run_values(result)
+                    if not is_fresh:
+                        items = list(normalize_child_items(returned, grain.spec, parent=parent_id))
+                        stamp = self._layout.provenance.boundary_provenance_value(provenance, len(items))
+                        boundary_stamps[grain.key] = {f"{PROVENANCE_PREFIX}{plan.boundary_physical}": stamp}
+                        self._record_recipe(grain.boundary_node)
+                if needed:
+                    made = MadeItems.of(grain.spec.map_input, returned.get(str(grain.spec.map_input)))
+                    children = RebuildChildren(grain.spec, needed, made)
+                    try:
+                        items = self._fill_items(grain, items, child_rows, children, parent_id)
+                    except ReplayMismatchError as error:
+                        mismatch = error
                         break
-                    items = list(normalize_child_items(_run_values(result), grain.spec, parent=parent_id))
-                    stamp = self._layout.provenance.boundary_provenance_value(provenance, len(items))
-                    boundary_stamps[grain.key] = {f"{PROVENANCE_PREFIX}{plan.boundary_physical}": stamp}
-                    self._record_recipe(grain.boundary_node)
                 require_stored_key_type(self._root._store, table_name, grain.spec, parent_id, key_types_checked)
                 selected.append((grain, table_name, child_rows, items))
             # Every grain's items were normalized before the first child write,
             # so a refused fan-out leaves this root row untouched (#499).
             superseded: list[tuple[str, RowPredicate]] = []
             retired: list[tuple[str, RowPredicate]] = []
-            mismatch: ReplayMismatchError | None = None
             for grain, table_name, child_rows, items in selected:
-                if stopped:
+                if stopped or mismatch is not None:
                     break
                 child_gen = child_gens.setdefault(table_name, self._root._store.max_write_gen(table_name) + 1)
                 incoming_ids: set[str] = set()

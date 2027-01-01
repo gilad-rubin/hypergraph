@@ -372,6 +372,14 @@ _Avoid_: Derived table (that's the earlier abstraction)
 One row-cardinality level in a HyperTable. The root has one row per root identity; each `map_over` boundary creates a child Grain with one row per key of the dict it maps over.
 _Avoid_: Stage, pipeline table
 
+**Left-out value**:
+A step's output, or a field of the mapped items that a step returns, that no row of a HyperTable stores (`as_table(exclude=...)`, `@node(ephemeral=True)`). The row keeps its digest. A mapped-item field that the item did not give is *omitted*, which is not the same as `None`: an omitted field takes the child step's default.
+_Avoid_: Hidden column, transient value, missing field
+
+**Replay**:
+Running a step again only to get back a value no row stores: a Left-out value, or the dict behind a `map_over`. It writes nothing of its own. What it returns has to match what the rows that stay were made from.
+_Avoid_: Re-derive (that replaces what a row stores), retry
+
 **Lineage**:
 The full upstream derivation identity of a stored value: source Grain plus every producing recipe and upstream Lineage. Matching recipe fingerprints without matching upstream Lineage does not make two values the same.
 _Avoid_: Recipe fingerprint (that is only one part), history

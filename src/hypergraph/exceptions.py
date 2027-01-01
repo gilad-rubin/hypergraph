@@ -703,17 +703,28 @@ class ReplayMismatchError(RuntimeError):
         dependent: str | None = None,
         is_sibling: bool = False,
         reader: str | None = None,
+        outcome: str | None = None,
+        parent: object | None = None,
+        child_table: str | None = None,
     ) -> None:
         self.table = table
         self.id = id
         self.column = column
-        outcome = (
+        outcome = outcome or (
             "and this time it came out differently"
             if is_comparable
             else "and nothing can tell whether it comes out the same, because its type cannot be compared"
         )
         rederive = "rederive_row() for its parent row" if is_child else f"rederive_row({id!r}), or rederive({column!r}) for every row"
-        if dependent is None:
+        written = "Nothing of this row was written."
+        if child_table is not None:
+            kept = f"The rows of table {child_table!r} were made from the earlier one and stay, so {reader!r} would not match them."
+            rederive = f"rederive_row({id!r})"
+        elif parent is not None:
+            kept = "What else the row holds came from the earlier item."
+            rederive = f"rederive_row({parent!r}) for its parent row, or store {column!r}"
+            written = "No step of this row ran."
+        elif dependent is None:
             kept = "A branch keeps the row's other columns, and they can have been made from the earlier one."
         else:
             kept = (
@@ -721,6 +732,4 @@ class ReplayMismatchError(RuntimeError):
                 f"so {reader!r} {'would' if is_comparable else 'might'} not match it."
             )
             rederive += f", or store {column!r}"
-        super().__init__(
-            f"Row {id!r} of table {table!r} needs {column!r} again, {outcome}. {kept} Nothing of this row was written.\nHow to fix: call {rederive}."
-        )
+        super().__init__(f"Row {id!r} of table {table!r} needs {column!r} again, {outcome}. {kept} {written}\nHow to fix: call {rederive}.")

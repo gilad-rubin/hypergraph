@@ -1,4 +1,5 @@
-"""The step outputs a HyperTable does not store: which ones they are, and how a write plans with a value no row holds."""
+"""The step outputs and mapped-item fields a HyperTable does not store: which ones they are, and how a write plans with a
+value no row holds."""
 
 from __future__ import annotations
 
@@ -37,7 +38,7 @@ class DigestedValue:
     @property
     def is_missing(self) -> bool:
         """Whether only its digest is known, so a step that reads it needs it made again."""
-        return self.value is _MISSING and self.digest.kind in ("value", "opaque")
+        return self.value is _MISSING and self.digest.kind in ("value", "opaque", "unknown")
 
     def read(self) -> object:
         if self.is_missing:
@@ -100,9 +101,15 @@ def contains_interrupt(node: HyperNode) -> bool:
     return node.is_interrupt or (isinstance(node, GraphNode) and any(contains_interrupt(inner) for inner in node.graph.nodes.values()))
 
 
+def contains_gate(node: HyperNode) -> bool:
+    """Whether the node is a gate, or has one in a graph nested in it, which can keep it from returning all its outputs."""
+    return node.is_gate or (isinstance(node, GraphNode) and any(contains_gate(inner) for inner in node.graph.nodes.values()))
+
+
 @dataclass(frozen=True)
 class _TablePorts:
-    """One table's names as its graph gives them, before any of them is a column with a type."""
+    """One table's names as its graph gives them, before any of them is a column with a type. A child table has the name of the
+    dict it maps over, which a step makes unless each row brings it."""
 
     name: str
     identity: str
@@ -111,6 +118,9 @@ class _TablePorts:
     brought: frozenset[str] = frozenset()
     item_fields: frozenset[str] = frozenset()
     lineage: frozenset[str] = frozenset()
+    bound: frozenset[str] = frozenset()
+    map_input: str | None = None
+    is_map_input_brought: bool = False
 
     @cached_property
     def producers(self) -> dict[str, list[HyperNode]]:
@@ -124,19 +134,30 @@ class _TablePorts:
     def names(self) -> frozenset[str]:
         return frozenset({self.identity, *self.producers, *self.graph.inputs.all, *self.brought, *self.item_fields, *self.lineage})
 
+    @cached_property
+    def replayable_fields(self) -> frozenset[str]:
+        """The fields of the mapped items that no step of this graph makes, and that the step behind the dict can make again."""
+        kept = {self.identity, *self.lineage, *self.bound, *self.producers}
+        return frozenset() if self.is_map_input_brought else self.item_fields - kept
+
     def refusal(self, name: str) -> tuple[str, str] | None:
-        """Why ``name`` cannot be left out, and what else to do. ``None`` when a step makes it and can make it again."""
+        """Why ``name`` cannot be left out, and what else to do. ``None`` when a step can make it again."""
         producers = self.producers.get(name, ())
         instead = "and leave out a step's output instead"
         if name == self.identity:
             return f"{name!r} is the identity, which names the rows.", instead
         if name in self.lineage:
             return f"map_over(lineage=...) finds the row an item continues by its {name!r}.", instead
+        if name in self.replayable_fields:
+            return None
+        if name in self.item_fields and self.is_map_input_brought:
+            return (
+                f"{name!r} is a field of the items of {self.map_input!r}, which each row brings. Only the child rows hold that dict, "
+                "so no step can make the field again."
+            ), instead
         if name in self.graph.inputs.all or name in self.brought:
             source = "a step makes it, and the graph takes it as an input too" if producers else "it is an input of the graph"
             return f"A row is derived from its stored inputs, and {source}.", instead
-        if name in self.item_fields:
-            return f"{name!r} is a field of the mapped items, and only the outputs of steps can be left out.", instead
         if any(node.is_gate for node in producers):
             return f"{name!r} is a gate's decision, which tells the next write which steps did not run.", instead
         if any(node.is_interrupt for node in producers):
@@ -153,18 +174,20 @@ class _TablePorts:
             after = {question.name, *nx.descendants(graph, question.name)}
             for reader in after:
                 for name in self.graph.nodes[reader].inputs:
-                    outside = [producer.name for producer in self.producers.get(name, ()) if producer.name not in after]
-                    if name in excluded and outside:
+                    makers = [f"Step {producer.name!r} makes" for producer in self.producers.get(name, ()) if producer.name not in after]
+                    if name in self.replayable_fields:
+                        makers = ["The mapped item brings"]
+                    if name in excluded and makers:
                         raise GraphConfigError(
                             f"as_table() cannot leave out {name!r} of table {self.name!r}.\n\n"
-                            f"Step {outside[0]!r} makes it before the question {question.name!r}, and step {reader!r} reads it "
+                            f"{makers[0]} it before the question {question.name!r}, and step {reader!r} reads it "
                             f"{'to ask' if reader == question.name else 'after the answer'}. The answer can come days later, in another "
                             "write, and no row would hold the value by then.\n\n"
                             f"How to fix: store {name!r}, or make what {reader!r} needs from it in a step before the question."
                         )
 
 
-def _table_ports(graph: Graph, fan_outs: Sequence[GraphNode], identity: str, name: str | None) -> list[_TablePorts]:
+def _table_ports(graph: Graph, fan_outs: Sequence[GraphNode], identity: str, name: str | None, bound: Collection[str]) -> list[_TablePorts]:
     made = {output for node in graph.nodes.values() for output in node.data_outputs}
     mapped: set[str] = set()
     children: list[_TablePorts] = []
@@ -173,6 +196,7 @@ def _table_ports(graph: Graph, fan_outs: Sequence[GraphNode], identity: str, nam
         if config is None or config.identity is None:
             continue
         mapped.update(config.params)
+        (map_input,) = config.params
         declared = [node.get_output_type(param) for param in config.params for node in graph.nodes.values() if param in node.data_outputs]
         fields = {field for schema in (config.schema, *declared) for field in item_schema_fields(schema)}
         lineage = (getattr(fan_out, "_map_config", None) or {}).get("lineage") or ()
@@ -183,6 +207,9 @@ def _table_ports(graph: Graph, fan_outs: Sequence[GraphNode], identity: str, nam
                 graph=fan_out.graph,
                 item_fields=frozenset(fields | set(fan_out.graph.inputs.all) - set(fan_out.graph.inputs.bound)),
                 lineage=frozenset(lineage),
+                bound=frozenset({*bound, *fan_out.graph.inputs.bound}),
+                map_input=map_input,
+                is_map_input_brought=map_input not in made,
             )
         )
     root = _TablePorts(
@@ -217,7 +244,7 @@ def _resolve_column(given: str, tables: Sequence[_TablePorts]) -> tuple[_TablePo
             "The table keeps that column for itself, and never shows it.\n\n"
             "How to fix: name an output of one of the graph's steps."
         )
-    outputs = {name: f"{table.name}.{name}" for table in tables for name in table.producers}
+    outputs = {name: f"{table.name}.{name}" for table in tables for name in (*table.producers, *table.replayable_fields)}
     close = difflib.get_close_matches(given, [*outputs, *outputs.values()], n=1)
     raise GraphConfigError(
         f"as_table(exclude=...) names {given!r}, which no step makes.\n\n"
@@ -227,12 +254,12 @@ def _resolve_column(given: str, tables: Sequence[_TablePorts]) -> tuple[_TablePo
 
 
 def resolve_exclusions(
-    graph: Graph, fan_outs: Sequence[GraphNode], *, identity: str, name: str | None, exclude: Collection[str] = ()
+    graph: Graph, fan_outs: Sequence[GraphNode], *, identity: str, name: str | None, exclude: Collection[str] = (), bound: Collection[str] = ()
 ) -> dict[str, frozenset[str]]:
-    """By table, the columns it does not store: what ``exclude`` names, and what ephemeral steps make.
+    """By table, the columns it does not store: what ``exclude`` names, and what ephemeral steps make. ``bound`` names are recipe.
 
-    A dict that a step makes for ``map_over`` is never a column, so naming it changes nothing."""
-    tables = _table_ports(graph, fan_outs, identity, name)
+    A dict that a step makes for ``map_over`` is never a column, so naming it changes nothing. Its items' fields are."""
+    tables = _table_ports(graph, fan_outs, identity, name, bound)
     chosen: dict[str, dict[str, str]] = {table.name: {} for table in tables}
     for given in exclude:
         table, column = _resolve_column(given, tables)

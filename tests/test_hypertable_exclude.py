@@ -1332,24 +1332,15 @@ REFUSALS = {
             f"drop ephemeral=True from step 'bump', {LEAVE}",
         ),
     ),
-    "item field": (
-        [split, PAGES],
+    "item field of a brought dict": (
+        [head, PAGES],
         ["page_style"],
         cannot(
             "page_style",
             "page",
-            "A row is derived from its stored inputs, and it is an input of the graph.",
+            "'page_style' is a field of the items of 'pages', which each row brings. Only the child rows hold that dict, "
+            "so no step can make the field again.",
             f"take 'page_style' out of exclude=, {LEAVE}",
-        ),
-    ),
-    "item field no step reads": (
-        [split, fan_out(scan_page)],
-        ["page.page_style"],
-        cannot(
-            "page_style",
-            "page",
-            "'page_style' is a field of the mapped items, and only the outputs of steps can be left out.",
-            f"take 'page.page_style' out of exclude=, {LEAVE}",
         ),
     ),
     "gate": (

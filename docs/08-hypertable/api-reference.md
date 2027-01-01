@@ -35,8 +35,9 @@ Parameters:
   identity.
 - `keep_history: bool` — keep every version of every row, child rows included.
   Defaults to `False`. See [History](#history).
-- `exclude: Collection[str]` — step outputs the table does not store. Defaults
-  to none. See [Leaving out a step's output](#leaving-out-a-steps-output).
+- `exclude: Collection[str]` — step outputs, and fields of mapped items, the
+  table does not store. Defaults to none. See
+  [Leaving out a step's output](#leaving-out-a-steps-output).
 
 A bound component tells the table its settings through `_config()`, or through
 a `cache_key()` that takes no arguments; `_config()` is used when it has both.
@@ -89,13 +90,78 @@ The row keeps a fingerprint of the value instead of the value:
 
 Making the value again runs its step alone. When that is not possible the whole
 graph runs once instead, decided before any step runs. That is so when the step
-is in a loop, has `wait_for`, reads a dict that another step returns for
-`map_over`, or is one of two steps that return the same name. `rederive()` of a
-step that needs such a value raises `RuntimeError`, and `rederive_row()` runs it.
+is in a loop, has `wait_for`, or is one of two steps that return the same name.
+`rederive()` of a step that needs such a value raises `RuntimeError`, and
+`rederive_row()` runs it.
 
 No row holds the value, so a call that names the column raises `ValueError`:
 `rows()`, `versions()`, every filter, `insert()`, `sync()`, `update()`, `set()`,
 `create_index()` and `search()`.
+
+#### A field of the mapped items
+
+The items of a `map_over` often carry something big that one child step reads,
+such as the picture of a page. When a step returns the dict, name the field:
+
+```python
+from typing import TypedDict
+
+class DrawnPage(TypedDict):
+    page_text: str
+    page_picture: bytes
+
+@node(output_name="pages")
+def draw_pages(pdf: str) -> dict[str, DrawnPage]: ...
+
+@node(output_name="summary")
+def summarize_page(page_text: str) -> str: ...
+
+@node(output_name="caption")
+def describe_picture(page_picture: bytes) -> str: ...
+
+page = Graph([summarize_page, describe_picture], name="page").as_node().map_over("pages", identity="page_id")
+table = Graph([draw_pages, page]).as_table(identity="doc_id", store=store, exclude=["page_picture"])
+```
+
+`page.page_picture` names it too. Each child row keeps the field's fingerprint:
+
+- A changed child step that does not read `page_picture` runs without
+  `draw_pages`.
+- A changed child step that reads it has `draw_pages` run once for the document,
+  however many pages and child tables need it. So does a child row that is stored
+  as an error.
+- A page that leaves the field out and a page that gives `None` stay two things:
+  the first takes the child step's default, and neither needs `draw_pages`.
+- Child rows that stay are not written again, and what you set on a child row
+  stays on it.
+
+The child rows keep everything else from the earlier item, so the field has to
+come out the same. Before any child step runs, the write checks that the dict
+still has the page under the same key, with the same value in the field. If not:
+
+- `on_error="raise"` raises `ReplayMismatchError` and writes nothing.
+- `on_error="store"` makes an `ERROR` row of each page that differs. The other
+  pages are derived, and the document's own row stays as it is.
+
+```text
+Row '1' of table 'page' needs 'page_picture' again, and this time it came out differently. What else the row
+holds came from the earlier item. No step of this row ran.
+How to fix: call rederive_row('d') for its parent row, or store 'page_picture'.
+```
+
+#### A step that reads the whole dict
+
+A step of the table's own graph may read the dict that another step returns for
+`map_over`, also when nothing is left out. No row stores the dict, so when such a
+step has to run, the step behind the dict runs again once. Its keys, and every
+field that the child rows hold or keep a fingerprint of, have to be the same.
+Otherwise the write raises `ReplayMismatchError`, or under `on_error="store"`
+leaves the row as it was. Child rows are never written from that dict. A field
+that no child step reads is in no row, so a change in it goes unnoticed.
+
+The whole graph runs instead, decided before any step runs, when the dict itself
+can change in this write, a child row is missing, a gate turned its step off, or
+a field cannot be compared.
 
 #### When the value comes out differently
 
@@ -123,14 +189,16 @@ says `SKIPPED` with status `ERROR`. A child row becomes an `ERROR` row.
 
 `as_table()` raises `GraphConfigError` for:
 
-- an input of the graph, the identity, and a field of the mapped items;
+- an input of the graph and the identity;
+- a field of the mapped items when each row brings the dict, since only the child
+  rows hold it, and a field that `map_over(lineage=...)` names;
 - a gate's decision, a person's answer, and an output of a nested graph that asks
   a question;
-- a value made before a question and read at it or after it: the answer can come
-  days later, in another write.
+- a value made before a question, or a field of the mapped item, that is read at
+  the question or after it: the answer can come days later, in another write.
 
 The dict that a step returns for `map_over` is never a column, so naming it
-changes nothing. A table that leaves anything out takes no branch: `attach()`
+changes nothing: name its fields. A table that leaves anything out takes no branch: `attach()`
 raises when either graph does.
 
 #### Changing your mind
@@ -152,6 +220,11 @@ once for each such row, and the steps that read it only where the value changed.
 A branch's `sync()` fills them too, but only with the same value. Where the value
 comes out differently it raises `ReplayMismatchError` and leaves the row as it
 was, so fill those rows with `rederive()` first.
+
+A field of the mapped items is filled when its child row is derived again, and
+by a branch whose steps read it. `rederive_row()` fills it in every child row of a
+document. Until then the row still knows a field that its item left out from one
+that was `None`.
 
 ### When the graph gains a step
 
@@ -572,9 +645,9 @@ rejected too, because the next derivation would overwrite the value.
 
 ### `rederive(column, *, missing_only=False) -> TableReceipt`
 
-Derive one column across every row, or only rows whose value is missing. A step
-that reads the dict another step returns for a `map_over` cannot run on its own, because no row
-stores the dict: that raises `RuntimeError`, and `rederive_row()` runs it. A dict that each row brings is read back from
+Derive one column across every row, or only rows whose value is missing. For a step
+that reads the dict another step returns for a `map_over`, that step runs again too
+([how](#a-step-that-reads-the-whole-dict)). A dict that each row brings is read back from
 the child rows instead. A step behind a gate runs with that gate and everything the gate leads to, together with any
 other gate that has a say in what those steps store: one that chooses one of the same steps, one that turned one of them
 off, or one that leads to another step that returns the same column. Steps outside these gates keep their values.
@@ -587,6 +660,7 @@ is a value, and is passed on.
 
 `rederive()` raises the same `RuntimeError`, and only `rederive_row()` can run the step, when:
 
+- the step reads a dict for `map_over` whose step cannot run again alone, or whose child rows are not all there;
 - such a gate leads into a loop, or to a step with `wait_for` on a step the gate does not lead to;
 - the step has `wait_for` and no gate leads to it. A later step with `wait_for` that reads the column is no reason: it
   runs when the column comes out different, after the steps it waits for;

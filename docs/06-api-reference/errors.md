@@ -270,10 +270,16 @@ Make the same call again: it starts from the row as it is now. See
 from hypergraph import ReplayMismatchError
 ```
 
-Raised by a write to a HyperTable that leaves out a step's output
-(`exclude=` or `@node(ephemeral=True)`). A step needed that value, the step that
-makes it ran again, and the value is not the one that a column the row keeps was
-made from. Nothing of that row was written.
+Raised by a write to a HyperTable when a step needs a value that no row holds, the
+step that makes it ran again, and it is not the value that something the row keeps
+was made from. Nothing of that row was written. No row holds:
+
+- a step's output that the table leaves out (`exclude=` or `@node(ephemeral=True)`);
+- a field of the mapped items that the table leaves out. `table` and `id` name the
+  child row, and no child step has run;
+- the dict that a step returns for `map_over`, when a step of the table's own graph
+  reads it. `column` is the dict's name. Its keys, and the fields that the child rows
+  tell of, have to be the same.
 
 ```python
 class ReplayMismatchError(RuntimeError):
@@ -285,7 +291,9 @@ class ReplayMismatchError(RuntimeError):
 A value of a type that cannot be compared raises it before the step that makes
 the value runs again. In a `rederive()`, or a branch's `sync()`, other steps can
 have run by then; nothing of the row is written either way. Call
-`rederive_row(id)`, or `rederive(column)` for every row, or store the column.
+`rederive_row(id)`, or `rederive(column)` for every row, or store the column. For
+a child row, call `rederive_row()` with the identity of its parent: the message
+names it when a field of the mapped item came out differently.
 
 A Materialization Branch's `sync()` raises it too, for a column that was left out
 before and is stored again, in a row that does not hold the value yet.

@@ -2470,7 +2470,7 @@ def test_a_step_whose_gate_may_choose_a_reader_of_the_list_runs_everything_once(
     assert (table.get("d1")["title"], table.get("d1")[chosen]) == ("Two", 2 if chosen == "count" else "TWO")
 
 
-def test_rederive_reaches_the_other_columns_and_refuses_the_one_it_cannot_run(store):
+def test_rederive_reaches_the_other_columns_and_a_step_that_reads_the_list(store):
     table = _table(store, produce_items, SHOUTS, take_opening, summarize_doc)
     table.insert(doc_id="d1", text="alpha|beta", metadata="m1")
     CALLS.clear()
@@ -2478,10 +2478,9 @@ def test_rederive_reaches_the_other_columns_and_refuses_the_one_it_cannot_run(st
     table.rederive("summary")
     assert CALLS == {"summary": 1}
 
-    with pytest.raises(RuntimeError, match="rederive_row"):
-        table.rederive("opening")
-    table.rederive_row("d1")
-    assert (CALLS["opening"], table.get("d1")["opening"]) == (1, "alpha")
+    CALLS.clear()
+    table.rederive("opening")
+    assert (CALLS, table.get("d1")["opening"]) == ({"produce": 1, "opening": 1}, "alpha")
 
 
 def test_a_branch_reuses_a_step_that_reads_the_list_and_refuses_to_run_one(tmp_path):
