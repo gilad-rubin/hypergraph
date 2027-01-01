@@ -802,8 +802,8 @@ class Provenance:
         settled: Collection[str] = (),
     ) -> dict[str, object]:
         """The answers a run of ``graph`` takes instead of asking: one whose question cannot come out differently in that run,
-        and one ``provided`` now, unless it replies to a pending question that the run makes again. A step before the question
-        that ``graph`` leaves out has to be up to date, or ``settled`` earlier in this write."""
+        and one ``provided`` now, unless the row has this question already and the run makes again what it is about. A step before
+        the question that ``graph`` leaves out has to be up to date, or ``settled`` earlier in this write."""
         answers: dict[str, object] = {}
         for column in self._answer_columns():
             question = self.column_producers(column)[0]
@@ -822,7 +822,8 @@ class Provenance:
                 and all(self._is_recorded_for(node, values, existing) for node in outside)
             )
             reruns_question = not steps <= self.node_names_downstream({question.name}, graph)
-            if is_reusable or (column.name in provided and not (reruns_question and self._is_pending(column, values, existing))):
+            is_recorded = existing.get(f"{PROVENANCE_PREFIX}{column.name}") is not None
+            if is_reusable or (column.name in provided and not (reruns_question and is_recorded)):
                 answers[column.name] = values[column.name]
         return answers
 

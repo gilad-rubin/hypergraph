@@ -1314,6 +1314,100 @@ async def test_an_answer_that_arrives_with_a_new_source_is_for_the_draft_the_row
     assert (receipt.status, receipt.pause.value.prompt, table.get("d1")["approval"]) == (RowStatus.WAITING, "draft v2", None)
 
 
+@node(output_name=("draft", "notes"))
+def write_draft_with_notes(text: str) -> tuple[str, str]:
+    CALLS["draft"] += 1
+    if text == "broken":
+        raise ValueError("no draft")
+    return f"draft v{CALLS['draft']}", f"notes v{CALLS['draft']}"
+
+
+@node(output_name=("items", "draft"))
+def write_draft_with_items(text: str) -> tuple[dict[str, dict], str]:
+    CALLS["draft"] += 1
+    if text == "broken":
+        raise ValueError("no draft")
+    return {"i0": {"body": text}}, f"draft v{CALLS['draft']}"
+
+
+@node(output_name="draft")
+def write_draft_unless_broken(text: str) -> str:
+    CALLS["draft"] += 1
+    if text == "broken":
+        raise ValueError("no draft")
+    return f"draft v{CALLS['draft']}"
+
+
+@interrupt(answer_name="approval")
+def approve_placed_draft(draft: str, station: str) -> Approval:
+    return Approval(prompt=draft)
+
+
+@node(output_name="notice", wait_for="draft")
+def announce(station: str) -> str:
+    return f"news from {station}"
+
+
+DRAFTED_AGAIN = {
+    "a gated step replaces the draft": [write_draft_with_notes, polish_notes, is_polished, approve_draft, publish, label],
+    "the question also reads the station": [write_draft_with_notes, polish_notes, is_polished, approve_placed_draft, publish, label],
+    "a step waits for the draft": [write_draft_unless_broken, announce, approve_draft, publish, label],
+    "the draft comes with a list": [write_draft_with_items, SHOUTS, approve_draft, publish, label],
+}
+
+
+@pytest.mark.parametrize("change", [{"station": "south"}, {"text": "beta", "station": "south"}], ids=["station", "text and station"])
+@pytest.mark.parametrize("answer", ["no", "yes"])
+@pytest.mark.parametrize("order", [1, -1], ids=["in order", "reversed"])
+@pytest.mark.parametrize("drafting", DRAFTED_AGAIN)
+async def test_a_new_answer_of_a_complete_row_is_not_for_a_draft_written_in_the_same_write(store, drafting, order, answer, change):
+    steps = DRAFTED_AGAIN[drafting][::order]
+    table = _table(store, *steps, runner=AsyncRunner())
+    await table.insert(**_approval_row(steps, polished=True))
+    await table.update("d1", approval="yes")
+    answered = table.get("d1")["draft"]
+    assert table.get("d1")["published"] == f"{answered}: yes"
+
+    receipt = await table.update("d1", approval=answer, **change)
+
+    row = table.get("d1")
+    assert (receipt.status, row["approval"], row["published"]) == (RowStatus.WAITING, None, None)
+    assert receipt.pause.value.prompt == row["draft"] != answered
+
+    await table.update("d1", approval="sure")
+    assert (table.get("d1")["published"], table.waiting(), table.status().is_fresh) == (f"{row['draft']}: sure", (), True)
+
+
+@pytest.mark.parametrize("order", [1, -1], ids=["in order", "reversed"])
+@pytest.mark.parametrize("drafting", DRAFTED_AGAIN)
+async def test_an_answer_counts_for_a_row_with_no_draft_yet_and_for_the_draft_the_row_keeps(store, drafting, order):
+    steps = DRAFTED_AGAIN[drafting][::order]
+    table = Graph(steps).as_table(identity="doc_id", store=store, runner=AsyncRunner(), on_error="store")
+    row = _approval_row(steps, polished=True, approval="yes")
+    await table.insert(**row | {"text": "broken"})
+    assert table.get("d1")["draft"] is None
+
+    assert (await table.insert(**row)).status is RowStatus.COMPLETE
+    draft = table.get("d1")["draft"]
+    assert (table.get("d1")["published"], CALLS["approve"]) == (f"{draft}: yes", 0)
+    drafted = CALLS["draft"]
+
+    assert (await table.update("d1", approval="no")).status is RowStatus.COMPLETE
+    assert (table.get("d1")["published"], CALLS["draft"]) == (f"{draft}: no", drafted)
+
+
+@pytest.mark.parametrize("order", [1, -1], ids=["in order", "reversed"])
+async def test_a_new_answer_counts_when_the_whole_graph_runs_without_the_step_that_wrote_the_draft(store, order):
+    steps = [write_draft, approve_draft, publish, report_metadata, notify][::order]
+    table = _table(store, *steps, runner=AsyncRunner())
+    await table.insert(doc_id="d1", text="alpha", metadata="m1", title="t1", approval="yes")
+
+    await table.update("d1", approval="no", title="t2")
+
+    row = table.get("d1")
+    assert (row["published"], row["notice"], CALLS["draft"]) == ("draft v1: no", "notice of t2", 1)
+
+
 @pytest.mark.parametrize("on_child", [False, True], ids=["root row", "child row"])
 @pytest.mark.parametrize("reader", ["gate", "step"])
 def test_a_gate_and_the_steps_it_chooses_read_what_an_earlier_step_returns_now(store, reader, on_child):

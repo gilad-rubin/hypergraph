@@ -410,6 +410,10 @@ If a source upstream of an old answer changes, the answer's provenance no
 longer matches. The row becomes `WAITING` with a fresh question and fresh
 provenance.
 
+When an `update()` with an answer and another change runs the whole graph, and
+that makes again what the stored question is about, the answer does not count:
+the row becomes `WAITING` and asks about the new value.
+
 ### `sync(items: list[dict]) -> TableReceipt`
 
 Converge a complete collection: insert new identities, update changed ones,

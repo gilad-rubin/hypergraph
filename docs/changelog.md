@@ -516,6 +516,8 @@ was recreated, so they are not links.
   Steps before the question are not run again, so an approval stays with the draft it was given for, also when the answer
   and another source arrive in one `update()`. When a step before a waiting question has to run again and returns something
   else, the question is asked again about the new value, also when a reply to the old one arrives in the same `update()`.
+  A row that was answered before also asks again when a new answer arrives in a write that runs the whole graph, and with it
+  a step before the question.
   An unrelated update still asks again when a gate chooses between two steps that make what the question is about: the
   step it did not choose always counts as out of date, so the chosen one runs again.
 
