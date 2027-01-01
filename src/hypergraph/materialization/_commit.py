@@ -23,12 +23,15 @@ from __future__ import annotations
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import islice
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from hypergraph.exceptions import ChildItemsError
 from hypergraph.materialization._fingerprint import recorded_values
 from hypergraph.materialization._schema import PARENT_LINK_COLUMN, RECIPE_COLUMN, TableSpec, record_columns
 from hypergraph.materialization._table_store import RowPredicate, TableStore, _physical_columns
+
+if TYPE_CHECKING:
+    from hypergraph.materialization._history import TableHistory
 
 Predicate = tuple[tuple[str, str, Any], ...]
 RowKey = tuple[str, ...]
@@ -231,10 +234,12 @@ def fill_nulls(rows: list[dict[str, Any]], names: Collection[str]) -> list[dict[
 class DeclaredColumns:
     """The columns and child tables a graph declares, over stored tables that may be older than the graph.
 
-    A read leaves the store as it is and shows ``None`` for them; a write calls ``ensure`` first, which adds them."""
+    A read leaves the store as it is and shows ``None`` for them; a write calls ``ensure`` first, which adds them.
+    With ``history``, its ``open`` checks the tables and its commits add what they lack."""
 
-    def __init__(self, store: TableStore, spec: TableSpec) -> None:
+    def __init__(self, store: TableStore, spec: TableSpec, history: TableHistory | None = None) -> None:
         self._store = store
+        self._history = history
         self._root = spec
         self._declared = {table.name: dict(_physical_columns(table)) for table in (spec, *spec.children)}
         self._missing: dict[str, set[str]] = {}
@@ -243,6 +248,10 @@ class DeclaredColumns:
 
     def open(self) -> None:
         """Open the stored tables. A child table that a stored root lacks is left for its first write to create."""
+        if self._history is not None:
+            self._history.open()
+            self._missing = {table: set(declared).difference(self._store.column_names(table)) for table, declared in self._declared.items()}
+            return
         children = self._root.children
         if children and self._store.column_names(self._root.name):
             self._absent = {child.name: child for child in children if not self._store.column_names(child.name)}
@@ -250,6 +259,10 @@ class DeclaredColumns:
         for table, declared in self._declared.items():
             stored = self._store.column_names(table) or opened.get(table, [])
             self._missing[table] = set(declared).difference(stored)
+
+    def declared_names(self, table: str) -> Collection[str]:
+        """The physical columns the graph declares for ``table``."""
+        return self._declared.get(table, {}).keys()
 
     def missing_names(self, table: str) -> list[str]:
         """The declared columns the stored table still lacks. Ask before the read that ``fill_nulls`` completes."""
@@ -374,6 +387,14 @@ class TableCommitter:
         """The raw store, for the reads that are not row reads."""
         return self._store
 
+    # -- one root row's mutation -----------------------------------------------
+
+    def start(self) -> None:
+        """Called before a call's first read of a root row. Here every write lands at once, so there is nothing to note."""
+
+    def publish(self) -> None:
+        """Called once a root row and its child rows are written. Here every write has landed already."""
+
     # -- reads ---------------------------------------------------------------
 
     def read_one(self, table: str, identity_column: str, identity_value: Any) -> dict[str, Any] | None:
@@ -443,8 +464,12 @@ class TableCommitter:
         """Re-write an unchanged child row at a newer generation."""
         self.write_rows(table, [row])
 
-    def delete_rows(self, table: str, where: Sequence[tuple[str, str, Any]]) -> None:
-        self._store.delete_rows(table, cast(RowPredicate, list(where)))
+    def delete_rows(self, table: str, where: Sequence[tuple[str, str, Any]]) -> int:
+        return self._store.delete_rows(table, cast(RowPredicate, list(where)))
+
+    def delete_child_row(self, child_spec: TableSpec, identity_value: object, parent_id: object) -> bool:
+        """Remove one child row, every generation of it; ``False`` when none was stored."""
+        return self.delete_rows(child_spec.name, [(child_spec.identity, "eq", identity_value), (PARENT_LINK_COLUMN, "eq", parent_id)]) > 0
 
     # -- tombstones ----------------------------------------------------------
 

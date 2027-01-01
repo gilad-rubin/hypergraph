@@ -21,6 +21,7 @@ store = SqliteTableStore("./data/app.db")  # stdlib sqlite3; ":memory:" by defau
 | Vector `search()` | yes | no |
 | Manifests (named indexes, `HyperTable.attach`) | yes in a folder; no in an object store | no; using them fails loudly, naming the store |
 | `Table.update`, `Table.update_many` | one `merge_insert`. Superseded rows, new columns and a vector column's length are commits of their own before it, made after every value is checked | one transaction, new columns included |
+| `as_table(..., keep_history=True)` | not yet; refused, naming `SqliteTableStore` | yes: each version is one transaction, across threads and processes |
 | `compare_and_set` | in a folder, atomic across threads and processes (`flock`); in an object store, `NotImplementedError` | atomic across threads and processes (one transaction) |
 | List, struct and other non-scalar cells | native Arrow columns | JSON text, decoded on read |
 | A value that does not match its column's type | converts some (2.0 → 2 in int64, str → bytes in large_binary, True → 1.0 in float64); `TypeError` for a fraction in an int column, such as 2.5; raises an Arrow error on others, such as int into utf8, int into bool, bool into int64 | `TypeError` for each of those, and nothing from the call is written; an int is stored in a float64 column as a float, and a JSON column takes any JSON-serializable value |
@@ -190,7 +191,9 @@ The store treats HyperTable's internal fields as ordinary physical values:
 - `_provenance_*` and `_recipe_fingerprint`;
 - `_status` and `_error`;
 - `_question`, the serialized waiting-question envelope;
-- `_parent_id` on child grains.
+- `_parent_id` on child grains;
+- `_history_version`, and in an archive `_history_end` and `_history_removed`, on
+  a table that [keeps history](#keeping-history).
 
 These fields never cross the public row-read boundary. The table reconstructs
 typed receipts, waiting rows, errors, and `PauseInfo` objects above the store.
@@ -229,6 +232,46 @@ Implement `search()` for vector retrieval. Implement both `save_manifest()`
 and `load_manifest()` to support persistent named indexes. If either manifest
 method is missing, index creation fails loudly at use time.
 
+### Keeping history
+
+`history(root)` is the one method behind `as_table(..., keep_history=True)`. The
+default returns `None`, this store keeps no history, and such a table is refused.
+To support it, return a `TableHistory` for the root table and its child tables:
+
+```python
+class TableHistory(ABC):  # hypergraph.materialization._history, internal for now
+    def open(self) -> None: ...
+    def head(self) -> Head: ...                            # revision, version
+    def reading(self) -> AbstractContextManager[None]: ...  # one committed state
+    def commit(self, change: StagedChange) -> Head: ...
+    def rows(self, table, as_of, where, *, limit=None, columns=None) -> list[dict]: ...
+    def versions(self, table, where, *, since=0, limit=None, columns=None) -> list[dict]: ...
+```
+
+HyperTable never writes such a table through `write_rows()` or `delete_rows()`. It
+derives a root row and its child rows, then hands all of it to one `commit()`:
+
+- **Two counters for each root table.** `revision` moves on every commit and is
+  written to `_write_gen`. `version` moves only when a public value or `_status`
+  changed, and is written to `_history_version`. `row_effect()` tells which of the
+  two a row change is; pass it both rows as your backend stores them.
+- **Nothing between all and none.** One transaction holds the check, the new
+  columns, every row and both counters. A commit that changes no row moves neither
+  counter.
+- **The check.** Raise `StaleRowError` when a commit after `change.seen` touched one
+  of `change.parents`, in the root table or in any child table: a row added,
+  changed, stamped again or removed. A removal must leave its revision behind, or a
+  row that was deleted and inserted again goes unnoticed.
+- **Removing a root row removes the child rows below it**, in every table the root
+  ever had.
+- **Refuse every other write.** `open()`, `write_rows()`, `delete_rows()`,
+  `evolve_schema()`, `compare_and_set()` and `update_matched()` check inside their
+  own transaction and raise `ValueError` for a table with history. This also stops a
+  handle that was opened before the history was.
+
+`SqliteTableStore` keeps the newest rows in `<table>`, every earlier version and
+every removal in `<table>__history`, and the counters in `_history_roots`.
+
 ## Validate an implementation
 
 ```python
@@ -241,5 +284,7 @@ check_store_conformance(MyStore(...))  # a fresh, empty store instance
 The same conformance suite is run against `LanceDBStore`, `SqliteTableStore`
 and an in-memory dict store. It covers schema opening and evolution,
 predicates, projections, generations, matched updates, binary columns, and
-child-table filtering. It does not exercise `compare_and_set`, concurrent writers,
+child-table filtering. For a store whose `history()` returns one, it also covers
+versions, `as_of` reads, whole versions under `limit`, stale commits, and the
+refusal of other writes. It does not exercise `compare_and_set`, concurrent writers,
 `search()`, or manifests; test those in your own suite.

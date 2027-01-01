@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar, Token
 from dataclasses import replace
 from functools import partial
@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from hypergraph import Graph
 from hypergraph._thread_settle import to_thread_settled
 from hypergraph.graph import GraphConfigError
-from hypergraph.materialization._commit import DeclaredColumns, fill_nulls
+from hypergraph.materialization._commit import DeclaredColumns, _as_predicate, fill_nulls
 from hypergraph.materialization._commit import (
     dedup_child_rows as _dedup_child_rows,
 )
@@ -21,12 +21,15 @@ from hypergraph.materialization._commit import (
     dedup_rows as _dedup_rows,
 )
 from hypergraph.materialization._fingerprint import compute_node_definition_hash, warn_on_unreported_settings
+from hypergraph.materialization._history import TableHistory
 from hypergraph.materialization._hypertable_viz import render_hypertable
 from hypergraph.materialization._indexes import IndexPolicy
 from hypergraph.materialization._provenance import Provenance
 from hypergraph.materialization._provenance import normalize_value as _normalize_value
 from hypergraph.materialization._schema import (
     CHANGES_COLUMN,
+    HISTORY_REMOVED_COLUMN,
+    HISTORY_VERSION_COLUMN,
     PARENT_LINK_COLUMN,
     QUESTION_COLUMN,
     RECIPE_COLUMN,
@@ -35,6 +38,7 @@ from hypergraph.materialization._schema import (
     analyze_table,
     check_public_columns,
     dead_bound_names,
+    gate_output_names,
     is_internal_column,
     python_type_to_arrow,
     refuse_computed_columns,
@@ -48,6 +52,7 @@ from hypergraph.materialization._types import (
     RecipeDrift,
     RowReceipt,
     RowStatus,
+    RowVersion,
     TableReceipt,
     TableStatus,
     WaitingRow,
@@ -63,6 +68,8 @@ if TYPE_CHECKING:
     from hypergraph.materialization._table_store import TableStore
     from hypergraph.nodes import HyperNode
     from hypergraph.runners import BaseRunner
+
+RowFilter = Mapping[str, object] | Sequence[tuple[str, str, object]]
 
 
 # The durable store the enclosing Run is recording to, or None outside one.
@@ -96,14 +103,7 @@ def pop_host_recorder(token: Token[Checkpointer | None]) -> None:
 
 
 def _public_row(row: dict[str, Any], spec: TableSpec | None = None, dead_bound: frozenset[str] | None = None) -> dict[str, Any]:
-    gate_outputs = {
-        column.name
-        for column in (spec.columns if spec is not None else ())
-        if any(
-            getattr(producer, "is_gate", False)
-            for producer in (column.produced_by if isinstance(column.produced_by, tuple) else (column.produced_by,))
-        )
-    }
+    gate_outputs = gate_output_names(spec) if spec is not None else frozenset()
     # A name the child graph binds is recipe, not data. Fresh stores no longer
     # build a column for it; a store written before that fix still holds the
     # dead column, so hide it here rather than migrate it off disk. Only the
@@ -163,6 +163,13 @@ class ChildTable:
         parent: str | None = None,
         limit: int | None = None,
         columns: list[str] | None = None,
+        as_of: int | None = None,
+    ) -> list[dict[str, Any]]:
+        with self._parent._one_state():
+            return self._select_rows(where, parent, limit, columns, as_of)
+
+    def _select_rows(
+        self, where: RowFilter | None, parent: str | None, limit: int | None, columns: list[str] | None, as_of: int | None
     ) -> list[dict[str, Any]]:
         predicates = _where_predicate(where)
         child_columns = {*self._parent._store.column_names(self._spec.name), *self._parent._declared_columns.missing_names(self._spec.name)}
@@ -180,16 +187,22 @@ class ChildTable:
         if parent is not None:
             child_predicates.append((PARENT_LINK_COLUMN, "eq", parent))
         if parent_predicates:
-            parents = self._parent._newest_rows(parent_predicates, columns=[self._parent._identity])
+            if as_of is None:
+                parents = self._parent._newest_rows(parent_predicates, columns=[self._parent._identity])
+            else:
+                parents = self._parent._rows_as_of(self._parent._spec, as_of, parent_predicates, columns=[self._parent._identity])
             parent_ids = [row[self._parent._identity] for row in parents]
             if not parent_ids:
                 return []
             child_predicates.append((PARENT_LINK_COLUMN, "in", parent_ids))
+        if as_of is not None:
+            return self._parent._rows_as_of(self._spec, as_of, child_predicates, limit=limit, columns=columns)
         key = (PARENT_LINK_COLUMN, self._spec.identity)
         return self._parent._declared_columns.newest_rows(self._spec.name, key, child_predicates, limit=limit, columns=columns)
 
-    def get(self, parent_id: str, child_id: str | int) -> dict[str, Any] | None:
-        rows = self._matching_rows([(PARENT_LINK_COLUMN, "eq", parent_id), (self._spec.identity, "eq", child_id)])
+    def get(self, parent_id: str, child_id: str | int, *, as_of: int | None = None) -> dict[str, Any] | None:
+        """One public child row, or ``None``; ``as_of`` reads it as that version left it."""
+        rows = self._matching_rows([(PARENT_LINK_COLUMN, "eq", parent_id), (self._spec.identity, "eq", child_id)], as_of=as_of)
         return self._public_row(rows[0]) if rows else None
 
     def rows(
@@ -199,15 +212,39 @@ class ChildTable:
         parent: str | None = None,
         limit: int | None = None,
         columns: list[str] | None = None,
+        as_of: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Return public child rows matching ``where``; ``columns`` reads and returns only those columns."""
+        """Return public child rows matching ``where``; ``columns`` reads and returns only those columns.
+
+        ``as_of`` reads the rows as that version left them, in key order; a filter on a parent column reads the parent
+        at the same version.
+        """
         columns = check_public_columns(columns)
         physical = None
         if columns is not None:
             held = [name for name in columns if name != self._parent._identity]
             physical = list(dict.fromkeys([self._spec.identity, PARENT_LINK_COLUMN, "_write_gen", *held]))
-        rows = self._matching_rows(where, parent=parent, limit=limit, columns=physical)
+        rows = self._matching_rows(where, parent=parent, limit=limit, columns=physical, as_of=as_of)
         return self._parent._store._project_rows([self._public_row(row) for row in rows], columns)
+
+    def versions(
+        self,
+        parent_id: str | None = None,
+        child_id: str | int | None = None,
+        *,
+        since: int = 0,
+        limit: int | None = None,
+        columns: list[str] | None = None,
+    ) -> list[RowVersion]:
+        """Every version of the child rows after ``since``, oldest first; narrowed to one parent, one child identity or one row.
+
+        Versions are the table's: one number covers a root row and its child rows. ``limit`` counts versions as
+        ``HyperTable.versions`` does, over the child rows that match.
+        """
+        columns = check_public_columns(columns)
+        where = [(name, "eq", value) for name, value in ((PARENT_LINK_COLUMN, parent_id), (self._spec.identity, child_id)) if value is not None]
+        held = None if columns is None else [name for name in columns if name != self._parent._identity]
+        return self._parent._row_versions(self._spec, where, self._public_row, since=since, limit=limit, columns=columns, held=held)
 
     def waiting(self) -> tuple[WaitingRow, ...]:
         result: list[WaitingRow] = []
@@ -244,43 +281,31 @@ class ChildTable:
             )
         require_public_changes("ChildTable.set()", self._spec.identity, fields)
         refuse_computed_columns("ChildTable.set()", self._spec, fields)
+        commit = self._parent._write_planner.commit
+        commit.start()
         rows = self._matching_rows(where)
         if not rows:
             return 0
-        self._parent._declared_columns.invalidate(self._spec.name)
-        self._parent._declared_columns.ensure(self._spec.name)
-        self._parent._store.evolve_schema(
+        write_gen = commit.next_write_gen(self._spec.name)
+        commit.evolve_schema(
             self._spec.name,
             {name: python_type_to_arrow(type(value) if value is not None else str) for name, value in fields.items()},
         )
-        write_gen = self._parent._store.max_write_gen(self._spec.name) + 1
         for existing in rows:
             row = {key: _normalize_value(value) for key, value in existing.items()}
             row.update(fields)
             row["_write_gen"] = write_gen
-            self._parent._store.write_rows(self._spec.name, [row])
-            self._parent._store.delete_rows(
-                self._spec.name,
-                [
-                    (self._spec.identity, "eq", existing[self._spec.identity]),
-                    (PARENT_LINK_COLUMN, "eq", existing[PARENT_LINK_COLUMN]),
-                    ("_write_gen", "lt", write_gen),
-                ],
-            )
+            commit.write_rows(self._spec.name, [row])
+            commit.cleanup_child_row(self._spec, existing[self._spec.identity], existing[PARENT_LINK_COLUMN], write_gen)
+        commit.publish()
         return len(rows)
 
     def delete(self, where: Any) -> int:
+        commit = self._parent._write_planner.commit
+        commit.start()
         rows = self._matching_rows(where)
-        deleted = 0
-        for row in rows:
-            generations = self._parent._store.delete_rows(
-                self._spec.name,
-                [
-                    (self._spec.identity, "eq", row[self._spec.identity]),
-                    (PARENT_LINK_COLUMN, "eq", row[PARENT_LINK_COLUMN]),
-                ],
-            )
-            deleted += generations > 0
+        deleted = sum(commit.delete_child_row(self._spec, row[self._spec.identity], row[PARENT_LINK_COLUMN]) for row in rows)
+        commit.publish()
         return deleted
 
     def count(self) -> int:
@@ -300,6 +325,7 @@ class HyperTable:
         page_max_concurrency: int = 16,
         on_error: Literal["raise", "store"] = "raise",
         name: str | None = None,
+        keep_history: bool = False,
     ) -> None:
         if runner is None:
             # Default constructed here (eagerly, at construction time) so the
@@ -313,6 +339,12 @@ class HyperTable:
                 f"Received: {on_error!r}\n\n"
                 "How to fix: pass on_error='raise' for immediate failures or "
                 "on_error='store' for typed errored rows."
+            )
+        if keep_history and on_error == "store":
+            raise GraphConfigError(
+                "HyperTable cannot keep history with on_error='store'.\n\n"
+                "on_error='store' stores rows whose steps failed, and each would become a version that readers see.\n\n"
+                "How to fix: leave on_error='raise', which keeps the last good version when a step fails, or drop keep_history=True."
             )
         if isinstance(page_max_concurrency, bool) or not isinstance(page_max_concurrency, int) or page_max_concurrency < 1:
             raise GraphConfigError(
@@ -330,6 +362,8 @@ class HyperTable:
         self._store = store
         self._on_error = on_error
         self._name = name
+        self._keep_history = keep_history
+        self._history: TableHistory | None = None
         self._runner = runner
         self._inherited_runner: tuple[Checkpointer, BaseRunner] | None = None
         self._page_max_concurrency = page_max_concurrency
@@ -365,7 +399,7 @@ class HyperTable:
         if self._analyzed:
             return
         self._analyze_graph()
-        self._resolve_store()
+        self._declared_columns.open()
         self._analyzed = True
 
     def _analyze_graph(self):
@@ -382,7 +416,8 @@ class HyperTable:
             self._components,
             self._column_graphs,
         )
-        self._declared_columns_obj = DeclaredColumns(self._store, self._spec)
+        self._resolve_store(self._spec)
+        self._declared_columns_obj = DeclaredColumns(self._store, self._spec, self._history)
         self._indexes_obj = IndexPolicy(self._store, self._spec, self._provenance_obj, self._declared_columns_obj)
         self._write_planner_obj = WritePlanner(
             self._graph,
@@ -394,6 +429,7 @@ class HyperTable:
             self._provenance_obj,
             self._declared_columns_obj,
             page_max_concurrency=self._page_max_concurrency,
+            history=self._history,
         )
 
     @property
@@ -418,9 +454,9 @@ class HyperTable:
     def _write_planner(self) -> WritePlanner:
         if self._write_planner_obj is None:
             raise RuntimeError("HyperTable write planner requested before graph analysis")
-        return self._write_planner_obj
+        return self._write_planner_obj.for_call()
 
-    def _resolve_store(self):
+    def _resolve_store(self, spec: TableSpec) -> None:
         from hypergraph.materialization._table_store import TableStore
 
         if not isinstance(self._store, TableStore):
@@ -429,8 +465,16 @@ class HyperTable:
                 f"Received: {type(self._store).__name__}\n\n"
                 "How to fix: pass LanceDBStore(...), SqliteTableStore(...), or a validated TableStore subclass."
             )
-
-        self._declared_columns.open()
+        if not self._keep_history:
+            return
+        self._history = self._store.history(spec)
+        if self._history is None:
+            raise GraphConfigError(
+                f"{type(self._store).__name__} cannot keep the history of table {spec.name!r}.\n\n"
+                "keep_history=True needs a store that publishes a row, its child rows and their earlier versions in one commit, "
+                "and this one does not.\n\n"
+                "How to fix: pass store=SqliteTableStore(path), or drop keep_history=True."
+            )
 
     def _is_async_runner(self) -> bool:
         from hypergraph.runners import AsyncRunner
@@ -803,8 +847,12 @@ class HyperTable:
             "errored_ids": tuple(sorted(errored_ids)),
         }
 
-    def get(self, identity_value: str) -> dict[str, Any] | None:
+    def get(self, identity_value: str, *, as_of: int | None = None) -> dict[str, Any] | None:
+        """One public row, or ``None``; ``as_of`` reads it as that version left it (needs ``keep_history=True``)."""
         self._ensure_analyzed()
+        if as_of is not None:
+            rows = self._rows_as_of(self._spec, as_of, [(self._identity, "eq", identity_value)])
+            return _public_row(rows[0], self._spec) if rows else None
         missing = self._declared_columns.missing_names(self._spec.name)
         row = self._store.read_one(self._spec.name, self._identity, identity_value)
         if row is None:
@@ -875,16 +923,117 @@ class HyperTable:
         self._ensure_analyzed()
         return self._write_planner.journal.rows()
 
-    def rows(self, where: Any = None, *, limit: int | None = None, columns: list[str] | None = None) -> list[dict[str, Any]]:
-        """Return public rows matching a store predicate; ``columns`` reads and returns only those columns."""
+    def rows(
+        self, where: RowFilter | None = None, *, limit: int | None = None, columns: list[str] | None = None, as_of: int | None = None
+    ) -> list[dict[str, Any]]:
+        """Return public rows matching a store predicate; ``columns`` reads and returns only those columns.
+
+        ``as_of`` reads the rows as that version left them, in key order (needs ``keep_history=True``).
+        """
         columns = check_public_columns(columns)
         self._ensure_analyzed()
-        rows = self._newest_rows(_where_predicate(where), limit=limit, columns=columns)
+        predicate = _where_predicate(where)
+        if as_of is None:
+            rows = self._newest_rows(predicate, limit=limit, columns=columns)
+        else:
+            rows = self._rows_as_of(self._spec, as_of, predicate, limit=limit, columns=columns)
         return self._store._project_rows([_public_row(row, self._spec) for row in rows], columns)
 
     def _newest_rows(self, where: list[tuple[str, str, Any]], *, limit: int | None = None, columns: list[str] | None = None) -> list[dict[str, Any]]:
         """The stored root rows whose newest generation matches ``where``."""
-        return self._declared_columns.newest_rows(self._spec.name, (self._identity,), where, limit=limit, columns=columns)
+        with self._one_state():
+            return self._declared_columns.newest_rows(self._spec.name, (self._identity,), where, limit=limit, columns=columns)
+
+    # --- History (keep_history=True) ---
+
+    @property
+    def last_version(self) -> int:
+        """The newest version of this table, child rows included; 0 before the first write. Needs ``keep_history=True``."""
+        return self._require_history("last_version").head().version
+
+    def versions(
+        self, identity_value: str | None = None, *, since: int = 0, limit: int | None = None, columns: list[str] | None = None
+    ) -> list[RowVersion]:
+        """Every version of the root rows after ``since``, oldest first, deletions included; of one row when it is named.
+
+        To follow the table, pass the last ``version`` you read as the next ``since``. ``limit`` counts versions, and
+        all the matching rows of a version come together, so that cursor never skips one. Child rows have their own
+        feed, ``child(...).versions()``, with a cursor of its own. Needs ``keep_history=True``.
+        """
+        columns = check_public_columns(columns)
+        self._ensure_analyzed()
+        where = [] if identity_value is None else [(self._identity, "eq", identity_value)]
+        public_row = partial(_public_row, spec=self._spec)
+        return self._row_versions(self._spec, where, public_row, since=since, limit=limit, columns=columns, held=columns)
+
+    def _one_state(self) -> contextlib.AbstractContextManager[None]:
+        """Reads inside see one committed state when this table keeps history."""
+        return contextlib.nullcontext() if self._history is None else self._history.reading()
+
+    def _require_history(self, asked: str) -> TableHistory:
+        self._ensure_analyzed()
+        if self._history is None:
+            raise ValueError(
+                f"HyperTable {self._spec.name!r} keeps no history, and {asked} needs it.\n\n"
+                "A table keeps the versions of its rows only when it was created with keep_history=True.\n\n"
+                "How to fix: open a new store with as_table(..., keep_history=True), or read the rows as they are now."
+            )
+        return self._history
+
+    def _rows_as_of(
+        self, spec: TableSpec, as_of: int, where: list[tuple[str, str, Any]], *, limit: int | None = None, columns: list[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """The stored rows of ``spec`` as version ``as_of`` left them, with ``None`` in each column the stored table still lacks."""
+        history = self._require_history("as_of=")
+        with history.reading():
+            last = history.head().version
+            if isinstance(as_of, bool) or not isinstance(as_of, int) or not 0 <= as_of <= last:
+                raise ValueError(
+                    f"HyperTable {self._spec.name!r} has no version {as_of!r}.\n\n"
+                    f"as_of takes a whole number from 0, before the first write, to last_version, now {last}.\n\n"
+                    "How to fix: pass a version that versions() or last_version returned."
+                )
+            missing = self._declared_columns.missing_names(spec.name)
+            stored = None if columns is None else [name for name in columns if name not in missing]
+            return fill_nulls(history.rows(spec, as_of, _as_predicate(where) or [], limit=limit, columns=stored), missing)
+
+    def _row_versions(
+        self,
+        spec: TableSpec,
+        where: list[tuple[str, str, Any]],
+        public_row: Callable[[dict[str, Any]], dict[str, Any]],
+        *,
+        since: int,
+        limit: int | None,
+        columns: list[str] | None,
+        held: list[str] | None,
+    ) -> list[RowVersion]:
+        """The versions of the rows of ``spec`` that match. ``held`` names the stored columns behind the public ``columns``."""
+        history = self._require_history("versions()")
+        for name, value, lowest in (("since", since, 0), ("limit", 1 if limit is None else limit, 1)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < lowest:
+                raise ValueError(
+                    f"versions() cannot take {name}={value!r}.\n\n"
+                    "since is the last version you have read, 0 for none, and limit is how many versions to return, 1 or more.\n\n"
+                    f"How to fix: pass {name} as a whole number, {lowest} or more."
+                )
+        with history.reading():
+            missing = self._declared_columns.missing_names(spec.name)
+            stored = None if held is None else [STATUS_COLUMNS[0], *(name for name in held if name not in missing)]
+            found = history.versions(spec, _as_predicate(where) or [], since=since, limit=limit, columns=stored)
+        versions: list[RowVersion] = []
+        for row in fill_nulls(found, missing):
+            removed = bool(row[HISTORY_REMOVED_COLUMN])
+            versions.append(
+                RowVersion(
+                    id=_normalize_value(row[spec.identity]),
+                    parent_id=None if spec.parent_link is None else _normalize_value(row[spec.parent_link]),
+                    version=int(row[HISTORY_VERSION_COLUMN]),
+                    status=None if removed else RowStatus.of_stored(row),
+                    row=None if removed else self._store._project_rows([public_row(row)], columns)[0],
+                )
+            )
+        return versions
 
     def waiting(self) -> tuple[WaitingRow, ...]:
         """Return the typed inbox of rows blocked on a human answer."""
@@ -944,6 +1093,12 @@ class HyperTable:
         """
 
         self._ensure_analyzed()
+        if self._history is not None:
+            raise GraphConfigError(
+                f"HyperTable {self._spec.name!r} keeps history, so it takes no Materialization Branch.\n\n"
+                "A branch writes its columns into the table's own rows, outside the commits that make versions.\n\n"
+                "How to fix: attach the branch to a table without keep_history=True, or derive the values in this table's graph."
+            )
         if self._branches_obj is None:
             from hypergraph.materialization._branches import BranchPolicy
 

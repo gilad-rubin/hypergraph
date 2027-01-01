@@ -9,10 +9,20 @@ import os
 import sqlite3
 import threading
 from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from hypergraph.checkpointers.sqlite import SQLITE_BUSY_TIMEOUT_MS, _ensure_wal
+from hypergraph.exceptions import StaleRowError
+from hypergraph.materialization._history import Head, RowEffect, StagedChange, TableHistory, key_columns, row_effect
+from hypergraph.materialization._schema import (
+    ARCHIVE_SUFFIX,
+    HISTORY_END_COLUMN,
+    HISTORY_REMOVED_COLUMN,
+    HISTORY_VERSION_COLUMN,
+    TableSpec,
+)
 from hypergraph.materialization._table_store import RowPredicate, TableStore, _cas_next_row, _physical_columns, _plain, _short
 
 if TYPE_CHECKING:
@@ -32,6 +42,7 @@ _KIND_LABEL = {
     "real": "float64 (float or int)",
     "bool": "bool",
     "blob": "large_binary (bytes)",
+    "json": "JSON (a list, a dict or a model)",
 }
 _ACCEPTS: dict[str, Callable[[Any], bool]] = {
     "text": lambda value: isinstance(value, str),
@@ -47,6 +58,7 @@ _WRITE_GENERATION = """COALESCE(NULLIF("_write_gen", ''), 0)"""
 # SQLite reaches a row's insertion order through any of these names, unless a
 # user column of that name (in any letter case) hides it.
 _ROWID_ALIASES = ("rowid", "_rowid_", "oid")
+_HISTORY_ROOTS, _HISTORY_TABLES = "_history_roots", "_history_tables"
 _INT64_MIN, _INT64_MAX = -(2**63), 2**63 - 1
 _INT64_WHY = "SQLite integers are 64 bits wide, from -2**63 to 2**63 - 1."
 
@@ -75,6 +87,14 @@ def _kind(arrow_type: pa.DataType) -> str:
 def _wide_int(value: Any) -> bool:
     """An int SQLite cannot bind: outside the signed 64-bit range."""
     return isinstance(value, int) and not isinstance(value, bool) and not _INT64_MIN <= value <= _INT64_MAX
+
+
+def _require_int64(name: str, value: int | None) -> None:
+    if _wide_int(value):
+        raise ValueError(
+            f"SqliteTableStore cannot take {name}={value!r}.\n\n{_INT64_WHY}\n\n"
+            f"How to fix: pass {name} as a number in that range, or leave it out to read everything."
+        )
 
 
 def _cell(table: str, column: str, kind: str, value: Any) -> Any:
@@ -252,6 +272,9 @@ class SqliteTableStore(TableStore):
     connection behind a lock, so a read waits while this store is writing; a file
     store in WAL mode waits up to 30 s for another process's write.
 
+    The store for ``as_table(..., keep_history=True)``: each table with history has its earlier versions beside it in
+    ``<table>__history``, and only such a HyperTable may write it. Every other write to it is refused here.
+
     No search and no manifests (named indexes and branches fail loudly when used).
     Needs pyarrow, as ``Table`` and ``HyperTable`` already do; never imports lancedb.
     Construction does no I/O; ``open()`` creates the file and its parent directory.
@@ -307,9 +330,25 @@ class SqliteTableStore(TableStore):
             yield self._connection(create=False)
 
     @contextlib.contextmanager
-    def _writing(self, *, create: bool = False) -> Iterator[sqlite3.Connection | None]:
+    def _snapshot(self) -> Iterator[sqlite3.Connection | None]:
+        """One read transaction: the store lock, and every read inside sees one committed state. Nested, it is the outer one."""
+        with self._lock:
+            db = self._connection(create=False)
+            if db is None or db.in_transaction:
+                yield db
+                return
+            db.execute("BEGIN")
+            try:
+                yield db
+            finally:
+                db.rollback()  # it only read, so there is nothing to commit
+
+    @contextlib.contextmanager
+    def _writing(self, table: str | None = None, *, create: bool = False) -> Iterator[sqlite3.Connection | None]:
         """One write transaction: the store lock, BEGIN IMMEDIATE before any read
-        that decides the write, COMMIT on normal exit, ROLLBACK on any exception."""
+        that decides the write, COMMIT on normal exit, ROLLBACK on any exception.
+
+        ``table`` names the one a store method changes: refused when it keeps history, which only its own commits write."""
         with self._lock:
             db = self._connection(create=create)
             if db is None:
@@ -317,6 +356,8 @@ class SqliteTableStore(TableStore):
                 return
             db.execute("BEGIN IMMEDIATE")
             try:
+                if table is not None:
+                    self._refuse_kept_history(db, table)
                 yield db
                 db.execute("COMMIT")
             except BaseException:
@@ -324,6 +365,31 @@ class SqliteTableStore(TableStore):
                     with contextlib.suppress(sqlite3.Error):
                         db.execute("ROLLBACK")
                 raise
+
+    # --- history ---
+
+    def history(self, root: TableSpec) -> TableHistory:
+        return _SqliteTableHistory(self, root)
+
+    @staticmethod
+    def _history_root(db: sqlite3.Connection, table: str) -> str | None:
+        """The root table whose history covers ``table``, or None when ``table`` keeps none."""
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (_HISTORY_TABLES,)).fetchone() is None:
+            return None
+        found = db.execute(f"SELECT root FROM {_q(_HISTORY_TABLES)} WHERE table_name = ?", (table,)).fetchone()
+        return None if found is None else str(found[0])
+
+    def _refuse_kept_history(self, db: sqlite3.Connection, table: str) -> None:
+        root = self._history_root(db, table.removesuffix(ARCHIVE_SUFFIX))
+        if root is None and table not in (_HISTORY_ROOTS, _HISTORY_TABLES):
+            return
+        raise ValueError(
+            f"SqliteTableStore cannot open or change table {table!r} here: it is part of a history"
+            f"{f' (root table {root!r})' if root is not None else ''}.\n\n"
+            "Only a HyperTable opened with keep_history=True writes such a table, so that every change becomes a version. "
+            "Nothing from this call was written.\n\n"
+            "How to fix: open the table with as_table(..., keep_history=True) and use its methods, or give this table another name."
+        )
 
     # --- schema ---
 
@@ -339,6 +405,7 @@ class SqliteTableStore(TableStore):
         with self._writing(create=True) as db:
             assert db is not None  # create=True always connects
             for table in (spec, *children):
+                self._refuse_kept_history(db, table.name)
                 kinds = self._columns(db, table.name)
                 if kinds is None:
                     kinds = self._create(db, table)
@@ -346,6 +413,14 @@ class SqliteTableStore(TableStore):
         return opened
 
     def _create(self, db: sqlite3.Connection, spec: Any) -> dict[str, str]:
+        kinds = self._new_table_kinds(db, spec)
+        declared = ", ".join(f"{_q(name)} {_DECLARED[kind]}" for name, kind in kinds.items())
+        db.execute(f"CREATE TABLE {_q(spec.name)} ({declared})")
+        return kinds
+
+    @staticmethod
+    def _new_table_kinds(db: sqlite3.Connection, spec: TableSpec) -> dict[str, str]:
+        """The columns a new table gets, by name with their kinds. Refuses a table or column name SQLite cannot take."""
         if spec.name.lower().startswith("sqlite_"):
             raise ValueError(
                 f"SqliteTableStore cannot create table {spec.name!r}.\n\n"
@@ -360,8 +435,6 @@ class SqliteTableStore(TableStore):
             _refuse_case_clash(name, kinds, "column", spec.name)
             kinds[name] = _kind(arrow_type)
         _rowid_alias(spec.name, kinds, f"create table {spec.name!r}")
-        declared = ", ".join(f"{_q(name)} {_DECLARED[kind]}" for name, kind in kinds.items())
-        db.execute(f"CREATE TABLE {_q(spec.name)} ({declared})")
         return kinds
 
     def column_names(self, table_name: str) -> list[str]:
@@ -377,7 +450,7 @@ class SqliteTableStore(TableStore):
         return declared.get(kind)
 
     def evolve_schema(self, table_name: str, new_columns: dict[str, pa.DataType]) -> list[str]:
-        with self._writing() as db:
+        with self._writing(table_name) as db:
             kinds = self._columns(db, table_name)
             if db is None or kinds is None:
                 raise KeyError(f"table {table_name!r} is not open; call open() before evolve_schema()")
@@ -407,6 +480,7 @@ class SqliteTableStore(TableStore):
         self, table_name: str, where: RowPredicate | None = None, *, limit: int | None = None, columns: list[str] | None = None
     ) -> list[dict[str, Any]]:
         _check_operators(where)
+        _require_int64("limit", limit)
         with self._reading() as db:
             kinds = self._columns(db, table_name)
             if db is None or kinds is None:
@@ -480,7 +554,7 @@ class SqliteTableStore(TableStore):
     def write_rows(self, table_name: str, rows: list[dict[str, Any]]) -> None:
         if not rows:
             return
-        with self._writing() as db:
+        with self._writing(table_name) as db:
             kinds = self._columns(db, table_name)
             if db is None or kinds is None:
                 raise KeyError(f"table {table_name!r} is not open; call open() before write_rows()")
@@ -498,7 +572,7 @@ class SqliteTableStore(TableStore):
 
     def delete_rows(self, table_name: str, where: RowPredicate) -> int:
         _check_operators(where)
-        with self._writing() as db:
+        with self._writing(table_name) as db:
             kinds = self._columns(db, table_name)
             if db is None or kinds is None:
                 return 0
@@ -518,7 +592,7 @@ class SqliteTableStore(TableStore):
         new_columns: dict[str, pa.DataType],
     ) -> bool:
         """Compare, evolve, write and drop older generations in one transaction."""
-        with self._writing() as db:
+        with self._writing(table_name) as db:
             kinds = self._columns(db, table_name)
             if db is None or kinds is None:
                 return False
@@ -550,7 +624,7 @@ class SqliteTableStore(TableStore):
             return super().update_matched(table_name, identity_column, changes, new_columns)
         if not changes:
             return []
-        with self._writing() as db:
+        with self._writing(table_name) as db:
             kinds = self._columns(db, table_name)
             clause = None if kinds is None else _where(table_name, kinds, [(identity_column, "in", list(changes))])
             if db is None or kinds is None or clause is None:
@@ -578,3 +652,366 @@ class SqliteTableStore(TableStore):
                     db.execute(f"UPDATE {_q(table_name)} SET {assignments} WHERE {rowid} = ?", [*cells, newest[str(identity)]])
             db.executemany(f"DELETE FROM {_q(table_name)} WHERE {rowid} = ?", superseded)
             return []
+
+
+def _same_cell(kind: str, stored: object, new: object) -> bool:
+    """Whether a read would return the same value after ``new`` is written over ``stored``.
+
+    SQLite keeps NaN as NULL and an int in a REAL column as a float, and the key order of a JSON object is no value."""
+    if isinstance(new, float) and math.isnan(new):
+        new = None
+    elif kind == "real" and isinstance(new, int):
+        new = float(new)
+    if kind != "json" or stored == new or not isinstance(stored, str) or not isinstance(new, str):
+        return stored == new
+    return json.dumps(json.loads(stored), sort_keys=True) == json.dumps(json.loads(new), sort_keys=True)
+
+
+@dataclass(frozen=True, slots=True)
+class _KeptTable:
+    """A table with history as it is stored now: ``kinds`` are its columns, ``key`` the ones that name a row."""
+
+    name: str
+    key: tuple[str, ...]
+    kinds: dict[str, str]
+    spec: TableSpec | None
+
+    @property
+    def archive(self) -> str:
+        return self.name + ARCHIVE_SUFFIX
+
+    @property
+    def order(self) -> str:
+        return ", ".join(_q(name) for name in self.key)
+
+
+@dataclass(frozen=True, slots=True)
+class _StoredChange:
+    """One row change against what is stored: ``before`` and ``after`` are the row's cells by column."""
+
+    table: _KeptTable
+    before: dict[str, object] | None
+    after: dict[str, object] | None
+    effect: RowEffect
+
+
+class _SqliteTableHistory(TableHistory):
+    """A root table and its child tables in one SQLite file, each with its archive beside it.
+
+    A table holds the newest version of each row, and ``<table>__history`` every version that ended. An archived row
+    answers ``as_of`` from its ``_history_version`` up to, not including, its ``_history_end``. A removal is an entry of
+    its own that starts and ends at the version that removed the row, so it answers no ``as_of`` and every ``versions()``.
+    """
+
+    def __init__(self, store: SqliteTableStore, root: TableSpec) -> None:
+        self._store = store
+        self._root = root
+        self._specs = {table.name: table for table in (root, *root.children)}
+
+    # --- opening ---
+
+    def open(self) -> None:
+        with self._store._snapshot() as db:
+            if db is not None and self._store._history_root(db, self._root.name) is not None:
+                self._check(db)
+                return
+        with self._store._writing(create=True) as db:
+            assert db is not None  # create=True always connects
+            self._check(db)
+            db.execute(
+                f"CREATE TABLE IF NOT EXISTS {_q(_HISTORY_ROOTS)} (root TEXT PRIMARY KEY, revision INTEGER NOT NULL, version INTEGER NOT NULL)"
+            )
+            db.execute(f"CREATE TABLE IF NOT EXISTS {_q(_HISTORY_TABLES)} (table_name TEXT PRIMARY KEY, root TEXT NOT NULL)")
+            db.execute(f"INSERT OR IGNORE INTO {_q(_HISTORY_ROOTS)} VALUES (?, 0, 0)", (self._root.name,))
+            for spec in self._specs.values():
+                self._add_table(db, spec)
+
+    def _check(self, db: sqlite3.Connection) -> None:
+        """Refuse what the graph declares and this file cannot hold, before any step runs."""
+        for spec in self._specs.values():
+            kinds = self._store._columns(db, spec.name)
+            if not self._keeps(db, spec):
+                self._refuse_rows_without_history(db, spec.name, kinds)
+            if kinds is None:
+                self._store._new_table_kinds(db, spec)
+                continue
+            for name, arrow_type in _physical_columns(spec):
+                kind = _kind(arrow_type)
+                if name not in kinds:
+                    _refuse_case_clash(name, kinds, "column", spec.name)
+                elif kinds[name] != kind:
+                    raise ValueError(
+                        f"SqliteTableStore cannot open table {spec.name!r}: the graph declares column {name!r} as {_KIND_LABEL[kind]}, "
+                        f"and the table stores it as {_KIND_LABEL.get(kinds[name], kinds[name])}.\n\n"
+                        "The earlier versions of each row hold values of the stored type, so the column keeps it. No step ran.\n\n"
+                        f"How to fix: declare {name!r} with the stored type, or give the new value another name."
+                    )
+
+    def _keeps(self, db: sqlite3.Connection, spec: TableSpec) -> bool:
+        """Whether ``spec``'s table is already part of this history.
+
+        Refused when it is part of another root table's, or keeps its rows under another identity."""
+        table = spec.name
+        root = self._store._history_root(db, table)
+        if root is None:
+            return False
+        if root != self._root.name:
+            raise ValueError(
+                f"SqliteTableStore cannot open table {table!r} for root table {self._root.name!r}: "
+                f"it belongs to the history of root table {root!r}.\n\n"
+                "One history covers a root table and its child tables, so a table has one root.\n\n"
+                "How to fix: give this table another name (name= for a root table, the identity for a child table), or use another file."
+            )
+        stored = self._stored_key(db, table)
+        if stored != key_columns(spec):
+            raise ValueError(
+                f"SqliteTableStore cannot open table {table!r}: the graph declares identity {spec.identity!r}, "
+                f"and the table stores it as {stored[-1]!r}.\n\n"
+                "The identity names each row in every version, so a table with history keeps it. Nothing was written.\n\n"
+                f"How to fix: declare identity={stored[-1]!r} again, or use another table (name= for a root table) or another file."
+            )
+        return True
+
+    @staticmethod
+    def _stored_key(db: sqlite3.Connection, table: str) -> tuple[str, ...]:
+        """The columns that name a row of a table with history, as it was created."""
+        return tuple(str(column[2]) for column in db.execute(f"PRAGMA index_info({_q(f'ix__{table}__key')})"))
+
+    def _refuse_rows_without_history(self, db: sqlite3.Connection, table: str, kinds: dict[str, str] | None) -> None:
+        if self._store._columns(db, table + ARCHIVE_SUFFIX) is not None:
+            problem = f"the name of its history, {table + ARCHIVE_SUFFIX!r}, is taken by another table"
+        elif kinds is not None and db.execute(f"SELECT 1 FROM {_q(table)} LIMIT 1").fetchone() is not None:
+            problem = "it already holds rows that have no history"
+        else:
+            return
+        raise ValueError(
+            f"SqliteTableStore cannot keep the history of table {table!r}: {problem}.\n\n"
+            "A history starts with the table's first row. Nothing was written.\n\n"
+            "How to fix: open a new file, SqliteTableStore(other_path), with keep_history=True and insert the rows there."
+        )
+
+    def _add_table(self, db: sqlite3.Connection, spec: TableSpec) -> dict[str, str]:
+        """Give ``spec``'s table, its history and its declared columns what the file lacks of them. Returns its columns."""
+        import pyarrow as pa
+
+        name, archive = spec.name, spec.name + ARCHIVE_SUFFIX
+        keeps = self._keeps(db, spec)
+        kinds = self._store._columns(db, name) or self._store._create(db, spec)
+        if keeps:
+            return self._add_columns(db, name, kinds, dict(_physical_columns(spec)))
+        self._refuse_rows_without_history(db, name, kinds)
+        kinds = self._store._add_columns(db, name, kinds, {**dict(_physical_columns(spec)), HISTORY_VERSION_COLUMN: pa.int64()})
+        columns = ", ".join(f"{_q(column)} {_DECLARED[kind]}" for column, kind in kinds.items())
+        db.execute(
+            f"CREATE TABLE {_q(archive)} ({columns}, {_q(HISTORY_END_COLUMN)} INTEGER NOT NULL, {_q(HISTORY_REMOVED_COLUMN)} BOOLEAN NOT NULL)"
+        )
+        key = ", ".join(_q(column) for column in key_columns(spec))
+        version, end, gen = _q(HISTORY_VERSION_COLUMN), _q(HISTORY_END_COLUMN), _q("_write_gen")
+        for unique, suffix, table, indexed in (
+            ("UNIQUE ", "key", name, key),
+            ("", "version", name, version),
+            ("", "gen", name, gen),
+            ("UNIQUE ", "history_key", archive, f"{key}, {version}"),
+            ("", "history_version", archive, version),
+            ("", "history_end", archive, end),
+            ("", "history_gen", archive, gen),
+        ):
+            db.execute(f"CREATE {unique}INDEX {_q(f'ix__{name}__{suffix}')} ON {_q(table)} ({indexed})")
+        db.execute(f"INSERT INTO {_q(_HISTORY_TABLES)} VALUES (?, ?)", (name, self._root.name))
+        return kinds
+
+    def _add_columns(self, db: sqlite3.Connection, table: str, kinds: dict[str, str], columns: dict[str, pa.DataType]) -> dict[str, str]:
+        """Add the columns the table lacks, to its archive too: an older version shows NULL for them."""
+        lacking = {name: arrow_type for name, arrow_type in columns.items() if name not in kinds}
+        if not lacking:
+            return kinds
+        archive = table + ARCHIVE_SUFFIX
+        self._store._add_columns(db, archive, self._store._columns(db, archive) or {}, lacking)
+        return self._store._add_columns(db, table, kinds, lacking)
+
+    # --- the newest state ---
+
+    @contextlib.contextmanager
+    def reading(self) -> Iterator[None]:
+        with self._store._snapshot():
+            yield
+
+    def head(self) -> Head:
+        with self._store._snapshot() as db:
+            return self._head(db)
+
+    def _head(self, db: sqlite3.Connection | None) -> Head:
+        found = None
+        if db is not None and self._store._history_root(db, self._root.name) is not None:
+            found = db.execute(f"SELECT revision, version FROM {_q(_HISTORY_ROOTS)} WHERE root = ?", (self._root.name,)).fetchone()
+        if found is None:
+            raise RuntimeError(
+                f"Table {self._root.name!r} has no history in SqliteTableStore({self._store._path!r}) any more.\n\n"
+                "The file was replaced or removed after the table was opened.\n\n"
+                "How to fix: open the table again with as_table(..., keep_history=True)."
+            )
+        return Head(*found)
+
+    def _table(self, db: sqlite3.Connection, name: str) -> _KeptTable | None:
+        """A table of this root as it is stored, or None when no commit has created it yet."""
+        kinds = self._store._columns(db, name)
+        if kinds is None or self._store._history_root(db, name) != self._root.name:
+            return None
+        return _KeptTable(name, self._stored_key(db, name), kinds, self._specs.get(name))
+
+    def _tables(self, db: sqlite3.Connection) -> dict[str, _KeptTable]:
+        """Every table of this root, those the graph no longer declares too."""
+        names = [str(row[0]) for row in db.execute(f"SELECT table_name FROM {_q(_HISTORY_TABLES)} WHERE root = ?", (self._root.name,))]
+        return {name: table for name in names if (table := self._table(db, name)) is not None}
+
+    # --- commits ---
+
+    def commit(self, change: StagedChange) -> Head:
+        with self._store._writing() as db:
+            head = self._head(db)
+            assert db is not None  # _head raises without a file
+            self._raise_if_stale(db, change)
+            for spec in self._specs.values():
+                kinds = self._add_table(db, spec)
+                self._add_columns(db, spec.name, kinds, dict(change.new_columns.get(spec.name, {})))
+            changes = [found for found in self._stored_changes(db, change) if found.effect is not RowEffect.NONE]
+            if not changes:
+                return head
+            revision = head.revision + 1
+            version = head.version + any(found.effect is RowEffect.VERSION for found in changes)
+            for found in changes:
+                self._apply(db, found, revision, version)
+            db.execute(f"UPDATE {_q(_HISTORY_ROOTS)} SET revision = ?, version = ? WHERE root = ?", (revision, version, self._root.name))
+            return Head(revision, version)
+
+    def _raise_if_stale(self, db: sqlite3.Connection, change: StagedChange) -> None:
+        for table in self._tables(db).values():
+            parent = table.key[0]
+            touched = _where(table.name, table.kinds, [(parent, "in", change.parents)])
+            if touched is None:
+                continue
+            clause, params = touched
+            for name in (table.name, table.archive):
+                newer = db.execute(
+                    f"SELECT {_q(parent)} FROM {_q(name)}{clause} AND {_q('_write_gen')} > ? LIMIT 1", [*params, change.seen]
+                ).fetchone()
+                if newer is not None:
+                    raise StaleRowError(table=self._root.name, id=newer[0])
+
+    def _stored_changes(self, db: sqlite3.Connection, change: StagedChange) -> Iterator[_StoredChange]:
+        """Each staged row beside the one it replaces, and, after a removed root row, each child row below it."""
+        tables = self._tables(db)
+        for staged in change.rows:
+            table = tables[staged.table.name]
+            before = next(iter(self._cells(db, table, staged.key)), None)
+            after = None
+            if staged.row is not None:
+                after = {name: _cell(table.name, name, kind, staged.row.get(name)) for name, kind in table.kinds.items()}
+                if before is not None:
+                    after = {name: before[name] if _same_cell(table.kinds[name], before[name], cell) else cell for name, cell in after.items()}
+            yield _StoredChange(table, before, after, row_effect(table.spec, before, after))
+            if staged.row is not None or table.name != self._root.name:
+                continue
+            for child in tables.values():
+                if child.name != self._root.name:
+                    for below in self._cells(db, child, staged.key):
+                        yield _StoredChange(child, below, None, RowEffect.VERSION)
+
+    @staticmethod
+    def _at_key(table: _KeptTable, key: tuple[object, ...]) -> tuple[str, list[object]]:
+        """The WHERE clause for one row, or, with a key of only the parent's identity, for every row below it."""
+        clause = _where(table.name, table.kinds, [(column, "eq", value) for column, value in zip(table.key, key, strict=False)])
+        assert clause is not None  # the key columns are in every table
+        return clause
+
+    def _cells(self, db: sqlite3.Connection, table: _KeptTable, key: tuple[object, ...]) -> list[dict[str, object]]:
+        """The newest rows at ``key``, each with its cells as SQLite holds them."""
+        names = list(table.kinds)
+        clause, params = self._at_key(table, key)
+        found = db.execute(f"SELECT {', '.join(map(_q, names))} FROM {_q(table.name)}{clause}", params).fetchall()
+        return [dict(zip(names, values, strict=True)) for values in found]
+
+    def _apply(self, db: sqlite3.Connection, change: _StoredChange, revision: int, version: int) -> None:
+        table, before, after = change.table, change.before, change.after
+        kept_version = version
+        if before is not None:
+            if change.effect is RowEffect.VERSION:
+                self._insert_cells(db, table.archive, {**before, HISTORY_END_COLUMN: version, HISTORY_REMOVED_COLUMN: False})
+            else:
+                kept_version = cast(int, before[HISTORY_VERSION_COLUMN])
+            clause, params = self._at_key(table, tuple(before[column] for column in table.key))
+            db.execute(f"DELETE FROM {_q(table.name)}{clause}", params)
+        if after is not None:
+            self._insert_cells(db, table.name, {**after, "_write_gen": revision, HISTORY_VERSION_COLUMN: kept_version})
+        elif before is not None:
+            removal = {**{column: before[column] for column in table.key}, "_write_gen": revision, HISTORY_VERSION_COLUMN: version}
+            self._insert_cells(db, table.archive, {**removal, HISTORY_END_COLUMN: version, HISTORY_REMOVED_COLUMN: True})
+
+    @staticmethod
+    def _insert_cells(db: sqlite3.Connection, table: str, cells: dict[str, object]) -> None:
+        db.execute(f"INSERT INTO {_q(table)} ({', '.join(map(_q, cells))}) VALUES ({', '.join(['?'] * len(cells))})", list(cells.values()))
+
+    # --- history reads ---
+
+    def rows(
+        self, table: TableSpec, as_of: int, where: RowPredicate, *, limit: int | None = None, columns: list[str] | None = None
+    ) -> list[dict[str, object]]:
+        _check_operators(where)
+        _require_int64("limit", limit)
+        with self._store._snapshot() as db:
+            kept = None if db is None else self._table(db, table.name)
+            if db is None or kept is None:
+                return []
+            fetch = self._store._projection(kept.name, kept.kinds, columns)
+            found = _where(kept.name, kept.kinds, where)
+            if found is None:
+                return []
+            clause, params = found
+            clause += " AND " if clause else " WHERE "
+            selected = ", ".join(_q(name) for name in dict.fromkeys([*kept.key, *fetch]))
+            started = f"{_q(HISTORY_VERSION_COLUMN)} <= ?"
+            sql = (
+                f"SELECT {selected} FROM {_q(kept.name)}{clause}{started}"
+                f" UNION ALL SELECT {selected} FROM {_q(kept.archive)}{clause}{started}"
+                f" AND {_q(HISTORY_END_COLUMN)} > ? AND {_q(HISTORY_REMOVED_COLUMN)} = 0 ORDER BY {kept.order} LIMIT ?"
+            )
+            names = list(dict.fromkeys([*kept.key, *fetch]))
+            values = db.execute(sql, [*params, as_of, *params, as_of, as_of, -1 if limit is None else limit])
+            return self._store._project_rows([self._store._row(names, kept.kinds, row) for row in values], fetch)
+
+    def versions(
+        self, table: TableSpec, where: RowPredicate, *, since: int = 0, limit: int | None = None, columns: list[str] | None = None
+    ) -> list[dict[str, object]]:
+        _check_operators(where)
+        _require_int64("since", since)
+        _require_int64("limit", limit)
+        with self._store._snapshot() as db:
+            kept = None if db is None else self._table(db, table.name)
+            found = None if kept is None else _where(kept.name, kept.kinds, where)
+            if db is None or kept is None or found is None:
+                return []
+            clause, params = found
+            clause += " AND " if clause else " WHERE "
+            version = _q(HISTORY_VERSION_COLUMN)
+            last = self._head(db).version
+            if limit is not None:
+                later = f"{clause}{version} > ?"
+                last = db.execute(
+                    f"SELECT MAX(found) FROM (SELECT {version} AS found FROM {_q(kept.name)}{later}"
+                    f" UNION SELECT {version} FROM {_q(kept.archive)}{later} ORDER BY found LIMIT ?)",
+                    [*params, since, *params, since, limit],
+                ).fetchone()[0]
+                if last is None:
+                    return []
+            fetch = self._store._projection(kept.name, kept.kinds, columns)
+            names = list(dict.fromkeys([*kept.key, HISTORY_VERSION_COLUMN, *fetch]))
+            selected = ", ".join(map(_q, names))
+            between = f"{clause}{version} > ? AND {version} <= ?"
+            sql = (
+                f"SELECT {selected}, 0 AS {_q(HISTORY_REMOVED_COLUMN)} FROM {_q(kept.name)}{between}"
+                f" UNION ALL SELECT {selected}, {_q(HISTORY_REMOVED_COLUMN)} FROM {_q(kept.archive)}{between}"
+                f" ORDER BY {version}, {kept.order}"
+            )
+            kinds = {**kept.kinds, HISTORY_REMOVED_COLUMN: "bool"}
+            values = db.execute(sql, [*params, since, last, *params, since, last])
+            return [self._store._row([*names, HISTORY_REMOVED_COLUMN], kinds, row) for row in values]

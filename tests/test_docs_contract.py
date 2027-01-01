@@ -50,6 +50,7 @@ from hypergraph.materialization import (
     PartialRow,
     RowReceipt,
     RowStatus,
+    RowVersion,
     SqliteTableStore,
     TableReceipt,
     WaitingRow,
@@ -292,11 +293,12 @@ def test_hypertable_docs_pin_graph_backed_receipt_contract() -> None:
     human = _read("docs/03-patterns/07-human-in-the-loop.md")
 
     parameters = inspect.signature(Graph.as_table).parameters
-    assert tuple(parameters) == ("self", "identity", "store", "runner", "page_max_concurrency", "on_error", "name")
+    assert tuple(parameters) == ("self", "identity", "store", "runner", "page_max_concurrency", "on_error", "name", "keep_history")
     assert parameters["runner"].default is None
     assert parameters["page_max_concurrency"].default == 16
     assert parameters["on_error"].default == "raise"
     assert parameters["name"].default is None
+    assert parameters["keep_history"].default is False
     assert isinstance(HyperTable.store, property)
 
     attach_parameters = inspect.signature(HyperTable.attach).parameters
@@ -320,6 +322,7 @@ def test_hypertable_docs_pin_graph_backed_receipt_contract() -> None:
     assert tuple(ErroredRow.__dataclass_fields__) == ("id", "error", "row")
     assert tuple(PartialRow.__dataclass_fields__) == ("id", "changes", "row")
     assert tuple(ColumnChange.__dataclass_fields__) == ("column", "reason", "node", "error")
+    assert tuple(RowVersion.__dataclass_fields__) == ("id", "parent_id", "version", "status", "row")
     assert {status.value for status in RowStatus} == {"complete", "waiting", "error", "partial"}
     assert {reason.value for reason in ChangeReason} == {"node_error", "upstream_error", "not_run"}
     assert {outcome.value for outcome in WriteOutcome} == {"inserted", "updated", "skipped", "healed"}

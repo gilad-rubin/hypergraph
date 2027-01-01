@@ -45,10 +45,24 @@ PROVENANCE_PREFIX = "_provenance_"
 # the column via idempotent schema evolution on first stamped write; rows
 # without it read as drifted-UNKNOWN, never as current (see RecipeDrift).
 RECIPE_COLUMN = "_recipe_fingerprint"
+# What a history table (keep_history=True) keeps beside a row: the version that
+# gave the row its values, and, in the archive, the version that ended it and
+# whether the entry records a removal.
+HISTORY_VERSION_COLUMN = "_history_version"
+HISTORY_END_COLUMN = "_history_end"
+HISTORY_REMOVED_COLUMN = "_history_removed"
+HISTORY_COLUMNS = (HISTORY_VERSION_COLUMN, HISTORY_END_COLUMN, HISTORY_REMOVED_COLUMN)
 
 # Names a user may not give an identity/source/derived column. A reserved name is
 # any framework-managed column plus the parent link.
-RESERVED_NAMES = frozenset({*FINGERPRINT_COLUMNS, *STATUS_COLUMNS, PARENT_LINK_COLUMN, RECIPE_COLUMN, QUESTION_COLUMN, CHANGES_COLUMN})
+RESERVED_NAMES = frozenset(
+    {*FINGERPRINT_COLUMNS, *STATUS_COLUMNS, PARENT_LINK_COLUMN, RECIPE_COLUMN, QUESTION_COLUMN, CHANGES_COLUMN, *HISTORY_COLUMNS}
+)
+
+# Table names a store keeps for the history of its tables.
+HISTORY_TABLE_PREFIX = "_history_"
+ARCHIVE_SUFFIX = "__history"
+RESERVED_TABLE_SUFFIXES = (ARCHIVE_SUFFIX, "__head")
 
 
 def is_reserved_name(name: str) -> bool:
@@ -61,6 +75,7 @@ def is_internal_column(name: str) -> bool:
         name in FINGERPRINT_COLUMNS
         or name in STATUS_COLUMNS
         or name in (PARENT_LINK_COLUMN, RECIPE_COLUMN, QUESTION_COLUMN, CHANGES_COLUMN)
+        or name in HISTORY_COLUMNS
         or name.startswith(PROVENANCE_PREFIX)
     )
 
@@ -142,6 +157,18 @@ class TableSpec:
 def record_columns(spec: TableSpec) -> dict[str, Any]:
     """The columns declared as a model, a dataclass or a list of them, by name, with their Arrow types."""
     return {column.name: column.arrow_type for column in spec.columns if _holds_struct(column.arrow_type)}
+
+
+def gate_output_names(spec: TableSpec) -> frozenset[str]:
+    """The columns a gate produces. They steer the run, so a public row leaves them out."""
+    return frozenset(
+        column.name
+        for column in spec.columns
+        if any(
+            getattr(producer, "is_gate", False)
+            for producer in (column.produced_by if isinstance(column.produced_by, tuple) else (column.produced_by,))
+        )
+    )
 
 
 def _holds_struct(arrow_type: Any) -> bool:
@@ -497,6 +524,18 @@ def _validate_column_name(name: str, context: str) -> None:
         )
 
 
+def _refuse_reserved_table_name(name: str, identity: str) -> None:
+    lowered = name.lower()
+    if not lowered.startswith(HISTORY_TABLE_PREFIX) and not lowered.endswith(RESERVED_TABLE_SUFFIXES):
+        return
+    raise GraphConfigError(
+        f"HyperTable table name {name!r} is reserved.\n\n"
+        f"A store keeps the history of its tables under names that start with {HISTORY_TABLE_PREFIX!r} "
+        f"or end with {' or '.join(map(repr, RESERVED_TABLE_SUFFIXES))}, and this table resolves to one (identity {identity!r}).\n\n"
+        "How to fix: give the root table another name= or the table another identity."
+    )
+
+
 def _internal_columns() -> list[ColumnSpec]:
     return [
         _column("_row_fingerprint", role="internal"),
@@ -539,6 +578,8 @@ def analyze_table(
             f"(identity {identity!r}, name={name!r}), so journal rows would read back as rows of this table.\n\n"
             f'How to fix: pass a different name= or identity, e.g. name="{table_name}_rows".'
         )
+    for named, named_by in ((table_name, identity), *((spec.name, spec.identity) for spec in child_specs)):
+        _refuse_reserved_table_name(named, named_by)
     # A child table is named after its child identity, so a fan-out that
     # resolves to the recipe journal's or the root table's name (#499), or two
     # that resolve to one name (#519), would write one physical table.

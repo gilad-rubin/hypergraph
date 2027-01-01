@@ -19,17 +19,21 @@ The checks assert only *observable* behavior, so they pass for both Arrow-native
 stores (which use the Arrow types) and schemaless stores (which ignore them).
 The required abstract methods and ``update_matched``, which every store has, are
 exercised; optional methods (``search``, ``save_manifest`` / ``load_manifest``)
-are out of scope.
+are out of scope. A store whose ``history()`` returns a ``TableHistory`` is also
+checked for what ``as_table(..., keep_history=True)`` relies on.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import pyarrow as pa
 
+from hypergraph.exceptions import StaleRowError
 from hypergraph.materialization._commit import dedup_rows
+from hypergraph.materialization._history import Head, RowChange, StagedChange, TableHistory
 from hypergraph.materialization._schema import ColumnSpec, TableSpec
 from hypergraph.materialization._table_store import TableStore
 
@@ -378,6 +382,167 @@ def _check_update_matched_starts_from_the_newest_generation(store: TableStore) -
             )
 
 
+def _history_spec(name: str) -> TableSpec:
+    """A root table and one child table, ``<name>_kid``."""
+    return replace(_spec(name), children=[_spec(f"{name}_kid", identity="kid", parent_link=True)])
+
+
+def _open_history(store: TableStore, root: TableSpec) -> TableHistory:
+    history = store.history(root)
+    assert history is not None, "history() must return a TableHistory for every root table once it does for one"
+    history.open()
+    return history
+
+
+def _root_change(root: TableSpec, idval: str, n: int | None, **extra: object) -> RowChange:
+    return RowChange(root, (idval,), None if n is None else {**_row(idval, n, 0), "_row_fingerprint": "fp", **extra})
+
+
+def _child_change(root: TableSpec, parent: str, idval: str, n: int | None) -> RowChange:
+    child = root.children[0]
+    return RowChange(child, (parent, idval), None if n is None else _row(idval, n, 0, idcol="kid", _parent_id=parent))
+
+
+def _commit(history: TableHistory, *rows: RowChange, seen: int | None = None) -> Head:
+    return history.commit(StagedChange(history.head().revision if seen is None else seen, rows, {}))
+
+
+def _events(rows: list[dict[str, object]], key: str) -> list[tuple[object, ...]]:
+    return [(row["_history_version"], row[key], None if row["_history_removed"] else row["n"]) for row in rows]
+
+
+def _check_history_answers_every_version(store: TableStore) -> None:
+    root = _history_spec("h_versions")
+    child, history = root.children[0], _open_history(store, root)
+    assert history.head() == Head(0, 0), f"a new history starts at revision 0 and version 0; got {history.head()}"
+    _commit(history, _root_change(root, "b", 1), _child_change(root, "b", "k2", 2), _child_change(root, "b", "k1", 1))
+    _commit(history, _root_change(root, "a", 1))
+    _commit(history, _root_change(root, "b", 5), _child_change(root, "b", "k2", None))
+    head = _commit(history, _root_change(root, "b", None))
+    _commit(history, _root_change(root, "b", 1))
+
+    assert head == Head(4, 4), f"each commit that changes a public value moves both counters by one; got {head} after four"
+    found = {version: [(row["cid"], row["n"]) for row in history.rows(root, version, [])] for version in range(6)}
+    assert found == {0: [], 1: [("b", 1)], 2: [("a", 1), ("b", 1)], 3: [("a", 1), ("b", 5)], 4: [("a", 1)], 5: [("a", 1), ("b", 1)]}, (
+        f"rows(as_of) must return each version's rows in key order, and a row that came back; got {found}"
+    )
+    below = {version: [(row["kid"], row["n"]) for row in history.rows(child, version, [("_parent_id", "eq", "b")])] for version in range(6)}
+    assert below == {0: [], 1: [("k1", 1), ("k2", 2)], 2: [("k1", 1), ("k2", 2)], 3: [("k1", 1)], 4: [], 5: []}, (
+        f"rows(as_of) of a child table must follow its parent, and removing a root row must remove the child rows below it; got {below}"
+    )
+    narrowed = history.rows(root, 3, [("n", "gte", 1)], limit=1, columns=["n"])
+    assert narrowed == [{"n": 1}], f"rows() must filter, limit in key order and return only the named columns; got {narrowed}"
+    newest = {row["cid"]: row["n"] for row in store.read_rows(root.name)}
+    assert newest == {"a": 1, "b": 1} and store.count(root.name) == 2, f"the table itself must hold only the newest rows; got {newest}"
+
+
+def _check_history_feed_keeps_versions_whole(store: TableStore) -> None:
+    root = _history_spec("h_feed")
+    child, history = root.children[0], _open_history(store, root)
+    _commit(history, _root_change(root, "b", 1), _root_change(root, "a", 1), _child_change(root, "a", "k2", 1), _child_change(root, "a", "k1", 1))
+    _commit(history, _root_change(root, "a", 2))
+    _commit(history, _root_change(root, "b", None), _root_change(root, "a", None))
+
+    everything = [(1, "a", 1), (1, "b", 1), (2, "a", 2), (3, "a", None), (3, "b", None)]
+    got = _events(history.versions(root, []), "cid")
+    assert got == everything, f"versions() must return each event once, by version and then key, removals included; got {got}"
+    for limit, since, want in ((1, 0, everything[:2]), (2, 0, everything[:3]), (1, 2, everything[3:]), (9, 1, everything[2:]), (1, 3, [])):
+        got = _events(history.versions(root, [], since=since, limit=limit), "cid")
+        assert got == want, f"versions(since={since}, limit={limit}) must count whole versions after since; got {got}, expected {want}"
+    got = _events(history.versions(root, [("cid", "eq", "b")], limit=2), "cid")
+    assert got == [(1, "b", 1), (3, "b", None)], f"limit must count the versions that match the filter; got {got}"
+    got = _events(history.versions(child, [], columns=["n"]), "kid")
+    assert got == [(1, "k1", 1), (1, "k2", 1), (3, "k1", None), (3, "k2", None)], f"a removed root row must remove its child rows; got {got}"
+
+
+def _check_history_makes_versions_only_of_public_changes(store: TableStore) -> None:
+    root = _history_spec("h_public")
+    history = _open_history(store, root)
+    row = _root_change(root, "a", 1)
+    _commit(history, row)
+    for change, want, why in (
+        (row, Head(1, 1), "a row that changes nothing must not be written"),
+        (_root_change(root, "z", None), Head(1, 1), "removing a row that is not stored must not be written"),
+        (_root_change(root, "a", 1, _row_fingerprint="other"), Head(2, 1), "a change of an internal column must move only the revision"),
+        (_root_change(root, "a", 1, _row_fingerprint="other", _status="waiting"), Head(3, 2), "a change of _status must make a version"),
+    ):
+        got = _commit(history, change)
+        assert got == want == history.head(), f"{why}; got {got}, expected {want}"
+    events = _events(history.versions(root, []), "cid")
+    assert events == [(1, "a", 1), (2, "a", 1)], f"versions() must not show a change of internal columns; got {events}"
+
+
+def _check_history_refuses_a_stale_commit(store: TableStore) -> None:
+    root = _history_spec("h_stale")
+    history = _open_history(store, root)
+
+    def everything() -> tuple[object, ...]:
+        return history.head(), history.versions(root, []), history.versions(root.children[0], [])
+
+    _commit(history, _root_change(root, "a", 1), _root_change(root, "b", 1), _child_change(root, "a", "k1", 1))
+    others = {
+        "its row": _root_change(root, "a", 2),
+        "an internal column of its row": _root_change(root, "a", 2, _row_fingerprint="other"),
+        "a new child row": _child_change(root, "a", "k2", 1),
+        "a removed child row": _child_change(root, "a", "k2", None),
+        "its removal": _root_change(root, "a", None),
+    }
+    for what, other in others.items():
+        seen = history.head().revision
+        _commit(history, other)
+        before = everything()
+        for change in (_root_change(root, "a", 9), _child_change(root, "a", "k9", 9)):
+            try:
+                _commit(history, _root_change(root, "b", 9), change, seen=seen)
+            except StaleRowError as error:
+                assert error.id == "a", f"StaleRowError must name the root row that changed; got {error.id!r}"
+            else:
+                raise AssertionError(f"commit() must raise StaleRowError when a commit after `seen` changed {what}")
+            assert everything() == before, f"a refused commit must write nothing, after {what} changed"
+    seen = history.head().revision
+    _commit(history, _root_change(root, "a", 1))
+    _commit(history, _root_change(root, "b", 2), seen=seen)
+
+
+def _check_history_keeps_older_rows_when_a_column_is_added(store: TableStore) -> None:
+    root = _history_spec("h_columns")
+    history = _open_history(store, root)
+    _commit(history, _root_change(root, "a", 1))
+    history.commit(StagedChange(history.head().revision, (_root_change(root, "a", 2, extra="x"),), {root.name: {"extra": pa.utf8()}}))
+    got = [[row["extra"] for row in history.rows(root, version, [])] for version in (1, 2)]
+    assert got == [[None], ["x"]], f"a column added later must read as None in an older version; got {got}"
+    again = _open_history(store, root)
+    assert again.head() == Head(2, 2), f"opening a history again must leave it as it is; got {again.head()}"
+
+
+def _check_history_refuses_other_writes(store: TableStore) -> None:
+    root = _history_spec("h_guard")
+    _commit(_open_history(store, root), _root_change(root, "a", 1))
+    writes: dict[str, Callable[[], object]] = {
+        "open": lambda: store.open(root, root.children),
+        "write_rows": lambda: store.write_rows(root.name, [_row("b", 1, 9)]),
+        "delete_rows": lambda: store.delete_rows(root.name, [("cid", "eq", "a")]),
+        "evolve_schema": lambda: store.evolve_schema(root.name, {"extra": pa.utf8()}),
+        "update_matched": lambda: store.update_matched(root.name, "cid", {"a": {"n": 2}}, {}),
+    }
+    for method, write in writes.items():
+        try:
+            write()
+        except ValueError:
+            continue
+        raise AssertionError(f"{method}() must raise ValueError on a table with history, which only TableHistory.commit() may write")
+    plain = _spec("h_plain")
+    store.open(plain, [])
+    store.write_rows(plain.name, [_row("a", 1, 1)])
+    history = store.history(plain)
+    assert history is not None
+    try:
+        history.open()
+    except ValueError:
+        return
+    raise AssertionError("TableHistory.open() must refuse a table that holds rows without history")
+
+
 _CHECKS: list[Callable[[TableStore], None]] = [
     _check_open_and_roundtrip,
     _check_read_one_returns_newest_generation,
@@ -409,6 +574,16 @@ _PROJECTION_CHECKS: list[Callable[[TableStore], None]] = [
     _check_read_one_column_projection,
 ]
 
+# Keeping history is a capability too: these run only when ``history()`` returns one.
+_HISTORY_CHECKS: list[Callable[[TableStore], None]] = [
+    _check_history_answers_every_version,
+    _check_history_feed_keeps_versions_whole,
+    _check_history_makes_versions_only_of_public_changes,
+    _check_history_refuses_a_stale_commit,
+    _check_history_keeps_older_rows_when_a_column_is_added,
+    _check_history_refuses_other_writes,
+]
+
 
 def check_store_conformance(store: TableStore) -> None:
     """Drive a fresh, empty ``store`` through the TableStore behavioral contract.
@@ -420,6 +595,7 @@ def check_store_conformance(store: TableStore) -> None:
     The column-projection checks are conditional: they run only when the store
     advertises ``supports_column_projection()`` (its read methods accept the
     ``columns=`` kwarg). A store that predates projection stays fully green.
+    The history checks run only when ``history()`` returns a ``TableHistory``.
     """
     if not isinstance(store, TableStore):
         raise TypeError(f"store must subclass TableStore, got {type(store).__name__}")
@@ -427,6 +603,8 @@ def check_store_conformance(store: TableStore) -> None:
     checks = list(_CHECKS)
     if store.supports_column_projection():
         checks += _PROJECTION_CHECKS
+    if store.history(_history_spec("h_supported")) is not None:
+        checks += _HISTORY_CHECKS
 
     failures: list[str] = []
     for check in checks:

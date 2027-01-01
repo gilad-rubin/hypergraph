@@ -7,6 +7,16 @@ was recreated, so they are not links.
 
 ### Added
 
+- **HyperTable: `as_table(..., keep_history=True)` keeps every version of every row**, child rows included, in a
+  `SqliteTableStore`. `get(id, as_of=3)` and `rows(as_of=3)` read the table as version 3 left it, `versions(since=cursor)`
+  lists what changed since, deletions included, and `last_version` is the newest. A root row and its child rows make one
+  version, and a write that changes no value makes none. A write that another one overtook raises the new `StaleRowError`
+  and writes nothing of that row. It needs a new table and `on_error="raise"`; `LanceDBStore` and `attach()` are refused.
+  See [History](08-hypertable/api-reference.md#history).
+
+- **HyperTable: `TableStore.history(root)`**, the store method behind it. The default returns `None`: this store keeps no
+  history. `check_store_conformance` checks a store that returns one.
+
 - **HyperTable: a row can bring the dict that `map_over(..., identity=...)` maps over.** When no step returns `pages`,
   `table.insert(doc_id="d1", pages={1: Page(...)})` makes the child rows from it. The dict is kept in the child rows, never
   in a column of the parent. `update("d1", pages=...)` adds, changes and retires child rows by key, and a write that leaves
