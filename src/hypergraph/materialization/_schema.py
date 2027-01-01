@@ -16,6 +16,7 @@ import types
 import typing
 from collections.abc import Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from pydantic import BaseModel, RootModel
@@ -24,6 +25,8 @@ from hypergraph.graph import GraphConfigError
 from hypergraph.nodes import GraphNode
 
 if TYPE_CHECKING:
+    import pyarrow as pa
+
     from hypergraph import Graph
 
 _Row = TypeVar("_Row", bound=Mapping[str, object])
@@ -125,11 +128,14 @@ def require_row_identity(verb: str, identity: str, rows: Iterable[_Row]) -> list
 
 @dataclass(frozen=True)
 class ColumnSpec:
+    """One column of a table. Without ``stored`` no row holds it: a step makes it, and only its provenance stamp is kept."""
+
     name: str
     role: str  # identity, source, derived, parent_link, internal
     produced_by: Any = None
     content_key: bool = False
     arrow_type: Any = None
+    stored: bool = True
 
 
 @dataclass(frozen=True)
@@ -153,10 +159,15 @@ class TableSpec:
         """The ``map_over`` inputs that no step returns, so each row brings them. No column holds such a dict: its child rows do."""
         return tuple(dict.fromkeys(child.map_input for child in self.children if child.from_source and child.map_input))
 
+    @cached_property
+    def excluded(self) -> frozenset[str]:
+        """The columns no row holds: ``as_table(exclude=...)`` names them, or an ephemeral step makes them."""
+        return frozenset(column.name for column in self.columns if not column.stored)
+
 
 def record_columns(spec: TableSpec) -> dict[str, Any]:
     """The columns declared as a model, a dataclass or a list of them, by name, with their Arrow types."""
-    return {column.name: column.arrow_type for column in spec.columns if _holds_struct(column.arrow_type)}
+    return {column.name: column.arrow_type for column in spec.columns if column.stored and _holds_struct(column.arrow_type)}
 
 
 def gate_output_names(spec: TableSpec) -> frozenset[str]:
@@ -513,8 +524,19 @@ def refuse_computed_columns(verb: str, spec: TableSpec, fields: Collection[str])
     )
 
 
-def _column(name: str, *, role: str, produced_by: Any = None, content_key: bool = False, python_type: Any = str) -> ColumnSpec:
-    return ColumnSpec(name, role=role, produced_by=produced_by, content_key=content_key, arrow_type=python_type_to_arrow(python_type))
+def _column(
+    name: str, *, role: str, produced_by: object = None, content_key: bool = False, python_type: object = str, stored: bool = True
+) -> ColumnSpec:
+    arrow_type = python_type_to_arrow(python_type) if stored else _arrow_type_or_none(python_type)
+    return ColumnSpec(name, role=role, produced_by=produced_by, content_key=content_key, arrow_type=arrow_type, stored=stored)
+
+
+def _arrow_type_or_none(python_type: object) -> pa.DataType | None:
+    """The type a column would be stored as, ``None`` when no store could hold it: an excluded output may be of any type."""
+    try:
+        return python_type_to_arrow(python_type)
+    except TypeError:
+        return None
 
 
 def _validate_column_name(name: str, context: str) -> None:
@@ -553,12 +575,16 @@ def analyze_table(
     map_over_nodes: list,
     *,
     name: str | None = None,
+    excluded: Mapping[str, Collection[str]] | None = None,
 ) -> TableSpec:
-    """Build the root ``TableSpec``: identity + source columns + derived columns + child tables."""
+    """Build the root ``TableSpec``: identity + source columns + derived columns + child tables.
+
+    ``excluded`` names, by table, the derived columns no row holds."""
     input_types = _input_types(graph)
     _validate_column_name(identity, "identity")
     root_columns = [_column(identity, role="identity")]
-    child_specs = [_analyze_map_over(map_node, components, graph, map_over_nodes) for map_node in map_over_nodes]
+    hidden = excluded or {}
+    child_specs = [_analyze_map_over(map_node, components, graph, map_over_nodes, hidden) for map_node in map_over_nodes]
     source_fan_outs = {spec.map_input for spec in child_specs if spec.from_source}
 
     for inp_name in sorted(input_names(graph.inputs.required)):
@@ -622,20 +648,15 @@ def analyze_table(
                 _validate_column_name(out_name, "derived")
                 role = "answer" if getattr(n, "is_interrupt", False) else "derived"
                 python_type = n.get_output_type(out_name) if role == "answer" else _output_type(n, out_name)
-                column = _column(out_name, role=role, produced_by=n, python_type=python_type or str)
+                is_stored = out_name not in hidden.get(table_name, ())
+                column = _column(out_name, role=role, produced_by=n, python_type=python_type or str, stored=is_stored)
                 existing = output_columns.get(out_name)
                 if existing is None:
                     output_columns[out_name] = column
                     root_columns.append(column)
                 else:
                     producers = existing.produced_by if isinstance(existing.produced_by, tuple) else (existing.produced_by,)
-                    merged = ColumnSpec(
-                        name=existing.name,
-                        role=existing.role,
-                        produced_by=(*producers, n),
-                        content_key=existing.content_key,
-                        arrow_type=existing.arrow_type,
-                    )
+                    merged = dataclasses.replace(existing, produced_by=(*producers, n))
                     output_columns[out_name] = merged
                     root_columns[root_columns.index(existing)] = merged
 
@@ -717,11 +738,18 @@ def table_fan_outs(graph: Graph, identity: str) -> list[GraphNode]:
     return fan_outs
 
 
-def _analyze_map_over(map_node: GraphNode, components: Mapping[str, object], graph: Graph, fan_outs: Collection[GraphNode]) -> TableSpec:
+def _analyze_map_over(
+    map_node: GraphNode,
+    components: Mapping[str, object],
+    graph: Graph,
+    fan_outs: Collection[GraphNode],
+    excluded: Mapping[str, Collection[str]],
+) -> TableSpec:
     config = map_node.map_execution_config
     if config is None or config.identity is None:
         raise RuntimeError(f"step {map_node.name!r} reached table analysis without map_over(..., identity=...)")
     identity = config.identity
+    table_name = identity.replace("_id", "")
     (map_input,) = config.params
     inner_graph = map_node.graph
     from_source = all(map_input not in node.data_outputs for node in graph.nodes.values())
@@ -745,7 +773,8 @@ def _analyze_map_over(map_node: GraphNode, components: Mapping[str, object], gra
         for _name, n in nodes_dict.items():
             for out_name in n.data_outputs if hasattr(n, "data_outputs") else []:
                 _validate_column_name(out_name, "derived")
-                child_columns.append(_column(out_name, role="derived", produced_by=n, python_type=_output_type(n, out_name)))
+                is_stored = out_name not in excluded.get(table_name, ())
+                child_columns.append(_column(out_name, role="derived", produced_by=n, python_type=_output_type(n, out_name), stored=is_stored))
         derived_child_cols = [c for c in child_columns if c.role == "derived"]
         child_columns.extend(_column(f"{PROVENANCE_PREFIX}{c.name}", role="internal") for c in derived_child_cols)
         # Child rows stamp their own child-graph recipe (scoped, like the
@@ -763,7 +792,7 @@ def _analyze_map_over(map_node: GraphNode, components: Mapping[str, object], gra
             "How to fix: name the identity or source fields of the mapped items (the child graph's inputs, or their schema's fields)."
         )
     return TableSpec(
-        name=identity.replace("_id", ""),
+        name=table_name,
         identity=identity,
         columns=child_columns,
         parent_link=PARENT_LINK_COLUMN,

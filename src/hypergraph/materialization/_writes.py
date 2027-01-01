@@ -32,7 +32,7 @@ from typing import Any
 import networkx as nx
 
 from hypergraph import Graph
-from hypergraph.exceptions import ChildItemsError, StaleRowError
+from hypergraph.exceptions import ChildItemsError, ReplayMismatchError, StaleRowError
 from hypergraph.materialization._commit import (
     ChildGenerations,
     ChildWrites,
@@ -43,10 +43,10 @@ from hypergraph.materialization._commit import (
     require_stored_key_type,
     write_generation,
 )
-from hypergraph.materialization._fingerprint import record_data
+from hypergraph.materialization._exclude import DigestedValue
+from hypergraph.materialization._fingerprint import as_stored
 from hypergraph.materialization._history import HistoryCommitter, TableHistory
 from hypergraph.materialization._provenance import (
-    STALE_PROVENANCE,
     DerivedChildren,
     FanOutSource,
     GivenChildren,
@@ -59,6 +59,7 @@ from hypergraph.materialization._provenance import (
     RunRoutedGraph,
     normalize_value,
     split_boundary_provenance,
+    stale_stamp,
 )
 from hypergraph.materialization._recipe_journal import RecipeJournal
 from hypergraph.materialization._row_builder import RowBuilder
@@ -237,28 +238,6 @@ def stopped_receipt(identity_value: Any, outcome: WriteOutcome) -> RowReceipt:
     return RowReceipt(str(identity_value), outcome, RowStatus.PARTIAL, error=f"{type(error).__name__}: {error}")
 
 
-def _as_stored(value: Any, arrow_type: Any) -> Any:
-    """``value`` at the column's declared type, so a LanceDB round trip is not a change.
-
-    LanceDBStore writes through the column's arrow type (``list[float]`` is
-    float32 there only), so a vector it stores reads back rounded;
-    SqliteTableStore keeps the float64 values. Casting both sides the same way
-    compares what a LanceDB reader sees, and on either store a difference below
-    the declared precision is not a change; a value the declared type cannot
-    hold is compared as it is.
-    """
-    import pyarrow as pa
-
-    value = normalize_value(value)
-    if value is None or arrow_type is None:
-        return value
-    value = record_data(value, arrow_type)
-    try:
-        return pa.array([value], type=arrow_type).to_pylist()[0]
-    except (pa.ArrowException, TypeError, ValueError):
-        return value
-
-
 def _same_value(left: Any, right: Any) -> bool:
     """Value equality as a reader sees it: NaN is the same value as NaN, element-wise through lists and dicts."""
     if isinstance(left, float) and isinstance(right, float) and math.isnan(left) and math.isnan(right):
@@ -383,11 +362,15 @@ class WritePlanner:
         return {**{key: value for key, value in item.items() if key in sources}, **fan_outs}
 
     def run_inputs(self, graph: Graph, inputs: Mapping[str, object], parent_id: object) -> dict[str, object]:
-        """``inputs`` of a run of ``graph``, with the dict itself for each ``map_over`` input the row brings."""
-        return {
-            name: self._rows.fan_out_value(name, value, graph, parent_id) if isinstance(value, FanOutSource) else value
-            for name, value in inputs.items()
-        }
+        """``inputs`` of a run of ``graph``, with the dict itself for each ``map_over`` input the row brings, and the value itself
+        for each that the plan knows by its digest."""
+
+        def resolve_input(name: str, value: object) -> object:
+            if isinstance(value, FanOutSource):
+                return self._rows.fan_out_value(name, value, graph, parent_id)
+            return value.read() if isinstance(value, DigestedValue) else value
+
+        return {name: resolve_input(name, value) for name, value in inputs.items()}
 
     @staticmethod
     def _executed_nodes(result: Any) -> set[str]:
@@ -501,13 +484,14 @@ class WritePlanner:
                 executed = self._executed_nodes(result)
                 stop = read_stop(step.graph, result)
                 if stop is not None:
+                    stop = replace(stop, values=self._provenance.digest_outputs(stop.values, dict(state.values), target))
                     stamps = self._rows.provenances_for_values({**dict(state.values), **stop.values}, None, executed, target)
                     return _DegradedConvergence(
                         degradation=replace(stop, values={**dict(state.outputs), **stop.values}),
                         provenances={**dict(state.provenances), **{name: stamp for name, stamp in stamps.items() if name in stop.values}},
                         derived=derived or bool(stop.values),
                     )
-                run_outputs = _run_values(result)
+                run_outputs = self._provenance.digest_outputs(_run_values(result), dict(state.values), target)
                 pause = _run_pause(result)
                 if pause is not None:
                     provenances = dict(state.provenances)
@@ -528,6 +512,8 @@ class WritePlanner:
             result = yield RunGraph(graph, self.run_inputs(graph, step.input_values(), item[target.identity]), degrade=degrade)
             degradation = self._run_degradation(graph, result)
             if degradation is not None:
+                if step.kind == "replay" and step.needed_by is not None:
+                    degradation = replace(degradation, failures=self._attribute_replay_failure(step.node, step.needed_by, degradation.failures))
                 return _DegradedConvergence(
                     degradation=replace(degradation, values=dict(state.outputs)),
                     provenances=dict(state.provenances),
@@ -543,9 +529,18 @@ class WritePlanner:
                     provenances=provenances,
                     provenance=step.provenance,
                 )
-            outputs = _run_values(result)
+            if step.kind == "replay":
+                state = self._provenance.apply_replay(state, step, _run_values(result))
+                continue
+            outputs = self._provenance.digest_outputs(_run_values(result), dict(state.values), target)
             state = self._provenance.apply_reconcile_result(state, step, outputs)
             derived = True
+
+    @staticmethod
+    def _attribute_replay_failure(maker: HyperNode, reader: HyperNode, failures: Mapping[str, str]) -> dict[str, str]:
+        """A failed replay of ``maker`` as the failure of the step it ran for: what the row records of ``maker`` still stands."""
+        error = next(iter(failures.values()), None)
+        return {} if error is None else {reader.name: f"{error} (in step {maker.name!r}, which ran again for {reader.name!r})"}
 
     # -- children ------------------------------------------------------------
 
@@ -593,7 +588,7 @@ class WritePlanner:
             return None
         rows = self._commit.read_rows(child_spec.name, tuple((field, "eq", child_item[field]) for field in child_spec.lineage))
         complete = [row for row in rows if RowStatus.of_stored(row) is RowStatus.COMPLETE]
-        return max(complete, key=write_generation) if complete else None
+        return self._provenance.restated(max(complete, key=write_generation), child_spec) if complete else None
 
     def _insert_child_item(
         self,
@@ -621,11 +616,13 @@ class WritePlanner:
             ),
         )
         existing = max(existing_rows, key=write_generation) if existing_rows else None
+        stored = existing
+        existing = None if stored is None else self._provenance.restated(stored, child_spec)
         stored_status = RowStatus.of_stored(existing)
         unchanged = existing is not None and existing.get("_row_fingerprint") == fingerprint
-        if existing is not None and unchanged and stored_status is RowStatus.COMPLETE and not fresh:
-            if self._provenance.row_missing_stamp(existing, RECIPE_COLUMN):
-                stamped = self._rows.stamp_existing_row(child_spec.name, existing, write_gen, child_spec, normalize_values=False)
+        if stored is not None and unchanged and stored_status is RowStatus.COMPLETE and not fresh:
+            if self._provenance.row_missing_stamp(stored, RECIPE_COLUMN):
+                stamped = self._rows.stamp_existing_row(child_spec.name, stored, write_gen, child_spec, normalize_values=False)
                 self._commit.restamp_child(child_spec.name, stamped)
             else:
                 # Its inputs matched, so the row is current where it is:
@@ -699,7 +696,7 @@ class WritePlanner:
             if read_stop(bound_graph, result) is not None:
                 leave_unfinished()
                 return False
-            child_outputs = _run_values(result)
+            child_outputs = self._provenance.digest_outputs(_run_values(result), spec=child_spec)
             row = self._rows.child_row(
                 child_spec,
                 child_item,
@@ -851,8 +848,9 @@ class WritePlanner:
             if spec.map_input
         )
         return boundary_moved or any(
-            not _same_value(_as_stored(existing.get(column.name), column.arrow_type), _as_stored(row.get(column.name), column.arrow_type))
+            not _same_value(as_stored(existing.get(column.name), column.arrow_type), as_stored(row.get(column.name), column.arrow_type))
             for column in self._provenance.derived_columns()
+            if column.stored
         )
 
     def _apply_reconciled(
@@ -1144,14 +1142,15 @@ class WritePlanner:
             )
 
         rerun = {output for node in graph.nodes.values() for output in node.data_outputs} | cleared
+        stored = self._provenance.stored_values(existing)
         outputs = {
-            column.name: normalize_value(existing[column.name])
+            column.name: stored[column.name]
             for column in self._provenance.derived_columns()
-            if column.name not in rerun and column.name in existing and not self._provenance.column_is_null(existing[column.name])
+            if column.name not in rerun and not self._provenance.column_is_null(stored.get(column.name))
         }
         stop = read_stop(graph, result)
         if stop is not None:
-            finished = {**{name: item[name] for name in answer_names}, **stop.values}
+            finished = {**{name: item[name] for name in answer_names}, **self._provenance.digest_outputs(stop.values, stored)}
             stamps = self._rows.provenances_for_values({**item, **outputs, **finished})
             return (
                 yield from self._degraded_parent(
@@ -1168,7 +1167,7 @@ class WritePlanner:
             )
         recorded = {name: existing.get(f"{PROVENANCE_PREFIX}{name}") for name in outputs}
         fan_outs = self._rows.recorded_fan_out_stamps(existing)
-        outputs.update(_run_values(result))
+        outputs.update(self._provenance.digest_outputs(_run_values(result), stored))
         pause = _run_pause(result)
         if pause is None and refused and RowStatus.of_stored(existing) is RowStatus.WAITING:
             waiting_for, _ = deserialize_question(existing["_question"])
@@ -1215,7 +1214,8 @@ class WritePlanner:
         identity_value = item[self._identity]
         child_gens = self._commit.child_generations(write_gen)
         provided_names = provided if provided is not None else set(item) - {self._identity}
-        existing = self._commit.read_one(self._spec.name, self._identity, identity_value)
+        stored = self._commit.read_one(self._spec.name, self._identity, identity_value)
+        existing = None if stored is None else self._provenance.restated(stored)
         outcome = WriteOutcome.UPDATED if existing is not None else WriteOutcome.INSERTED
         try:
             item = {**item, **self._provenance.fan_out_sources(item, existing, parent=identity_value)}
@@ -1235,8 +1235,8 @@ class WritePlanner:
         before = self._commit.child_writes
 
         if isinstance(plan, SkipWrite):
-            if plan.refresh_stamps:
-                self._commit.refresh_missing_stamps(plan.row, self._rows, self._provenance)
+            if plan.refresh_stamps and stored is not None:
+                self._commit.refresh_missing_stamps(stored, self._rows, self._provenance)
             return self._receipt_for_row(identity_value, WriteOutcome.SKIPPED, plan.row)
 
         try:
@@ -1278,6 +1278,14 @@ class WritePlanner:
             return stopped_receipt(identity_value, WriteOutcome.SKIPPED)
         except ChildItemsError as error:
             return self._refused_items(item, write_gen, error, existing, outcome)
+        except ReplayMismatchError as error:
+            return self._raise_or_report_mismatch(identity_value, error)
+
+    def _raise_or_report_mismatch(self, identity_value: object, error: ReplayMismatchError) -> RowReceipt:
+        """End a write that a value made again stopped: raise, or leave the row as it is and say so in the receipt."""
+        if self._on_error == "raise":
+            raise error
+        return RowReceipt(str(identity_value), WriteOutcome.SKIPPED, RowStatus.ERROR, error=f"{type(error).__name__}: {error}")
 
     def _refused_items(
         self, item: Mapping[str, object], write_gen: int, error: ChildItemsError, existing: dict[str, object] | None, outcome: WriteOutcome
@@ -1312,7 +1320,7 @@ class WritePlanner:
         existing = plan.row
         try:
             reconciled = yield from self._reconcile(item, existing, provided=provided_names)
-        except ChildItemsError:
+        except (ChildItemsError, ReplayMismatchError):
             raise
         except Exception as error:
             if self._on_error == "raise":
@@ -1406,9 +1414,10 @@ class WritePlanner:
             self._error_parent(item, source_inputs, write_gen, error, existing)
             return RowReceipt(str(identity_value), outcome, RowStatus.ERROR, error=f"{type(error).__name__}: {error}")
 
+        recorded = None if fresh or existing is None else self._provenance.stored_values(existing)
         degradation = self._run_degradation(graph, result)
         if degradation is not None:
-            degradation = replace(degradation, values={**reused, **degradation.values})
+            degradation = replace(degradation, values={**reused, **self._provenance.digest_outputs(degradation.values, recorded)})
             if degradation.stopped:
                 if fresh and existing is not None and not degradation.values and self._row_unchanged(item, existing):
                     return self._receipt_for_row(identity_value, WriteOutcome.SKIPPED, existing)
@@ -1421,7 +1430,7 @@ class WritePlanner:
                 return self._unchanged_parent_receipt(identity_value, before)
             return (yield from self._degraded_parent(item, source_inputs, write_gen, child_gens, existing, outcome, degradation, fresh=fresh))
 
-        outputs = {**reused, **_run_values(result)}
+        outputs = {**reused, **self._provenance.digest_outputs(_run_values(result), recorded)}
         pause = _run_pause(result)
         if pause is not None:
             ran = self._executed_nodes(result) | (self._graph.nodes.keys() - graph.nodes.keys())
@@ -1693,6 +1702,7 @@ class WritePlanner:
 
     def _derive_column_of(self, existing: dict[str, object], column: str, node: HyperNode, write_gen: int) -> Generator[RunGraph, object, RowReceipt]:
         """Run ``node`` again for one stored row, and what depends on it."""
+        existing = self._provenance.restated(existing)
         identity_value = existing[self._identity]
         child_gens = self._commit.child_generations(write_gen)
         derived_names = {derived.name for derived in self._provenance.derived_columns()}
@@ -1707,9 +1717,12 @@ class WritePlanner:
         source_inputs = self._source_inputs(item)
         stale_target_row = {key: normalize_value(value) for key, value in existing.items()}
         for target_column in self._provenance.node_columns(node):
-            stale_target_row[f"_provenance_{target_column.name}"] = STALE_PROVENANCE
+            cell = f"{PROVENANCE_PREFIX}{target_column.name}"
+            stale_target_row[cell] = stale_stamp(existing.get(cell))
         try:
             reconciled = yield from self._reconcile(item, stale_target_row, is_final=True)
+        except ReplayMismatchError as error:
+            return self._raise_or_report_mismatch(identity_value, error)
         except Exception as error:
             if self._on_error == "raise":
                 raise

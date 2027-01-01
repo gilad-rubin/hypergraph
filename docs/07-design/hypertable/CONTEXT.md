@@ -71,7 +71,9 @@ The tagline: **a Hypergraph graph where each node's output is a stored column, a
 
 **Query graph** — a normal Hypergraph graph that reads from a populated store at query time (e.g., hybrid search with BM25 + vector + reranking). It is agnostic to HyperTable: HyperTable may have produced the stored rows, but query-time retrieval does not bind or call the HyperTable object.
 
-**Ephemeral output** — a node output marked `ephemeral=True`. Flows through graph wiring (downstream nodes can consume it) but is NOT stored as a column. Exists only during execution. Use for intermediate values like raw LLM responses, cost metadata, or large temporary data that only the next node needs.
+**Excluded column** — a step's output that no row holds, named by `as_table(exclude=...)` or made by an `@node(ephemeral=True)` step (an *ephemeral output*). Later steps read it. The row keeps only its `_provenance_<column>` stamp, which holds a digest of the value.
+
+**Replay** — one more run of the step that makes an excluded column, for a step that reads it and has to run. The value is handed on and not stored. It has to match the digest, unless everything made from it runs in the same write.
 
 **Schema mismatch** — what HyperTable detects when the graph's derived columns don't match the stored table's columns. Each mismatch type has a specific resolution: auto for safe changes, error-with-guidance for destructive changes.
 
@@ -306,9 +308,9 @@ results = SyncRunner().run(
 - Query graphs work over any LanceDB table with the expected columns, including tables not produced by HyperTable.
 - The query graph is a normal Hypergraph graph — testable, visualizable, composable. Not a special HyperTable concept.
 
-### 12. Ephemeral outputs — intermediate values that aren't stored
+### 12. Excluded columns — intermediate values that aren't stored
 
-By default, every node output becomes a stored column. For intermediate values that should flow between nodes but NOT be persisted, mark the output `ephemeral=True`:
+By default, every node output becomes a stored column. A value that only the next node needs is left out with `@node(ephemeral=True)`, or from outside the graph with `as_table(exclude=["raw_response"])`:
 
 ```python
 @node(output_name="raw_response", ephemeral=True)
@@ -320,16 +322,15 @@ def extract_answer(raw_response: dict) -> str:
     return raw_response["answer"]
 ```
 
-`raw_response` flows through graph wiring — `extract_answer` receives it. But the table has no `raw_response` column. Only `answer` is stored.
+If nothing else in the graph needs the value, the simpler answer is to keep it inside the node.
 
-Use cases:
-- **LLM usage/cost metadata** that feeds a logging node but shouldn't persist as a column.
-- **Large temporary data** (e.g., a full API response parsed by multiple downstream nodes).
-- **Intermediate computations** only useful for the next node.
+**What a row keeps.** The stamp of an excluded column is `u1.<provenance>.<kind>.<fingerprint>`. The kinds are `value` (a fingerprint of type and content), `none` (the step returned `None`), `opaque` (a type nothing can compare, with a random fingerprint) and `skipped` (a gate turned the step off). A column that reads it hashes the digest instead of the value, so freshness is decided without the value.
 
-If you don't need the intermediate value elsewhere in the graph, the simpler answer is: keep it inside the node. One node calls the LLM and returns only the answer string. `ephemeral=True` is only needed when an intermediate must flow between nodes.
+**When it is needed again.** The step is replayed alone when its stamp is current, no other step makes the name, it is not in a loop and it has no `wait_for`. Otherwise the whole graph runs. Either way the plan is made before any step runs, so no step runs twice in one write.
 
-On re-derivation, ephemeral values are recomputed from scratch (there's no stored value to compare against). The content key for downstream nodes still includes the ephemeral node's definition hash — so a change in the ephemeral node's logic correctly triggers re-derivation of everything downstream.
+**Why a mismatch is an error.** A row whose columns were made from two different model answers looks right and is not. So a replay that comes out differently is taken only when everything made from it runs again, and refused otherwise.
+
+**Older rows.** Each stamp says which form its readers hashed: a plain stamp, the value; a `u1` stamp, the digest. A row stored before the column was excluded is read as if it had been derived without it, one column at a time, so its fresh columns stay fresh. A column that is stored again keeps its `u1` stamp until the row is derived whole.
 
 ### 13. Schema mismatch — every edge case has a specific resolution
 

@@ -233,6 +233,12 @@ class GraphNode(HyperNode):
         return self._data_outputs
 
     @property
+    def ephemeral_outputs(self) -> tuple[str, ...]:
+        """The outputs that an ephemeral node of the nested graph can make, by their names here."""
+        inner = {self.map_output_name_from_original(name) for node in self.iter_active_inner_nodes() for name in node.ephemeral_outputs}
+        return tuple(name for name in self.data_outputs if name in inner)
+
+    @property
     def nested_graph(self) -> "Graph":
         """Returns the nested Graph."""
         return self._graph

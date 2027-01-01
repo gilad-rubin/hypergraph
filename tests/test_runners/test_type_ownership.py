@@ -54,6 +54,7 @@ ROOT_EXPORTS = (
     "ChildItemsError",
     "DuplicateChildIdentityError",
     "StaleRowError",
+    "ReplayMismatchError",
     "MissingInputError",
     "InfiniteLoopError",
     "IncompatibleRunnerError",

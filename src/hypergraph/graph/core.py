@@ -18,7 +18,7 @@ from hypergraph.limits import ProcessLocalLimiter
 from hypergraph.nodes.base import HyperNode
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Collection, Iterable
 
     from hypergraph.events.processor import EventProcessor
     from hypergraph.events.types import PlannedNode
@@ -1724,6 +1724,7 @@ class Graph:
         on_error: Literal["raise", "store"] = "raise",
         name: str | None = None,
         keep_history: bool = False,
+        exclude: Collection[str] = (),
     ) -> HyperTable:
         """Persist this graph as an incremental table.
 
@@ -1733,6 +1734,10 @@ class Graph:
         ``keep_history=True`` keeps every version of every row, child rows
         included: read them with ``as_of=`` and ``versions()``. It needs a
         store that keeps history (``SqliteTableStore``) and a table that is new.
+
+        ``exclude`` names step outputs the table does not store, as
+        ``column`` or ``table.column``, like ``@node(ephemeral=True)``. Later
+        steps read them, and a step that needs one again has it made again.
         """
         from hypergraph.materialization import HyperTable
 
@@ -1745,6 +1750,7 @@ class Graph:
             on_error=on_error,
             name=name,
             keep_history=keep_history,
+            exclude=exclude,
         )
 
     def _item_supplied_inputs(self) -> frozenset[str]:

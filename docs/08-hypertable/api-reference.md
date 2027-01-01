@@ -35,6 +35,8 @@ Parameters:
   identity.
 - `keep_history: bool` — keep every version of every row, child rows included.
   Defaults to `False`. See [History](#history).
+- `exclude: Collection[str]` — step outputs the table does not store. Defaults
+  to none. See [Leaving out a step's output](#leaving-out-a-steps-output).
 
 A bound component tells the table its settings through `_config()`, or through
 a `cache_key()` that takes no arguments; `_config()` is used when it has both.
@@ -58,6 +60,94 @@ maps over more than one name, or no row can bring the name it maps over (see
 only what a later step makes of the mapped results, put the map and that step in
 one graph and add it with `as_node()`; a `map_over` inside such a graph needs no
 identity.
+
+### Leaving out a step's output
+
+Every step output becomes a column. When one is only a means to the next step,
+such as a raw model response or a page image, leave it out. Mark the step, or
+name the output when you make the table:
+
+```python
+@node(output_name="raw_response", ephemeral=True)
+def ask_model(question: str) -> dict: ...
+
+table = graph.as_table(identity="doc_id", store=store, exclude=["raw_response", "page.scan"])
+```
+
+The two add up. `exclude` takes `column`, or `table.column` for a name that more
+than one table has. `ephemeral=True` leaves out every output of the step, also
+where the step sits in a graph you add with `as_node()` and rename. Use
+`exclude=["a"]` to leave out one output of several.
+
+The row keeps a fingerprint of the value instead of the value:
+
+- A write that changes nothing the step reads runs nothing.
+- A step that reads the value again has it made again, once per write. Steps
+  that do not need it stay as they are.
+- `rederive("raw_response")` runs its step once, and the steps that read it only
+  when the value changed.
+
+Making the value again runs its step alone. When that is not possible the whole
+graph runs once instead, decided before any step runs. That is so when the step
+is in a loop, has `wait_for`, reads a dict that another step returns for
+`map_over`, or is one of two steps that return the same name. `rederive()` of a
+step that needs such a value raises `RuntimeError`, and `rederive_row()` runs it.
+
+No row holds the value, so a call that names the column raises `ValueError`:
+`rows()`, `versions()`, every filter, `insert()`, `sync()`, `update()`, `set()`,
+`create_index()` and `search()`.
+
+#### When the value comes out differently
+
+A model can answer differently the second time. If every step that reads the
+value runs in this write, and the row stores nothing else from that step, the new
+value is taken. Otherwise the row would keep a column that was made from another
+value than the one beside it, so the write raises
+[`ReplayMismatchError`](../06-api-reference/errors.md#replaymismatcherror) and
+changes nothing:
+
+```text
+Row 'd' of table 'doc' needs 'raw' again, and this time it came out differently. 'words' was made from the
+earlier one and stays, so 'title' would not match it. Nothing of this row was written.
+How to fix: call rederive_row('d'), or rederive('raw') for every row, or store 'raw'.
+```
+
+Plain data, bytes, NumPy arrays, dataclasses and Pydantic models are compared by
+type and content. Any other type cannot be compared, so if a column made from it
+would stay, the write raises before any step runs. Under `on_error="store"` the
+root row stays as it was, and its receipt says `SKIPPED` with status `ERROR`. A
+child row becomes an `ERROR` row.
+
+#### What cannot be left out
+
+`as_table()` raises `GraphConfigError` for:
+
+- an input of the graph, the identity, and a field of the mapped items;
+- a gate's decision, a person's answer, and an output of a nested graph that asks
+  a question;
+- a value made before a question and read at it or after it: the answer can come
+  days later, in another write.
+
+The dict that a step returns for `map_over` is never a column, so naming it
+changes nothing. A table that leaves anything out takes no branch: `attach()`
+raises when either graph does.
+
+#### Changing your mind
+
+Leaving out a column that older rows hold runs nothing. A row keeps its old value,
+hidden, until the next write derives the row, which clears it. With
+`keep_history=True` that is a new version, and `as_of=` still reads the old value
+once the column is stored again. A saved index or branch that uses the column
+makes every write raise until you `drop_index()` it or store the column again.
+
+`exclude=` changes no fingerprint. `ephemeral=True` is part of the decorator, so
+adding it to a step without `version=` changes the step's source, and every row
+derives again.
+
+To store the column again, take it out of `exclude=`. Rows that were derived
+without it show `None`, and `status()` and `sync()` treat them as up to date.
+Fill them with `rederive("raw_response", missing_only=True)`: it runs the step
+once for each such row, and the steps that read it only where the value changed.
 
 ### When the graph gains a step
 

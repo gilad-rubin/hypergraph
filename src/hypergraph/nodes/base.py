@@ -213,6 +213,11 @@ class HyperNode(ABC):
         """
         return self.outputs
 
+    @property
+    def ephemeral_outputs(self) -> tuple[str, ...]:
+        """The data outputs a HyperTable does not store. Empty here; nothing else in a run reads it."""
+        return ()
+
     def has_default_for(self, param: str) -> bool:
         """Does this node have a fallback value for this input?
 

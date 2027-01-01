@@ -17,6 +17,7 @@ from typing import Any
 from hypergraph import Graph
 from hypergraph.exceptions import ChildItemsError
 from hypergraph.materialization._commit import TableCommitter, dedup_child_rows
+from hypergraph.materialization._exclude import storable_value
 from hypergraph.materialization._fingerprint import child_key_order
 from hypergraph.materialization._provenance import FanOutSource, Provenance, normalize_child_items, normalize_value
 from hypergraph.materialization._recipe_journal import RecipeJournal
@@ -179,15 +180,17 @@ class RowBuilder:
         changes: tuple[ColumnChange, ...] = (),
     ) -> dict[str, Any]:
         row: dict[str, Any] = {self._identity: item[self._identity]}
-        row.update({key: value for key, value in item.items() if key != self._identity and key not in self._spec.source_fan_outs})
+        left_out = {self._identity, *self._spec.source_fan_outs, *self._spec.excluded}
+        row.update({key: value for key, value in item.items() if key not in left_out})
         derived_columns = self._provenance.derived_columns()
+        stored_columns = [column for column in derived_columns if column.stored]
         if status is RowStatus.ERROR:
-            for column in derived_columns:
+            for column in stored_columns:
                 row[column.name] = None
         else:
-            for column in derived_columns:
+            for column in stored_columns:
                 if column.name in outputs:
-                    row[column.name] = outputs[column.name]
+                    row[column.name] = storable_value(outputs[column.name])
                 elif status is RowStatus.PARTIAL or (status is RowStatus.WAITING and column.role == "answer"):
                     row[column.name] = None
         row["_row_fingerprint"] = self._provenance.root_fingerprint(source_inputs)
@@ -201,8 +204,9 @@ class RowBuilder:
             if provenances is None:
                 values = {**item, **outputs}
                 computed: dict[str, str | None] = {
-                    column.name: self._provenance.split_provenance(column.name, values)
-                    or self._provenance.node_provenance(self._provenance.column_producers(column)[0], values)
+                    column.name: self._provenance.column_stamp(
+                        column, self._provenance.node_provenance(self._provenance.column_producers(column)[0], values), values
+                    )
                     for column in derived_columns
                 }
                 computed.update(self.fan_out_stamps(values, outputs))
@@ -269,7 +273,9 @@ class RowBuilder:
         self._stamp_recipe(row, spec.name, spec)
         row.update({key: value for key, value in item.items() if key not in (spec.identity, "_parent_id")})
         row.update(annotations or {})
-        row.update(outputs or {})
+        row.update({name: storable_value(value) for name, value in (outputs or {}).items()})
+        for name in spec.excluded:
+            row.pop(name, None)
         for name, provenance in (provenances or {}).items():
             row[f"_provenance_{name}"] = provenance
             for column in spec.columns:
@@ -385,7 +391,7 @@ class RowBuilder:
             for column in self._provenance.node_columns(node, spec):
                 is_present = column.name in values or (pause is not None and column.name == pause.response_key)
                 if is_present and self._provenance.is_settled(column.name, values, ran, spec):
-                    provenances[column.name] = self._provenance.split_provenance(column.name, values, spec) or provenance
+                    provenances[column.name] = str(self._provenance.column_stamp(column, provenance, values, spec))
         return provenances
 
     def child_provenances(self, child_spec: TableSpec, values: dict[str, Any]) -> dict[str, str | None]:
@@ -393,5 +399,5 @@ class RowBuilder:
         for node in self._provenance.nodes_in_dependency_order(child_spec):
             provenance = self._provenance.node_provenance(node, values, child_spec)
             for column in self._provenance.node_columns(node, child_spec):
-                provenances[column.name] = self._provenance.split_provenance(column.name, values, child_spec) or provenance
+                provenances[column.name] = self._provenance.column_stamp(column, provenance, values, child_spec)
         return provenances

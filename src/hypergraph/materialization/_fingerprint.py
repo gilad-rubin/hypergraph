@@ -16,16 +16,34 @@ silently skips instead of re-deriving.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import datetime
 import hashlib
 import json
 import math
+import re
+import secrets
+import sys
 import warnings
-from collections.abc import Collection, Iterable, Iterator, Mapping
-from typing import Any
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from dataclasses import dataclass
+from decimal import Decimal
+from enum import Enum
+from fractions import Fraction
+from pathlib import PurePath
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard, cast
+from uuid import UUID
+
+from pydantic import BaseModel
 
 from hypergraph._utils import component_settings_payload, hash_definition, is_function
 from hypergraph.materialization._schema import node_func
+from hypergraph.materialization._table_store import _plain
+
+if TYPE_CHECKING:
+    import numpy as np
+    import pyarrow as pa
 
 
 def compute_definition_hash(fn: Any) -> str:
@@ -435,3 +453,198 @@ def compute_fan_out_fingerprint(items: Mapping[object, Mapping[str, object]], st
     content = compute_payload_hash(json.dumps(contents, sort_keys=True))
     beside = [[] if order == sorted(order) else order, unstored, *([null_fields] if null_fields else [])]
     return f"{content}:{json.dumps(beside, sort_keys=True)}"
+
+
+def as_stored(value: object, arrow_type: pa.DataType | None) -> object:
+    """``value`` at the column's declared type, as a LanceDB reader sees it: a vector reads back in fewer digits.
+    A value the type cannot hold stays as it is."""
+    import pyarrow as pa
+
+    value = _plain(value)
+    if value is None or arrow_type is None:
+        return value
+    value = record_data(value, arrow_type)
+    try:
+        return pa.array([value], type=arrow_type).to_pylist()[0]
+    except (pa.ArrowException, TypeError, ValueError):
+        return value
+
+
+DigestKind = Literal["value", "none", "opaque", "skipped"]
+
+
+@dataclass(frozen=True, slots=True)
+class ValueDigest:
+    """What a row keeps of a value it does not store. ``none``: the step returned ``None``. ``skipped``: a gate turned it off.
+    ``opaque``: nothing can compare its type, so the fingerprint is random and equals no other."""
+
+    kind: DigestKind
+    fingerprint: str
+
+    def __str__(self) -> str:
+        return f"u1.{self.kind}.{self.fingerprint}"
+
+
+NONE_DIGEST = ValueDigest("none", compute_payload_hash("none"))
+SKIPPED_DIGEST = ValueDigest("skipped", "0" * 64)
+_FIXED_DIGESTS = {digest.kind: digest for digest in (NONE_DIGEST, SKIPPED_DIGEST)}
+_DIGEST_STAMP = re.compile(r"u1\.([0-9a-f]{64})\.(value|none|opaque|skipped)\.([0-9a-f]{64})")
+
+
+@dataclass(frozen=True, slots=True)
+class ColumnStamp:
+    """A stored ``_provenance_<column>`` cell: the column's provenance and, when its readers hashed one, its value's digest."""
+
+    provenance: str
+    digest: ValueDigest | None = None
+
+    @classmethod
+    def parse(cls, stamp: object) -> ColumnStamp | None:
+        """``None`` for a missing stamp. Any text but ``u1.<provenance>.<kind>.<fingerprint>`` is a provenance alone."""
+        if not isinstance(stamp, str) or not stamp:
+            return None
+        found = _DIGEST_STAMP.fullmatch(stamp)
+        if found is None:
+            return cls(stamp)
+        digest = ValueDigest(cast(DigestKind, found[2]), found[3])
+        return cls(found[1], digest) if _FIXED_DIGESTS.get(digest.kind, digest) == digest else cls(stamp)
+
+    def __str__(self) -> str:
+        return self.provenance if self.digest is None else f"u1.{self.provenance}.{self.digest.kind}.{self.digest.fingerprint}"
+
+
+def digest_value(value: object) -> ValueDigest:
+    """The digest of what a step returned: of its type and content, never of its ``repr``."""
+    if value is None:
+        return NONE_DIGEST
+    content = hashlib.sha256()
+    try:
+        _add_content(content.update, value, ())
+    except Exception:
+        return ValueDigest("opaque", secrets.token_hex(32))
+    return ValueDigest("value", content.hexdigest())
+
+
+def digest_again(value: object, recorded: ValueDigest, arrow_type: pa.DataType | None) -> ValueDigest:
+    """The digest of a value made again: ``recorded`` when it is the same value, or what a store gives back of it.
+    A row that stored the column before keeps the digest of that form: a model as a dict, a vector in fewer digits."""
+    digest = digest_value(value)
+    if digest == recorded or digest.kind != "value" or recorded.kind != "value":
+        return digest
+    forms: list[object] = []
+    with contextlib.suppress(Exception):
+        forms.append(_plain_data(_plain(value)))
+    with contextlib.suppress(Exception):
+        forms.append(as_stored(value, arrow_type))
+    return recorded if any(digest_value(form) == recorded for form in forms) else digest
+
+
+_AddBytes = Callable[[bytes], None]
+_SCALAR_TYPES = (
+    *(bool, int, float, complex, str, bytes, bytearray, memoryview, Decimal, Fraction, UUID, PurePath, range),
+    *(datetime.datetime, datetime.date, datetime.time, datetime.timedelta),
+)
+_CONTAINER_TYPES = (list, tuple, set, frozenset, dict)
+
+
+def _add_part(add: _AddBytes, label: str, data: bytes) -> None:
+    add(f"{label}:{len(data)}:".encode())
+    add(data)
+
+
+def _content_hash(value: object, inside: tuple[int, ...]) -> bytes:
+    content = hashlib.sha256()
+    _add_content(content.update, value, inside)
+    return content.digest()
+
+
+def _add_content(add: _AddBytes, value: object, inside: tuple[int, ...]) -> None:
+    """Feed ``value`` to a hash, each part behind its type and length, so two values that differ never read alike.
+    ``TypeError`` when it holds something whose content cannot be read. ``inside`` are the values it is part of."""
+    if id(value) in inside:
+        raise TypeError("the value contains itself")
+    within = (*inside, id(value))
+    if value is None:
+        _add_part(add, "none", b"")
+    elif _is_numpy(value):
+        _add_numpy(add, value, within)
+    elif isinstance(value, Enum):
+        _add_part(add, "enum", type(value).__qualname__.encode())
+        _add_content(add, value.value, within)
+    elif isinstance(value, BaseModel):
+        fields = {name: getattr(value, name) for name in type(value).model_fields}
+        _add_record(add, type(value), {**fields, **(value.model_extra or {})}, within)
+    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+        _add_record(add, type(value), {item.name: getattr(value, item.name) for item in dataclasses.fields(value)}, within)
+    elif isinstance(value, _SCALAR_TYPES):
+        _add_subclass(add, value, _SCALAR_TYPES)
+        _add_part(add, *_scalar_content(value))
+    elif isinstance(value, _CONTAINER_TYPES):
+        _add_subclass(add, value, _CONTAINER_TYPES)
+        _add_items(add, value, within)
+    else:
+        raise TypeError(f"{type(value).__name__} has no content to compare")
+
+
+def _add_items(add: _AddBytes, value: list | tuple | set | frozenset | dict, within: tuple[int, ...]) -> None:
+    if isinstance(value, dict):
+        entries = sorted(_content_hash(key, within) + _content_hash(item, within) for key, item in value.items())
+        _add_part(add, "dict", b"".join(entries))
+    elif isinstance(value, (set, frozenset)):
+        _add_part(add, "set", b"".join(sorted(_content_hash(item, within) for item in value)))
+    else:
+        _add_part(add, "list" if isinstance(value, list) else "tuple", str(len(value)).encode())
+        for item in value:
+            _add_content(add, item, within)
+
+
+def _add_subclass(add: _AddBytes, value: object, known: tuple[type, ...]) -> None:
+    """A subclass counts as a type of its own, and cannot be compared when it holds attributes beside its content."""
+    if type(value) in known or isinstance(value, PurePath):
+        return
+    if getattr(value, "__dict__", None):
+        raise TypeError(f"{type(value).__name__} holds attributes beside its content")
+    _add_part(add, "class", type(value).__qualname__.encode())
+
+
+def _add_record(add: _AddBytes, kind: type, fields: Mapping[str, object], within: tuple[int, ...]) -> None:
+    _add_part(add, "record", f"{kind.__qualname__} {len(fields)}".encode())
+    for name, item in sorted(fields.items()):
+        _add_part(add, "field", name.encode())
+        _add_content(add, item, within)
+
+
+def _scalar_content(value: object) -> tuple[str, bytes]:
+    if isinstance(value, bool):
+        return "bool", str(value).encode()
+    if isinstance(value, int):
+        return "int", hex(value).encode()
+    if isinstance(value, float):
+        return "float", float.hex(value).encode()
+    if isinstance(value, str):
+        return "str", str(value).encode("utf-8", "surrogatepass")
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return "bytes", bytes(value)
+    if isinstance(value, (datetime.datetime, datetime.time)):
+        return type(value).__name__, f"{value.isoformat()} {value.tzinfo} {value.fold}".encode()
+    return type(value).__name__, str(value).encode()
+
+
+def _is_numpy(value: object) -> TypeGuard[np.ndarray | np.generic]:
+    if sys.modules.get("numpy") is None:
+        return False
+    import numpy as np
+
+    return isinstance(value, (np.ndarray, np.generic))
+
+
+def _add_numpy(add: _AddBytes, value: np.ndarray | np.generic, within: tuple[int, ...]) -> None:
+    import numpy as np
+
+    if value.dtype.fields is not None or (isinstance(value, np.ndarray) and type(value) is not np.ndarray):
+        raise TypeError(f"{type(value).__name__} can hold bytes that are no content")
+    _add_part(add, "array" if isinstance(value, np.ndarray) else "scalar", f"{value.dtype.str} {value.shape}".encode())
+    if value.dtype.hasobject:
+        _add_content(add, value.tolist(), within)
+    else:
+        _add_part(add, "data", value.tobytes())
