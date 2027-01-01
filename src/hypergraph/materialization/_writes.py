@@ -1279,9 +1279,9 @@ class WritePlanner:
         except ChildItemsError as error:
             return self._refused_items(item, write_gen, error, existing, outcome)
         except ReplayMismatchError as error:
-            return self._raise_or_report_mismatch(identity_value, error)
+            return self.raise_or_report_mismatch(identity_value, error)
 
-    def _raise_or_report_mismatch(self, identity_value: object, error: ReplayMismatchError) -> RowReceipt:
+    def raise_or_report_mismatch(self, identity_value: object, error: ReplayMismatchError) -> RowReceipt:
         """End a write that a value made again stopped: raise, or leave the row as it is and say so in the receipt."""
         if self._on_error == "raise":
             raise error
@@ -1722,7 +1722,7 @@ class WritePlanner:
         try:
             reconciled = yield from self._reconcile(item, stale_target_row, is_final=True)
         except ReplayMismatchError as error:
-            return self._raise_or_report_mismatch(identity_value, error)
+            return self.raise_or_report_mismatch(identity_value, error)
         except Exception as error:
             if self._on_error == "raise":
                 raise

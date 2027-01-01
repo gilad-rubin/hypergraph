@@ -917,6 +917,255 @@ def test_a_branch_and_an_excluded_column_refuse_each_other(tmp_path):
         stored.attach("other", graph=Graph([hiding, count_words]), outputs={"words": "words"})
 
 
+@dataclasses.dataclass(frozen=True)
+class BranchCase:
+    """A table that left ``column`` out once and stores it again, and a branch that reads the column."""
+
+    steps: list[HyperNode]
+    branch_graph: Graph
+    output: str
+    table: str
+    column: str
+    kept: str
+    maker: str
+    reader: str
+
+    def attach(self, table):
+        return table.attach("sized", graph=self.branch_graph, outputs={"size": self.output})
+
+    def rows(self, table) -> list[dict[str, object]]:
+        return [*table.store.read_rows("doc"), *(table.store.read_rows("page") if self.table == "page" else [])]
+
+    def require_one_origin(self, table) -> None:
+        for row in table.store.read_rows(self.table):
+            assert row[self.kept] == f"plain: {row[self.column]}"
+
+
+BRANCH_CASES = {
+    "root": BranchCase([fetch, name_it], Graph([fetch, count_words]), "words", "doc", "raw", "title", "fetch", "count_words"),
+    "child": BranchCase(
+        [split, fan_out(scan_page, title_page)],
+        Graph([split, fan_out(scan_page, size_page)]),
+        *("page_size", "page", "scan", "page_title", "scan_page", "size_page"),
+    ),
+}
+
+
+@pytest.fixture(params=RUNNERS)
+def branch_factory(request, tmp_path) -> TableFactory:
+    """A factory for branches, which only LanceDB stores."""
+    return TableFactory("lancedb", RUNNERS[request.param], tmp_path)
+
+
+@pytest.fixture(params=BRANCH_CASES)
+def branch_case(request) -> BranchCase:
+    return BRANCH_CASES[request.param]
+
+
+async def store_again(factory: TableFactory, case: BranchCase, *, fill: bool, **options):
+    """The table with its column stored again. The row holds the value only when a write filled it."""
+    await resolve(factory.open(case.steps, exclude=[case.column]).insert(doc_id="d", body="a", **({"style": "plain"} if case.table == "doc" else {})))
+    table = factory.open(case.steps, **options)
+    if fill:
+        await resolve(table.rederive(case.column, missing_only=True) if case.table == "doc" else table.update("d", body="b"))
+    (row,) = table.store.read_rows(case.table)
+    assert (row.get(case.column) is not None) == fill
+    assert stamp(table, case.column, case.table).digest.kind == "value"
+    return table
+
+
+@pytest.mark.parametrize("is_unstable", [False, True], ids=["stable", "unstable"])
+async def test_a_branch_reuses_a_filled_column_that_was_left_out_before(branch_factory, branch_case, is_unstable):
+    unstable.update({branch_case.maker} if is_unstable else ())
+    table = await store_again(branch_factory, branch_case, fill=True)
+    branch = branch_case.attach(table)
+    (before,) = table.store.read_rows(branch_case.table)
+    status = branch.status()
+    assert [name for name, _ in (status.children[0] if branch_case.table == "page" else status).stale_columns] == [branch_case.output]
+
+    assert await count_runs(branch.sync) == {branch_case.reader: 1}
+
+    (after,) = table.store.read_rows(branch_case.table)
+    assert after[branch_case.column] == before[branch_case.column]
+    assert after[f"_provenance_{branch_case.column}"] == before[f"_provenance_{branch_case.column}"]
+    branch_case.require_one_origin(table)
+    assert branch.status().is_fresh and await count_runs(branch.sync) == {}
+
+
+async def test_a_branch_fills_a_column_that_comes_out_the_same(branch_factory, branch_case):
+    table = await store_again(branch_factory, branch_case, fill=False)
+    branch = branch_case.attach(table)
+    before = stamp(table, branch_case.column, branch_case.table)
+    assert not branch.status().is_fresh
+
+    assert await count_runs(branch.sync) == {branch_case.maker: 1, branch_case.reader: 1}
+
+    assert stamp(table, branch_case.column, branch_case.table) == before
+    branch_case.require_one_origin(table)
+    assert branch.status().is_fresh and await count_runs(branch.sync) == {}
+    assert table.status().is_fresh and await count_runs(lambda: table.update("d", note="n")) == {}
+
+
+async def test_a_branch_refuses_to_fill_a_column_that_comes_out_differently(branch_factory, branch_case):
+    unstable.add(branch_case.maker)
+    table = await store_again(branch_factory, branch_case, fill=False)
+    branch = branch_case.attach(table)
+    await resolve(table.update("d", note="n"))
+    stored = branch_case.rows(table)
+
+    runs.clear()
+    with pytest.raises(ReplayMismatchError, match="and this time it came out differently. A branch keeps the row's other columns") as refused:
+        await resolve(branch.sync())
+
+    assert dict(runs) == {branch_case.maker: 1}
+    assert (refused.value.table, refused.value.column) == (branch_case.table, branch_case.column)
+    assert refused.value.id == ("d" if branch_case.table == "doc" else "0")
+    assert [{name: row[name] for name in before} for row, before in zip(branch_case.rows(table), stored, strict=True)] == stored
+
+    await resolve(table.rederive("raw") if branch_case.table == "doc" else table.rederive_row("d"))
+    assert await count_runs(branch.sync) == {branch_case.reader: 1}
+    branch_case.require_one_origin(table)
+
+
+async def test_a_branch_reports_a_refused_value_in_the_receipt_of_its_row(branch_factory, branch_case):
+    unstable.add(branch_case.maker)
+    table = await store_again(branch_factory, branch_case, fill=False, on_error="store")
+    branch = branch_case.attach(table)
+    stored = branch_case.rows(table)
+
+    (receipt,) = (await resolve(branch.sync())).receipts
+
+    assert (receipt.outcome, receipt.status) == (WriteOutcome.SKIPPED, RowStatus.ERROR)
+    assert receipt.error.startswith(f"ReplayMismatchError: Row {'d' if branch_case.table == 'doc' else '0'!r} of table {branch_case.table!r}")
+    assert [{name: row[name] for name in before} for row, before in zip(branch_case.rows(table), stored, strict=True)] == stored
+
+
+async def test_a_refused_child_value_takes_back_the_child_rows_written_before_it(branch_factory):
+    @node(output_name="scan")
+    def scan(page_text: str) -> str:
+        return record_run("scan", f"{page_text}~{next(sequence)}" if page_text == "b" else page_text)
+
+    steps = [split, fan_out(scan, title_page)]
+    await resolve(branch_factory.open(steps, exclude=["scan"]).insert(doc_id="d", body="a b"))
+    table = branch_factory.open(steps)
+    branch = table.attach("sized", graph=Graph([split, fan_out(scan, size_page)]), outputs={"size": "page_size"})
+
+    runs.clear()
+    with pytest.raises(ReplayMismatchError, match="Row '1' of table 'page' needs 'scan' again"):
+        await resolve(branch.sync())
+
+    assert dict(runs) == {"scan": 2, "size_page": 1}
+    assert sorted((row["page_id"], row["scan"]) for row in table.store.read_rows("page")) == [("0", None), ("1", None)]
+
+
+@node(output_name="raw")
+def fetch_or_handle(body: str) -> str:
+    text = record_run("fetch_or_handle", body)
+    return Handle(text) if "fetch_or_handle" in unstable else text
+
+
+@node(output_name="scan")
+def scan_or_handle(page_text: str) -> str:
+    text = record_run("scan_or_handle", page_text)
+    return Handle(text) if "scan_or_handle" in unstable else text
+
+
+@pytest.mark.parametrize("grain", ["root", "child"])
+async def test_a_branch_refuses_a_value_nothing_can_compare_before_its_step_runs(branch_factory, grain):
+    unstable.update({"fetch_or_handle", "scan_or_handle"})
+    if grain == "root":
+        steps, graph, output, column, name = [fetch_or_handle, name_it], Graph([fetch_or_handle, count_words]), "words", "raw", "doc"
+    else:
+        steps = [split, fan_out(scan_or_handle, title_page)]
+        graph, output, column, name = Graph([split, fan_out(scan_or_handle, size_page)]), "page_size", "scan", "page"
+    await resolve(branch_factory.open(steps, exclude=[column]).insert(doc_id="d", body="a", **({"style": "plain"} if grain == "root" else {})))
+    table = branch_factory.open(steps)
+    assert stamp(table, column, name).digest.kind == "opaque"
+    branch = table.attach("sized", graph=graph, outputs={"size": output})
+
+    runs.clear()
+    with pytest.raises(ReplayMismatchError, match=f"table '{name}' needs '{column}' again, .* its type cannot be compared"):
+        await resolve(branch.sync())
+
+    assert dict(runs) == {}
+
+
+@node(output_name="title")
+def name_nothing(raw: str | None) -> str:
+    return record_run("name_nothing", f"title of {raw}")
+
+
+@node(output_name="words")
+def count_nothing(raw: str | None) -> str:
+    return record_run("count_nothing", f"words of {raw}")
+
+
+async def test_a_branch_takes_a_returned_none_as_a_value(branch_factory):
+    await resolve(branch_factory.open([find_nothing, name_nothing], exclude=["raw"]).insert(doc_id="d", body="a"))
+    table = branch_factory.open([find_nothing, name_nothing])
+    assert stamp(table, "raw").digest == NONE_DIGEST
+    branch = table.attach("sized", graph=Graph([find_nothing, count_nothing]), outputs={"size": "words"})
+
+    assert await count_runs(branch.sync) == {"count_nothing": 1}
+    assert table.store.read_rows("doc")[0][branch.output("size").column] == "words of None"
+    assert branch.status().is_fresh and await count_runs(branch.sync) == {}
+
+
+@pytest.mark.parametrize("fill", [True, False], ids=["filled", "unfilled"])
+async def test_a_branch_keeps_the_shared_readers_of_a_column_that_was_left_out_before(branch_factory, fill):
+    """Their stamps hash the digest, and so does the stamp of the dict that a step makes from the column."""
+
+    @node(output_name="pages")
+    def split_raw(raw: str) -> dict[str, Page]:
+        text = record_run("split_raw", raw)
+        return {str(index): Page(page_text=word, page_style="plain") for index, word in enumerate(text.split())}
+
+    steps = [fetch, name_it, split_raw, fan_out(scan_page, title_page)]
+    await resolve(branch_factory.open(steps, exclude=["raw"]).insert(**DOC))
+    table = branch_factory.open(steps)
+    if fill:
+        await resolve(table.rederive("raw", missing_only=True))
+    graph = Graph([fetch, name_it, count_words, split_raw, fan_out(scan_page, title_page, size_page)])
+    branch = table.attach("sized", graph=graph, outputs={"size": "page_size"})
+    assert "title" not in dict(branch.status().stale_columns) and "pages" not in dict(branch.status().stale_columns)
+
+    assert await count_runs(branch.sync) == {**({} if fill else {"fetch": 1}), "count_words": 1, "size_page": 2}
+    assert branch.status().is_fresh
+
+
+async def test_a_branch_that_fills_a_column_keeps_what_its_step_stored_beside_it(branch_factory):
+    @node(output_name=("raw", "source"))
+    def read(body: str) -> tuple[str, str]:
+        return body.upper(), record_run("read", "web")
+
+    @node(output_name="label")
+    def label(source: str) -> str:
+        return record_run("label", f"from {source}")
+
+    unstable.add("read")
+    await resolve(branch_factory.open([read, label], exclude=["raw"]).insert(doc_id="d", body="a b"))
+    table = branch_factory.open([read, label])
+    before = table.get("d")
+    branch = table.attach("sized", graph=Graph([read, count_words]), outputs={"size": "words"})
+
+    assert await count_runs(branch.sync) == {"read": 1, "count_words": 1}
+    after = table.get("d")
+    assert (after["raw"], after["source"], after["label"]) == ("A B", before["source"], f"from {before['source']}")
+
+
+async def test_a_branch_reads_a_column_that_was_never_left_out_as_before(branch_factory, branch_case):
+    unstable.add(branch_case.maker)
+    table = branch_factory.open(branch_case.steps)
+    await resolve(table.insert(doc_id="d", body="a", **({"style": "plain"} if branch_case.table == "doc" else {})))
+    assert stamp(table, branch_case.column, branch_case.table).digest is None
+    branch = branch_case.attach(table)
+
+    assert await count_runs(branch.sync) == {branch_case.reader: 1}
+    assert stamp(table, branch_case.column, branch_case.table).digest is None
+    branch_case.require_one_origin(table)
+    assert branch.status().is_fresh and await count_runs(branch.sync) == {}
+
+
 def ephemeral(step: FunctionNode, **options) -> FunctionNode:
     return FunctionNode(step.func, name=step.name, output_name=step.data_outputs, ephemeral=True, **options)
 

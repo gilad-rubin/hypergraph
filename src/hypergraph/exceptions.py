@@ -698,11 +698,11 @@ class ReplayMismatchError(RuntimeError):
         table: str,
         id: object,
         column: str,
-        dependent: str,
-        is_sibling: bool,
-        reader: str,
         is_comparable: bool,
         is_child: bool,
+        dependent: str | None = None,
+        is_sibling: bool = False,
+        reader: str | None = None,
     ) -> None:
         self.table = table
         self.id = id
@@ -713,9 +713,14 @@ class ReplayMismatchError(RuntimeError):
             else "and nothing can tell whether it comes out the same, because its type cannot be compared"
         )
         rederive = "rederive_row() for its parent row" if is_child else f"rederive_row({id!r}), or rederive({column!r}) for every row"
+        if dependent is None:
+            kept = "A branch keeps the row's other columns, and they can have been made from the earlier one."
+        else:
+            kept = (
+                f"{dependent!r} was made {'with' if is_sibling else 'from'} the earlier one and stays, "
+                f"so {reader!r} {'would' if is_comparable else 'might'} not match it."
+            )
+            rederive += f", or store {column!r}"
         super().__init__(
-            f"Row {id!r} of table {table!r} needs {column!r} again, {outcome}. "
-            f"{dependent!r} was made {'with' if is_sibling else 'from'} the earlier one and stays, "
-            f"so {reader!r} {'would' if is_comparable else 'might'} not match it. Nothing of this row was written.\n"
-            f"How to fix: call {rederive}, or store {column!r}."
+            f"Row {id!r} of table {table!r} needs {column!r} again, {outcome}. {kept} Nothing of this row was written.\nHow to fix: call {rederive}."
         )

@@ -114,9 +114,10 @@ How to fix: call rederive_row('d'), or rederive('raw') for every row, or store '
 
 Plain data, bytes, NumPy arrays, dataclasses and Pydantic models are compared by
 type and content. Any other type cannot be compared, so if a column made from it
-would stay, the write raises before any step runs. Under `on_error="store"` the
-root row stays as it was, and its receipt says `SKIPPED` with status `ERROR`. A
-child row becomes an `ERROR` row.
+would stay, the write raises before the step that makes it runs again. In a
+`rederive()` other steps can have run by then, and still nothing of the row is
+written. Under `on_error="store"` the root row stays as it was, and its receipt
+says `SKIPPED` with status `ERROR`. A child row becomes an `ERROR` row.
 
 #### What cannot be left out
 
@@ -148,6 +149,9 @@ To store the column again, take it out of `exclude=`. Rows that were derived
 without it show `None`, and `status()` and `sync()` treat them as up to date.
 Fill them with `rederive("raw_response", missing_only=True)`: it runs the step
 once for each such row, and the steps that read it only where the value changed.
+A branch's `sync()` fills them too, but only with the same value. Where the value
+comes out differently it raises `ReplayMismatchError` and leaves the row as it
+was, so fill those rows with `rederive()` first.
 
 ### When the graph gains a step
 

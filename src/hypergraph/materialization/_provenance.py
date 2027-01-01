@@ -1460,8 +1460,8 @@ class Provenance:
         if len(slices) < len(groups):
             return None
         slices.sort(key=lambda routed: any(node.is_interrupt for node in routed.nodes.values()))
-        replayed_digest = {output for name in changing for output in graph.nodes[name].data_outputs}
-        running = {name for name in changing if name in stale or replayed_digest.intersection(graph.nodes[name].inputs)}
+        remade = {output for name in changing for output in graph.nodes[name].data_outputs}
+        running = {name for name in changing if name in stale or remade.intersection(graph.nodes[name].inputs)}
         alone = running.difference(*(routed.nodes for routed in slices))
         running.update(*(routed.nodes for routed in slices))
         waiting = {name for name in alone if graph.nodes[name].wait_for}

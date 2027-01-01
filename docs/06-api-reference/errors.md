@@ -282,8 +282,13 @@ class ReplayMismatchError(RuntimeError):
     column: str      # the left-out column that came out differently
 ```
 
-A value of a type that cannot be compared raises it before any step runs. Call
+A value of a type that cannot be compared raises it before the step that makes
+the value runs again. In a `rederive()`, or a branch's `sync()`, other steps can
+have run by then; nothing of the row is written either way. Call
 `rederive_row(id)`, or `rederive(column)` for every row, or store the column.
+
+A Materialization Branch's `sync()` raises it too, for a column that was left out
+before and is stored again, in a row that does not hold the value yet.
 Under `on_error="store"` a root row stays as it was and its receipt says
 `SKIPPED` with status `ERROR`; a child row becomes an `ERROR` row. See
 [When the value comes out differently](../08-hypertable/api-reference.md#when-the-value-comes-out-differently).
