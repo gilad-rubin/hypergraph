@@ -516,6 +516,8 @@ was recreated, so they are not links.
   Steps before the question are not run again, so an approval stays with the draft it was given for, also when the answer
   and another source arrive in one `update()`. When a step before a waiting question has to run again and returns something
   else, the question is asked again about the new value, also when a reply to the old one arrives in the same `update()`.
+  A row that was answered before also asks again when a new answer arrives in a write that runs the whole graph, and with it
+  a step before the question.
   An unrelated update still asks again when a gate chooses between two steps that make what the question is about: the
   step it did not choose always counts as out of date, so the chosen one runs again.
 
@@ -523,12 +525,25 @@ was recreated, so they are not links.
   changed, a gate and what it chooses could run before a step they read, on the value that step had returned before. A step
   that two gates lead to could also run twice in one write, and the row kept one result beside what was made from the other.
   Both were stored as complete and up to date, and whether they happened depended on the order in which the steps were
-  listed. A write now decides which gates run before it runs any step. One gate's steps run alone when every step outside
-  them that they read is up to date or comes first. Otherwise the whole graph runs once, which also runs steps that read
-  nothing that changed. That is so on every update of a row where two gates lead to one step and each of them has a step
-  that it did not choose. `rederive(column)` does not run the whole graph, so it raises `RuntimeError` for such a row and
-  points to `rederive_row()`. A gate that turns a step off now also clears what the row had from it when the gate is listed
-  after that step.
+  listed. A write now decides which gates run before it runs any step, and the steps they read run first. Gates that choose
+  one step, or lead to steps that return one column, run together, once, so a step runs when any of its gates chooses it.
+  A gate's steps run without the rest of the graph, so a step outside them that reads nothing that changed keeps its value,
+  and `rederive(column)` works on such a row. The whole graph still runs, and `rederive(column)` raises `RuntimeError` and
+  points to `rederive_row()`, when a gate leads into a loop, or to a step with `wait_for` on a step the gate does not lead
+  to; when a step with `wait_for` that no gate leads to has to run, where `update()` raised `GraphConfigError` before; when
+  a column that has to be made again comes from several steps that no one group of gates leads to, which on some graphs is
+  every write, also of a source or column that has nothing to do with it; or when a step that has
+  to run reads a dict that another step returns for a `map_over`. A gate that turns a step off now also clears what the row
+  had from it when the gate is listed after that step.
+
+- **HyperTable: a write that runs several gates, or a gate with several child tables, keeps what each run returned.** The
+  second run of one write replaced what the first had returned for steps not stored yet. With two `map_over` child tables
+  behind one gate, the step that wrote their source ran again for each, and each table could hold another version of it.
+  With two separate gates, a step that the first had just turned off could keep its old value, marked up to date, or a step
+  could run twice, in some orders of the steps. In all these cases a step now runs once, and the row and its child rows are
+  stored from that run. The same holds with no gate, when two child tables map over one dict. A step behind a gate that has
+  a default for what a step outside the gate returns now gets that value; it got the default when only the gate's steps
+  ran.
 
 - **`Graph.describe()` leaves out what each mapped item supplies.** For a `map_over(..., identity=...)` graph it listed the
   item's own fields as inputs that somebody has to pass. It now lists only what the caller passes, which includes an input
