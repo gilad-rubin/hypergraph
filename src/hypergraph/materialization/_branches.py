@@ -491,7 +491,8 @@ class MaterializationBranch:
             fresh = provenance is not None and all(
                 (physical := self._physical_name(grain_key, column.name)) in existing
                 and existing.get(physical) is not None
-                and existing.get(f"{PROVENANCE_PREFIX}{physical}") == provenance
+                and existing.get(f"{PROVENANCE_PREFIX}{physical}")
+                == (self._layout.provenance.split_provenance(column.name, values, grain.spec) or provenance)
                 for column in columns
             )
             if fresh:
@@ -758,7 +759,8 @@ class MaterializationBranch:
             provenance = self._layout.provenance.node_provenance(node, values, grain.spec)
             for column in self._layout.provenance.node_columns(node, grain.spec):
                 physical = self._physical_name(grain_key, column.name)
-                if provenance is None or row.get(physical) is None or row.get(f"{PROVENANCE_PREFIX}{physical}") != provenance:
+                stamp = self._layout.provenance.split_provenance(column.name, values, grain.spec) or provenance
+                if provenance is None or row.get(physical) is None or row.get(f"{PROVENANCE_PREFIX}{physical}") != stamp:
                     stale.append(column.name)
                 elif physical in row:
                     values[column.name] = normalize_value(row[physical])

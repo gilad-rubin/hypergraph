@@ -741,11 +741,15 @@ class HyperTable:
     def _count_stale_columns(self, row: dict[str, Any], counts: dict[str, int], spec: TableSpec | None = None) -> None:
         """Attribute a stale row to the specific columns whose provenance no longer matches."""
         values = self._provenance_policy.stored_values(row, spec)
+        stale: set[str] = set()
         for node in self._provenance_policy.nodes_in_dependency_order(spec):
             prov = self._provenance_policy.node_provenance(node, values, spec)
             for c in self._provenance_policy.node_columns(node, spec):
-                if prov is None or self._provenance_policy.column_is_null(row.get(c.name)) or row.get(f"_provenance_{c.name}") != prov:
-                    counts[c.name] = counts.get(c.name, 0) + 1
+                stamp = self._provenance_policy.split_provenance(c.name, values, spec) or prov
+                if prov is None or self._provenance_policy.column_is_null(row.get(c.name)) or row.get(f"_provenance_{c.name}") != stamp:
+                    stale.add(c.name)
+        for name in stale:
+            counts[name] = counts.get(name, 0) + 1
 
     def _child_status(self, child_spec: TableSpec) -> TableStatus:
         rows = _dedup_child_rows(self._store.read_rows(child_spec.name), child_spec.identity)

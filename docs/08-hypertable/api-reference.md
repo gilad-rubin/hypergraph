@@ -483,13 +483,21 @@ the child rows instead. A step behind a gate runs with that gate and everything 
 other gate that has a say in what those steps store: one that chooses one of the same steps, one that turned one of them
 off, or one that leads to another step that returns the same column. Steps outside these gates keep their values.
 
+A step with no gate can return `draft`, and a step behind a gate can replace it. The row then records one stamp for
+`draft` that covers both steps. While what they read, their code and the gate stay the same, `draft` is up to date: a
+write to anything else runs neither of them, and a step that only reads `draft` runs alone.
+
 `rederive()` raises the same `RuntimeError`, and only `rederive_row()` can run the step, when:
 
 - such a gate leads into a loop, or to a step with `wait_for` on a step the gate does not lead to;
-- a step that has to run has `wait_for` and no gate leads to it;
-- a column that has to be made again comes from several steps, and no gate, or group of gates that run together, leads to
-  all of them: a step with no gate returns `draft`, for example, and a step behind a gate can replace it. Such a column
-  can count as out of date on every write, and then `rederive()` of any column of that row raises too.
+- the step has `wait_for` and no gate leads to it. A later step with `wait_for` that reads the column is no reason: it
+  runs when the column comes out different, after the steps it waits for;
+- a `draft` like the one above has to be made again. `rederive()` of a step before it raises only when that step returns
+  something else, which makes `draft` out of date; nothing is stored then.
+
+A row stored by an earlier version has the stamp of one step only. Its `draft` counts as out of date until the next
+`update()`, `sync()` with a change, or `rederive_row()` stores the row again, and until then `rederive()` of its other
+columns can raise too.
 
 ### `rederive_row(identity_value, **sources) -> RowReceipt`
 

@@ -530,11 +530,19 @@ was recreated, so they are not links.
   A gate's steps run without the rest of the graph, so a step outside them that reads nothing that changed keeps its value,
   and `rederive(column)` works on such a row. The whole graph still runs, and `rederive(column)` raises `RuntimeError` and
   points to `rederive_row()`, when a gate leads into a loop, or to a step with `wait_for` on a step the gate does not lead
-  to; when a step with `wait_for` that no gate leads to has to run, where `update()` raised `GraphConfigError` before; when
-  a column that has to be made again comes from several steps that no one group of gates leads to, which on some graphs is
-  every write, also of a source or column that has nothing to do with it; or when a step that has
-  to run reads a dict that another step returns for a `map_over`. A gate that turns a step off now also clears what the row
-  had from it when the gate is listed after that step.
+  to; when what a step with `wait_for` that no gate leads to reads from the row's sources or its code has changed, where
+  `update()` raised `GraphConfigError` before; when a column has to be made again that a step with no gate returns and a
+  step behind a gate can replace; or when a step that has to run reads a dict that another step returns for a `map_over`.
+  A gate that turns a step off now also clears what the row had from it when the gate is listed after that step.
+
+- **HyperTable: a column that a gated step can replace is up to date until something it is made from changes.** The row
+  kept the stamp of one of its steps, so the other one counted as out of date on every write, and a step that the gate had
+  turned off did too. An unrelated `update()` then ran these steps again, and could ask again for an approval that was
+  given. The row now has one stamp for all the steps that return such a column. An unrelated `update()` or
+  `rederive(column)` runs only what it has to, and the approval stays. A change in what any of these steps reads, in its
+  code, or in the gate still makes the column again. A later step with `wait_for` runs only when what it reads comes out
+  different, and then alone, after the steps it waits for. A row stored by an earlier version gets the new stamp with its
+  next `update()`.
 
 - **HyperTable: a write that runs several gates, or a gate with several child tables, keeps what each run returned.** The
   second run of one write replaced what the first had returned for steps not stored yet. With two `map_over` child tables

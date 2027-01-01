@@ -200,7 +200,9 @@ class RowBuilder:
             if provenances is None:
                 values = {**item, **outputs}
                 computed: dict[str, str | None] = {
-                    column.name: self._provenance.node_provenance(self._provenance.column_producers(column)[0], values) for column in derived_columns
+                    column.name: self._provenance.split_provenance(column.name, values)
+                    or self._provenance.node_provenance(self._provenance.column_producers(column)[0], values)
+                    for column in derived_columns
                 }
                 computed.update(self.fan_out_stamps(values, outputs))
                 stamps = computed
@@ -368,7 +370,10 @@ class RowBuilder:
         pause: PauseInfo | None = None,
         executed: set[str] | None = None,
         spec: TableSpec | None = None,
+        *,
+        ran: Collection[str] = (),
     ) -> dict[str, str]:
+        """The stamps of the columns in ``values`` that a run made before it ended early. A split column gets one only when ``ran`` holds all it needs."""
         provenances: dict[str, str] = {}
         for node in self._provenance.nodes_in_dependency_order(spec):
             if executed is not None and node.name not in executed:
@@ -377,8 +382,9 @@ class RowBuilder:
             if provenance is None:
                 continue
             for column in self._provenance.node_columns(node, spec):
-                if column.name in values or (pause is not None and column.name == pause.response_key):
-                    provenances[column.name] = provenance
+                is_present = column.name in values or (pause is not None and column.name == pause.response_key)
+                if is_present and self._provenance.is_settled(column.name, values, ran, spec):
+                    provenances[column.name] = self._provenance.split_provenance(column.name, values, spec) or provenance
         return provenances
 
     def child_provenances(self, child_spec: TableSpec, values: dict[str, Any]) -> dict[str, str | None]:
@@ -386,5 +392,5 @@ class RowBuilder:
         for node in self._provenance.nodes_in_dependency_order(child_spec):
             provenance = self._provenance.node_provenance(node, values, child_spec)
             for column in self._provenance.node_columns(node, child_spec):
-                provenances[column.name] = provenance
+                provenances[column.name] = self._provenance.split_provenance(column.name, values, child_spec) or provenance
         return provenances

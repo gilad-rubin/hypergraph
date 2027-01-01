@@ -440,6 +440,8 @@ class WritePlanner:
         existing: dict[str, Any],
         spec: TableSpec | None = None,
         provided: set[str] | None = None,
+        *,
+        is_final: bool = False,
     ) -> Generator[RunGraph, Any, _ConvergenceResult]:
         target = spec or self._spec
         target_graph = target.child_graph if spec is not None else self._graph
@@ -457,7 +459,7 @@ class WritePlanner:
             )
             boundary_counts[child_spec.name] = len(dedup_child_rows(rows, child_spec.identity))
         incoming = {key: value for key, value in item.items() if provided is None or key in provided}
-        state = self._provenance.start_reconcile(target, existing, incoming, boundary_counts, graph=target_graph)
+        state = self._provenance.start_reconcile(target, existing, incoming, boundary_counts, graph=target_graph, is_final=is_final)
         derived = False
         while True:
             state, step = self._provenance.next_reconcile_step(state)
@@ -1366,7 +1368,8 @@ class WritePlanner:
         outputs = {**reused, **_run_values(result)}
         pause = _run_pause(result)
         if pause is not None:
-            provenances = self._rows.provenances_for_values({**item, **outputs}, pause)
+            ran = self._executed_nodes(result) | (self._graph.nodes.keys() - graph.nodes.keys())
+            provenances = self._rows.provenances_for_values({**item, **outputs}, pause, ran=ran)
             return (
                 yield from self._write_waiting_parent(
                     item,
@@ -1629,7 +1632,7 @@ class WritePlanner:
             for target_column in self._provenance.node_columns(node):
                 stale_target_row[f"_provenance_{target_column.name}"] = STALE_PROVENANCE
             try:
-                reconciled = yield from self._reconcile(item, stale_target_row)
+                reconciled = yield from self._reconcile(item, stale_target_row, is_final=True)
             except Exception as error:
                 if self._on_error == "raise":
                     raise
