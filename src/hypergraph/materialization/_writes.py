@@ -55,6 +55,7 @@ from hypergraph.materialization._provenance import (
     ReconcileComplete,
     ReconcileResult,
     ReconcileUnavailable,
+    RunNode,
     RunRoutedGraph,
     normalize_value,
     split_boundary_provenance,
@@ -373,7 +374,8 @@ class WritePlanner:
         values = self._provenance.stored_values(existing)
         values.update(item)
         accepted = self._provenance.run_input_names(graph) | answer_names
-        return {name: values[name] for name in accepted if name in values}
+        made = {column.name for column in self._provenance.derived_columns() if not self._provenance.column_is_null(values.get(column.name))}
+        return {name: values[name] for name in accepted | (made & set(graph.inputs.optional)) if name in values}
 
     def _source_inputs(self, item: Mapping[str, Any]) -> dict[str, Any]:
         sources = {column.name for column in self._spec.columns if column.role == "source"}
@@ -510,12 +512,14 @@ class WritePlanner:
                 if pause is not None:
                     provenances = dict(state.provenances)
                     provenances.update(self._rows.provenances_for_values({**dict(state.values), **run_outputs}, pause, executed, target))
-                    return _PausedConvergence(
+                    paused = _PausedConvergence(
                         pause=pause,
                         outputs={name: value for name, value in {**dict(state.outputs), **run_outputs}.items() if name != pause.response_key},
                         provenances=provenances,
                         provenance=_pause_provenance(provenances, pause, routed=True),
                     )
+                    earlier = self._provenance.postponed_question(state)
+                    return paused if earlier is None else (yield from self._ask_earlier(earlier, paused, item[target.identity]))
                 state = self._provenance.apply_routed_result(state, step, run_outputs, executed)
                 derived = True
                 continue
@@ -544,6 +548,15 @@ class WritePlanner:
             derived = True
 
     # -- children ------------------------------------------------------------
+
+    def _ask_earlier(self, question: RunNode, paused: _PausedConvergence, parent_id: object) -> Generator[RunGraph, object, _PausedConvergence]:
+        """``paused`` at ``question``, which comes before the one that a gate's run just asked."""
+        graph = self._provenance.column_graph(question.node)
+        pause = _run_pause((yield RunGraph(graph, self.run_inputs(graph, question.input_values(), parent_id))))
+        if pause is None:
+            return paused
+        provenances = {**paused.provenances, pause.response_key: question.provenance}
+        return replace(paused, pause=pause, provenances=provenances, provenance=question.provenance)
 
     @staticmethod
     def _child_annotations(existing: Mapping[str, Any] | None, spec: TableSpec) -> dict[str, Any]:
@@ -1199,8 +1212,12 @@ class WritePlanner:
             item = {**item, **self._provenance.fan_out_sources(item, existing, parent=identity_value)}
         except ChildItemsError as error:
             return self._refused_items(item, write_gen, error, existing, outcome)
+        refused = set() if existing is None else self._provenance.turned_off_answers(item, existing) & provided_names
+        item = {name: value for name, value in item.items() if name not in refused} | ({} if fresh else dict.fromkeys(refused))
         source_inputs = self._source_inputs(item)
         plan = self.classify_write(item, provided_names, existing)
+        if refused and isinstance(plan, ResumeAnswers):
+            plan = ReconcileColumns(plan.row, parent_skipped=False)
         if fresh:
             # A forced re-derive reuses nothing stored: the whole graph runs.
             plan = FullDerive(plan.row, parent_skipped=False)
@@ -1233,7 +1250,7 @@ class WritePlanner:
                 yield from self._derived_parent(
                     item,
                     source_inputs,
-                    provided_names,
+                    provided_names - refused,
                     plan.row,
                     plan.parent_skipped,
                     outcome,
