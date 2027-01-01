@@ -569,7 +569,7 @@ was recreated, so they are not links.
   the reply together with a new value of a source that the question reads, the old reply was stored beside the new value. The
   question is now asked again. An answer to a question that a gate turned off was stored too, and `rederive_row()` used it.
   Such an answer is now left out, and what was made from an earlier one is cleared. An answer given with `insert()` of a new
-  row counts as before.
+  row counts as before, and so does an answer in or after a loop that ended.
 
 - **HyperTable: a write that runs several gates, or a gate with several child tables, keeps what each run returned.** The
   second run of one write replaced what the first had returned for steps not stored yet. With two `map_over` child tables

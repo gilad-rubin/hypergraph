@@ -697,11 +697,10 @@ class Provenance:
             return False
         graph = self.graph if spec is None or spec.child_graph is None else spec.child_graph
         makers = {step for step, node in graph.nodes.items() if name in node.data_outputs}
-        return (
-            bool(makers)
-            and makers <= self._turned_off_steps(graph, values)
-            and not any(step in self.node_names_downstream(set(graph.nx_graph.successors(step)), graph) for step in makers)
-        )
+        return bool(makers) and makers <= self._turned_off_steps(graph, values) and not any(self._is_in_loop(step, graph) for step in makers)
+
+    def _is_in_loop(self, step: str, graph: Graph) -> bool:
+        return step in self.node_names_downstream(set(graph.nx_graph.successors(step)), graph)
 
     # -- graph slicing -------------------------------------------------------
     #
@@ -912,14 +911,17 @@ class Provenance:
         return self.node_provenance(question, values) != self.node_provenance(question, shown)
 
     def turned_off_answers(self, values: Mapping[str, object], existing: Mapping[str, object]) -> set[str]:
-        """The answers in ``values`` to questions that the row's gates turned off, and that no change in ``values`` can turn on."""
-        off = self._turned_off_steps(self.graph, existing)
+        """The answers in ``values`` to questions that the row's gates turned off, and that no change in ``values`` can turn on.
+        The gate that ends a loop turns off no question: the loop's steps ran before it, and what follows the loop reads them."""
+        values = {**self.stored_values(existing), **values}
+        ended = self._turned_off_steps(self.graph, existing)
+        off = self._turned_off_steps(self.graph, existing, {name for name in ended if self._is_in_loop(name, self.graph)})
         questions = {column.name: self.column_producers(column)[0] for column in self._answer_columns() if column.name in values}
         return {
             name
             for name, question in questions.items()
             if question.name in off
-            and all(step.name in off or self._is_recorded_for(step, values, existing) for step in self._upstream_nodes(question, self.graph))
+            and all(step.name in ended or self._is_recorded_for(step, values, existing) for step in self._upstream_nodes(question, self.graph))
         }
 
     def _is_recorded_for(self, node: HyperNode, values: Mapping[str, object], existing: Mapping[str, object]) -> bool:
@@ -943,8 +945,9 @@ class Provenance:
             return isinstance(decision, bool) and name == (gate.when_true if decision else gate.when_false)
         return name in decision if isinstance(decision, list) else name == decision
 
-    def _turned_off_steps(self, graph: Graph, decisions: Mapping[str, object]) -> set[str]:
-        """The steps that the gates' ``decisions`` keep from running: no gate chose them, or nothing is left to make what they need or wait for."""
+    def _turned_off_steps(self, graph: Graph, decisions: Mapping[str, object], ran: Collection[str] = ()) -> set[str]:
+        """The steps that the gates' ``decisions`` keep from running: no gate chose them, or nothing is left to make what they need or wait for.
+        A step that ``ran`` before its gate decided is not one of them."""
 
         def is_unchosen(gate: str, name: str) -> bool:
             decision = normalize_value(decisions.get(graph.nodes[gate].data_outputs[0]))
@@ -957,7 +960,7 @@ class Provenance:
             return bool(gates and all(is_unchosen(gate, name) for gate in gates)) or any(steps and steps <= turned_off for steps in makers)
 
         turned_off: set[str] = set()
-        while found := {name for name in graph.nodes if name not in turned_off and is_turned_off(name)}:
+        while found := {name for name in graph.nodes if name not in turned_off and name not in ran and is_turned_off(name)}:
             turned_off |= found
         return turned_off
 

@@ -1216,8 +1216,9 @@ class WritePlanner:
         item = {name: value for name, value in item.items() if name not in refused} | ({} if fresh else dict.fromkeys(refused))
         source_inputs = self._source_inputs(item)
         plan = self.classify_write(item, provided_names, existing)
+        taken_names = provided_names - refused
         if refused and isinstance(plan, ResumeAnswers):
-            plan = ReconcileColumns(plan.row, parent_skipped=False)
+            plan, taken_names = ReconcileColumns(plan.row, parent_skipped=False), set(item) - refused
         if fresh:
             # A forced re-derive reuses nothing stored: the whole graph runs.
             plan = FullDerive(plan.row, parent_skipped=False)
@@ -1250,7 +1251,7 @@ class WritePlanner:
                 yield from self._derived_parent(
                     item,
                     source_inputs,
-                    provided_names - refused,
+                    taken_names,
                     plan.row,
                     plan.parent_skipped,
                     outcome,
